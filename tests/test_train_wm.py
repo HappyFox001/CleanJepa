@@ -4,6 +4,7 @@ import copy
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -263,8 +264,8 @@ def test_dino_wm_commands_keep_raw_patches(monkeypatch):
     docstring = (root / "recipes" / "train_wm.py").read_text(encoding="utf-8")
     full = next(x.strip() for x in docstring.splitlines() if x.strip().startswith("python recipes/train_wm.py") and "dinov2" in x)
     readme = (root / "README.md").read_text(encoding="utf-8")
-    row = next(x for x in readme.splitlines() if x.startswith("| DINO-WM"))
-    table = next(cell.strip().strip("`") for cell in row.split("|") if cell.strip().startswith("`train_wm.py"))
+    row = next(x for x in readme.splitlines() if ">DINO-WM</a>" in x)  # Its cell in the methods grid.
+    table = re.search(r"<code>(train_wm\.py[^<]*)</code>", row).group(1)
     for command in (full.split()[1:], ["train_wm.py", *table.split()[1:], "--synthetic"]):
         monkeypatch.setattr(sys, "argv", command)
         args = _load_recipe("train_wm").parse_args()

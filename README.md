@@ -80,16 +80,23 @@ python recipes/toy_benchmark.py --out runs/toy_bench --methods lewm,lpwm,vicreg 
 
 ## Methods
 
-| Method | Paper | Run it | Built from |
-|---|---|---|---|
-| LeWM | [LeWorldModel](https://arxiv.org/abs/2603.19312) | `train_wm.py --reg sigreg` | `ViTEncoder`, `ARPredictor`, `SIGReg` ([LeJEPA](https://arxiv.org/abs/2511.08544)) |
-| Token world model | — | `train_wm.py --rep patches --head residual` | `TokenPredictor` (joint or factorized attention) |
-| LpWM | [LpWM](https://arxiv.org/abs/2608.22764) | `train_wm.py --reg rdmreg` | `RDMReg` ([Rectified LpJEPA](https://arxiv.org/abs/2602.01456)) |
-| DINO-WM-style | [DINO-WM](https://arxiv.org/abs/2411.04983) | `train_wm.py --encoder dinov2 --rep patches --pool 1 --no-projector --embed-dim 384 --reg none` | `FrozenDINOv2Encoder` |
-| VICReg world model | [VICReg](https://arxiv.org/abs/2105.04906) | `train_wm.py --reg vicreg` | `VICReg` |
-| I-JEPA | [I-JEPA](https://arxiv.org/abs/2301.08243) | `train_ijepa.py` | `ViTEncoder`, `EMAEncoder` |
-| V-JEPA | [V-JEPA](https://arxiv.org/abs/2404.08471) | `train_vjepa.py` | `VideoViTEncoder`, `EMAEncoder` |
-| V-JEPA 2-AC | [V-JEPA 2](https://arxiv.org/abs/2506.09985) | `train_vjepa2_ac.py` | `ACPredictor`, `VJEPA2ACWorldModel` on a frozen encoder |
+<table>
+<tr>
+<td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2603.19312">LeWM</a></b><br><code>train_wm.py --preset lewm</code><br><sub><code>ViTEncoder</code> · <code>ARPredictor</code> · <code>SIGReg</code> (<a href="https://arxiv.org/abs/2511.08544">LeJEPA</a>)</sub></td>
+<td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2608.22764">LpWM</a></b><br><code>train_wm.py --preset lpwm</code><br><sub><code>RDMReg</code> (<a href="https://arxiv.org/abs/2602.01456">Rectified LpJEPA</a>)</sub></td>
+<td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2105.04906">VICReg</a> world model</b><br><code>train_wm.py --preset vicreg</code><br><sub><code>VICReg</code></sub></td>
+</tr>
+<tr>
+<td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2411.04983">DINO-WM</a></b><br><code>train_wm.py --preset dino-wm</code><br><sub><code>FrozenDINOv2Encoder</code></sub></td>
+<td width="33%" valign="top"><b>Token world model</b><br><code>train_wm.py --rep patches --head residual</code><br><sub><code>TokenPredictor</code> (joint or factorized)</sub></td>
+<td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2506.09985">V-JEPA 2-AC</a></b><br><code>train_vjepa2_ac.py</code><br><sub><code>ACPredictor</code> · <code>VJEPA2ACWorldModel</code></sub></td>
+</tr>
+<tr>
+<td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2301.08243">I-JEPA</a></b><br><code>train_ijepa.py</code><br><sub><code>ViTEncoder</code> · <code>EMAEncoder</code></sub></td>
+<td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2404.08471">V-JEPA</a></b><br><code>train_vjepa.py</code><br><sub><code>VideoViTEncoder</code> · <code>EMAEncoder</code></sub></td>
+<td width="33%"></td>
+</tr>
+</table>
 
 World models plan with `CEMSolver`, `MPPISolver`, or `GradientPlanner`. Each recipe lists its
 differences from the official code in its docstring.
