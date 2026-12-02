@@ -1,12 +1,24 @@
-"""Model building blocks: encoders, world model, projector, pooling, masked predictor."""
+"""Model building blocks: encoders, world model, projector, pooling, masked and V-JEPA 2-AC predictors."""
+
+import math
 
 import pytest
 import torch
 from helpers import TINY_MODEL, _load_recipe, _tiny_encoder, _train
 
-from cleanjepa import FrozenDINOv2Encoder, JEPAWorldModel, SIGReg, VideoViTEncoder, ViTEncoder
+from cleanjepa import (
+    ACPredictor,
+    FrozenDINOv2Encoder,
+    JEPAWorldModel,
+    SIGReg,
+    VideoViTEncoder,
+    ViTEncoder,
+    VJEPA2ACWorldModel,
+    build_planner,
+)
 from cleanjepa.checkpoint import load_world_model
 from cleanjepa.models import MaskedPredictor
+from cleanjepa.models.ac_predictor import block_causal_mask, rope_rotate
 from cleanjepa.models.predictor import rep_relu
 from cleanjepa.models.vit import TransformerBlock
 
@@ -242,7 +254,6 @@ def test_projector_activation_and_legacy_checkpoints(monkeypatch, tmp_path):
     assert isinstance(loaded.projector.net[2], torch.nn.SiLU)
 
 
-
 class _LegacyMaskedPatchPredictor(torch.nn.Module):
     """Verbatim copy of the predictor that recipes/train_ijepa.py and train_vjepa.py defined."""
 
@@ -329,3 +340,106 @@ def test_masked_predictor_matches_official_ijepa_predictor():
     ])  # fmt: skip
     with torch.no_grad():
         assert torch.allclose(pred(ctx, ctx_idx, tgt_idx), official, atol=1e-5)
+
+
+def test_block_causal_mask_known_answer():
+    mask = block_causal_mask(num_frames=3, tokens_per_frame=2)
+    frame = torch.tensor([0, 0, 1, 1, 2, 2])
+    expected = torch.tensor([[int(frame[j] <= frame[i]) for j in range(6)] for i in range(6)]).bool()
+    assert torch.equal(mask, expected)
+    # Hand-written rows: frame 0 sees only itself, frame 1 sees frames 0-1, frame 2 sees everything.
+    assert mask[0].tolist() == [True, True, False, False, False, False]
+    assert mask[3].tolist() == [True, True, True, True, False, False]
+    assert mask[5].all()
+
+
+def test_rope_rotate_known_answer():
+    # d = 2: one pair rotated by the angle pos (frequency 10000^0 = 1).
+    x = torch.tensor([[1.0, 0.0], [1.0, 0.0], [0.0, 2.0]])
+    out = rope_rotate(x, torch.tensor([0.0, math.pi / 2, math.pi]))
+    assert torch.allclose(out, torch.tensor([[1.0, 0.0], [0.0, 1.0], [0.0, -2.0]]), atol=1e-6)
+    # Scores between rotated queries and keys depend only on the position difference.
+    gen = torch.Generator().manual_seed(0)
+    q, k = torch.randn(1, 8, generator=gen), torch.randn(1, 8, generator=gen)
+
+    def score(m, n):
+        return (rope_rotate(q, torch.tensor([m])) * rope_rotate(k, torch.tensor([n]))).sum()
+
+    assert torch.allclose(score(5.0, 2.0), score(13.0, 10.0), atol=1e-5)
+    assert not torch.allclose(score(5.0, 2.0), score(5.0, 4.0), atol=1e-3)
+
+
+def _tiny_ac_predictor(**kwargs):
+    torch.manual_seed(0)
+    return ACPredictor(embed_dim=8, action_dim=2, grid_size=(2, 3), pred_dim=24, depth=2, heads=2, **kwargs).eval()
+
+
+def test_ac_predictor_shapes_and_frame_causality():
+    pred = _tiny_ac_predictor()
+    gen = torch.Generator().manual_seed(0)
+    z, act = torch.randn(2, 4, 6, 8, generator=gen), torch.randn(2, 4, 2, generator=gen)
+    out = pred(z, act)
+    assert out.shape == (2, 4, 6, 8)
+    # Changing frame 2 (its tokens or its action) leaves the predictions of frames 0-1 unchanged.
+    z2, act2 = z.clone(), act.clone()
+    z2[:, 2] += 1.0
+    act2[:, 2] += 1.0
+    out2 = pred(z2, act2)
+    assert torch.allclose(out2[:, :2], out[:, :2], atol=1e-6)
+    assert not torch.allclose(out2[:, 2:], out[:, 2:], atol=1e-3)
+    # The action of frame t conditions the prediction made at frame t (of frame t + 1).
+    act3 = act.clone()
+    act3[:, 1] += 1.0
+    out3 = pred(z, act3)
+    assert torch.allclose(out3[:, :1], out[:, :1], atol=1e-6)
+    assert not torch.allclose(out3[:, 1], out[:, 1], atol=1e-3)
+    # A shorter clip gives the same predictions as the prefix of a longer one.
+    assert torch.allclose(pred(z[:, :2], act[:, :2]), out[:, :2], atol=1e-5)
+
+
+def test_ac_predictor_state_tokens():
+    pred = _tiny_ac_predictor(state_dim=3)
+    z, act, states = torch.randn(1, 3, 6, 8), torch.randn(1, 3, 2), torch.randn(1, 3, 3)
+    out = pred(z, act, states)
+    assert out.shape == (1, 3, 6, 8)
+    later = states.clone()
+    later[:, 2] += 1.0
+    assert torch.allclose(pred(z, act, later)[:, :2], out[:, :2], atol=1e-6)
+    with pytest.raises(ValueError, match="states"):
+        pred(z, act)
+    with pytest.raises(ValueError, match="state_dim=0"):
+        VJEPA2ACWorldModel(_tiny_encoder(), pred, history_size=2)
+
+
+@pytest.mark.parametrize("video", [False, True])
+def test_vjepa2_ac_world_model_freezes_encoder_and_plans(video):
+    torch.manual_seed(0)
+    if video:
+        encoder = VideoViTEncoder(num_frames=2, img_size=28, patch_size=7, tubelet_size=2, embed_dim=32, depth=1, heads=4)
+        grid = (encoder.h_grid, encoder.w_grid)
+    else:
+        encoder, grid = _tiny_encoder(), 4
+    predictor = ACPredictor(32, action_dim=2, grid_size=grid, pred_dim=24, depth=1, heads=2)
+    model = VJEPA2ACWorldModel(encoder, predictor, history_size=2).train()
+    assert not encoder.training and not any(p.requires_grad for p in encoder.parameters())
+    assert all(p.requires_grad for p in predictor.parameters())
+
+    pixels = torch.randn(2, 3, 3, 28, 28)
+    emb = model.encode_pixels(pixels)
+    assert emb.shape == (2, 3, 16, 32)
+    # Layer-normed tokens: zero mean and unit (biased) variance over D.
+    assert torch.allclose(emb.mean(-1), torch.zeros(2, 3, 16), atol=1e-5)
+    assert torch.allclose(emb.var(-1, unbiased=False), torch.ones(2, 3, 16), atol=1e-3)
+    assert model.predict(emb, torch.randn(2, 3, 2)).shape == (2, 3, 16, 32)
+    assert model.rollout(emb[:, :1], torch.randn(2, 4, 2)).shape == (2, 5, 16, 32)
+
+    # L1 goal energy on the last step: mean |pred - goal| over tokens and channels.
+    pred_emb, goal = torch.zeros(1, 2, 3, 16, 32), torch.zeros(1, 1, 16, 32)
+    pred_emb[0, 1, -1] = 2.0
+    pred_emb[0, 0, 0] = 5.0  # Earlier steps do not count.
+    assert torch.allclose(model.goal_cost(pred_emb, goal), torch.tensor([[0.0, 2.0]]))
+
+    for name in ("cem", "mppi", "grad"):
+        plan = build_planner(name, model, horizon=2, num_samples=8, n_steps=2).plan(pixels[:, :2], pixels[:, 2:], action_dim=2)
+        assert plan.shape == (2, 2, 2)
+    assert model.training and not encoder.training  # Planning restores the modes.

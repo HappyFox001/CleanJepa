@@ -1,5 +1,6 @@
-"""recipes/train_ijepa.py and recipes/train_vjepa.py."""
+"""recipes/train_ijepa.py, recipes/train_vjepa.py, and recipes/train_vjepa2_ac.py."""
 
+import json
 import sys
 import types
 
@@ -117,7 +118,6 @@ def test_masked_recipes_schedules_and_exact_resume(monkeypatch, tmp_path, recipe
         run("--lr", "0.5", "--resume", str(tmp_path / "full" / f"{name}_epoch_01.pt"))
 
 
-
 class _StopTraining(Exception):
     pass
 
@@ -184,3 +184,77 @@ def test_masked_recipes_refuse_checkpoints_without_protocol(monkeypatch, tmp_pat
     monkeypatch.setattr(sys, "argv", [f"{recipe}.py", *tiny, "--epochs", "1", "--resume", str(path)])  # Only the protocol differs.
     with pytest.raises(SystemExit, match="protocol mismatch"):
         _load_recipe(recipe).main()
+
+
+TINY_AC_ARGS = [
+    "--synthetic", "--enc-dim", "16", "--enc-depth", "1", "--enc-heads", "2", "--pred-dim", "24",
+    "--pred-depth", "1", "--pred-heads", "2", "--batch-size", "32", "--val-batches", "1", "--log-every", "4",
+]  # fmt: skip
+
+
+def test_vjepa2_ac_losses_and_schedule_known_answers():
+    ac = _load_recipe("train_vjepa2_ac")
+
+    class Copy:
+        """Predicts that every frame repeats: z_{t+1} = z_t."""
+
+        def predict(self, emb, act):
+            return emb
+
+    gen = torch.Generator().manual_seed(0)
+    h, actions = torch.randn(2, 4, 3, 5, generator=gen), torch.randn(2, 4, 2, generator=gen)
+    tf, ar = ac.ac_losses(Copy(), h, actions, auto_steps=3, loss_exp=1.0)
+    assert torch.allclose(tf, (h[:, 1:] - h[:, :-1]).abs().mean())
+    # Copying keeps the rollout at frame 0: frames 1..3 are all compared with h_0.
+    assert torch.allclose(ar, (h[:, 1:4] - h[:, :1]).abs().mean())
+    tf2, _ = ac.ac_losses(Copy(), h, actions, auto_steps=1, loss_exp=2.0)
+    assert torch.allclose(tf2, (h[:, 1:] - h[:, :-1]).pow(2).mean() / 2)
+
+    # Warmup-stable-decay: linear from start to 1 over 10 steps, flat, linear to 0 over the last 20.
+    f = ac.wsd_lambda(total_steps=100, warmup_steps=10, anneal_steps=20, start=0.2, final=0.0)
+    assert f(0) == pytest.approx(0.2 + 0.8 * 0.1) and f(8) == pytest.approx(0.2 + 0.8 * 0.9)
+    assert f(9) == f(79) == 1.0
+    assert f(89) == pytest.approx(0.5) and f(99) == pytest.approx(0.0)
+
+
+def test_vjepa2_ac_recipe_trains_resumes_exactly_and_plans(tmp_path):
+    ac = _load_recipe("train_vjepa2_ac")
+
+    def run(*extra):
+        ac.main([*TINY_AC_ARGS, "--epochs", "2", *extra])
+
+    run("--save-dir", str(tmp_path / "full"), "--plan-episodes", "4", "--plan-samples", "8", "--plan-iters", "2")
+    run("--save-dir", str(tmp_path / "resumed"), "--resume", str(tmp_path / "full" / "epoch_01.pt"))
+    full, resumed = (torch.load(tmp_path / d / "epoch_02.pt", map_location="cpu") for d in ("full", "resumed"))
+    assert full["format"] == "cleanjepa.vjepa2_ac/v1" and full["global_step"] == 16
+    assert all(torch.equal(full["model"][k], resumed["model"][k]) for k in full["model"])
+    first = torch.load(tmp_path / "full" / "epoch_01.pt", map_location="cpu")
+    # Only the predictor trains; the frozen encoder is saved unchanged.
+    assert all(torch.equal(first["model"][k], full["model"][k]) for k in full["model"] if k.startswith("encoder."))
+    assert not all(torch.equal(first["model"][k], full["model"][k]) for k in full["model"] if k.startswith("predictor."))
+
+    rows = [json.loads(line) for line in (tmp_path / "full" / "metrics.jsonl").read_text().splitlines()]
+    assert {"val_tf_loss", "val_rollout_loss", "val_copy_loss"} <= set().union(*rows)
+    plan = rows[-1]
+    assert plan["planner"] == "cem" and 0 <= plan["plan_error"] <= 1 and 0 <= plan["noop_error"] <= 1
+
+    with pytest.raises(SystemExit, match="mismatch"):
+        run("--lr", "1e-3", "--resume", str(tmp_path / "full" / "epoch_01.pt"))
+    with pytest.raises(SystemExit, match="auto-steps"):
+        ac.main([*TINY_AC_ARGS, "--num-frames", "2", "--auto-steps", "2"])
+
+
+def test_vjepa2_ac_recipe_loads_a_train_vjepa_encoder(monkeypatch, tmp_path):
+    vjepa_args = ["--epochs", "1", "--batch-size", "8", "--num-frames", "4", "--img-size", "16", "--patch-size", "4",
+                  "--embed-dim", "16", "--heads", "2", "--depth", "1", "--pred-depth", "1", "--save-dir", str(tmp_path / "vjepa")]  # fmt: skip
+    monkeypatch.setattr(sys, "argv", ["train_vjepa.py", *vjepa_args])
+    _load_recipe("train_vjepa").main()
+    enc_ckpt = tmp_path / "vjepa" / "vjepa_epoch_01.pt"
+
+    ac = _load_recipe("train_vjepa2_ac")
+    ac.main([*TINY_AC_ARGS, "--epochs", "1", "--encoder-ckpt", str(enc_ckpt), "--save-dir", str(tmp_path / "ac")])
+    saved = torch.load(tmp_path / "ac" / "epoch_01.pt", map_location="cpu")
+    target = torch.load(enc_ckpt, map_location="cpu")["target"]
+    assert torch.equal(saved["model"]["encoder.blocks.0.qkv.weight"], target["blocks.0.qkv.weight"])
+    # One frame fills one tubelet slot, so the first 16 of the 2 * 16 positional embeddings are kept.
+    assert torch.equal(saved["model"]["encoder.pos_embed"], target["pos_embed"][:, :16])

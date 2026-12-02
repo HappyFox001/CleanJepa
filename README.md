@@ -89,6 +89,7 @@ python recipes/toy_benchmark.py --out runs/toy_bench --methods lewm,lpwm,vicreg 
 | VICReg world model | [VICReg](https://arxiv.org/abs/2105.04906) | `train_wm.py --reg vicreg` | `VICReg` |
 | I-JEPA | [I-JEPA](https://arxiv.org/abs/2301.08243) | `train_ijepa.py` | `ViTEncoder`, `EMAEncoder` |
 | V-JEPA | [V-JEPA](https://arxiv.org/abs/2404.08471) | `train_vjepa.py` | `VideoViTEncoder`, `EMAEncoder` |
+| V-JEPA 2-AC | [V-JEPA 2](https://arxiv.org/abs/2506.09985) | `train_vjepa2_ac.py` | `ACPredictor`, `VJEPA2ACWorldModel` on a frozen encoder |
 
 World models plan with `CEMSolver`, `MPPISolver`, or `GradientPlanner`. Each recipe lists its
 differences from the official code in its docstring.

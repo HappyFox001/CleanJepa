@@ -36,6 +36,7 @@ jobs:
           python recipes/train_wm.py --synthetic --epochs 1 --batch-size 16 --embed-dim 32 --enc-depth 2 --enc-heads 4 --pred-depth 2 --pred-heads 4 --log-every 8
           python recipes/train_ijepa.py --epochs 1 --batch-size 32 --embed-dim 32 --heads 4
           python recipes/train_vjepa.py --epochs 1 --batch-size 8 --num-frames 4 --img-size 28 --patch-size 7 --embed-dim 32 --heads 4 --depth 2
+          python recipes/train_vjepa2_ac.py --synthetic --epochs 1 --batch-size 32 --enc-dim 32 --enc-depth 1 --enc-heads 4 --pred-dim 48 --pred-depth 2 --pred-heads 4 --log-every 4
 
   # The oldest versions pyproject.toml promises (python >= 3.10, torch >= 2.1). A separate job keeps
   # the required "test" check name unchanged.

@@ -33,6 +33,7 @@ from cleanjepa.evaluation import (
 
 # Models
 from cleanjepa.models import (
+    ACPredictor,
     ActionEmbedder,
     ARPredictor,
     FrozenDINOv2Encoder,
@@ -41,6 +42,7 @@ from cleanjepa.models import (
     TokenPredictor,
     VideoViTEncoder,
     ViTEncoder,
+    VJEPA2ACWorldModel,
 )
 
 # Planners
@@ -88,6 +90,7 @@ __all__ = [
     "rollout_mse",
     "surprise_scores",
     # Models
+    "ACPredictor",
     "ActionEmbedder",
     "ARPredictor",
     "FrozenDINOv2Encoder",
@@ -96,6 +99,7 @@ __all__ = [
     "TokenPredictor",
     "VideoViTEncoder",
     "ViTEncoder",
+    "VJEPA2ACWorldModel",
     # Planners
     "CEMSolver",
     "GradientPlanner",
