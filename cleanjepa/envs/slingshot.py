@@ -382,13 +382,14 @@ def oracle_action(
         gen: Generator for the CEM noise.
         horizon: Planned macro steps.
         samples: Candidate plans per game per iteration (S).
-        elites: Plans kept per iteration.
+        elites: Plans kept per iteration (at most `samples`).
         iters: CEM iterations.
 
     Returns:
         (B, 2) thrust to hold for the next macro step.
     """
     B, device = state.pos.size(0), state.pos.device
+    elites = min(elites, samples)
     idx = torch.arange(B, device=device).repeat_interleave(samples)
     sub_state = State(state.pos[idx], state.vel[idx], state.crashed[idx])
     sub_layout = layout.index(idx)
