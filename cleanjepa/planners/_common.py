@@ -42,3 +42,36 @@ def prepare_context(
     init_emb = model.encode_pixels(init_pixels)  # (B, H, ...)
     goal_emb = model.encode_pixels(goal_pixels)[:, -1:]  # (B, 1, ...)
     return init_emb.repeat_interleave(S, dim=0), past_actions.repeat_interleave(S, dim=0), goal_emb
+
+
+@torch.no_grad()
+def rollout_costs(
+    model: JEPAWorldModel,
+    init_flat: torch.Tensor,
+    act_seq: torch.Tensor,
+    goal_emb: torch.Tensor,
+    num_candidates: int,
+    max_batch: int | None = None,
+) -> torch.Tensor:
+    """Roll out every candidate plan and score it against the goal.
+
+    Candidates are independent in eval mode, so rolling them out `max_batch` rows at a time gives
+    the same costs while bounding peak memory; patch-token models with hundreds of candidates
+    otherwise need memory proportional to B * S at once.
+
+    Args:
+        model: World model in eval mode.
+        init_flat: (B * S, H, ...) repeated initial latents from `prepare_context`.
+        act_seq: (B * S, H - 1 + K, A) past and candidate actions.
+        goal_emb: (B, 1, ...) goal latents.
+        num_candidates: Candidate plans S per batch item.
+        max_batch: Rows rolled out per chunk (None: all at once).
+
+    Returns:
+        (B, S) goal costs.
+    """
+    rows = init_flat.size(0)
+    step = rows if max_batch is None else max(1, max_batch)
+    rollout = torch.cat([model.rollout(init_flat[i : i + step], act_seq[i : i + step]) for i in range(0, rows, step)])
+    rollout = rollout.reshape(rows // num_candidates, num_candidates, *rollout.shape[1:])  # (B, S, H + K, ...)
+    return model.goal_cost(rollout, goal_emb)

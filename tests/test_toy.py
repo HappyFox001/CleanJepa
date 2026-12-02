@@ -223,7 +223,7 @@ def test_toy_benchmark_end_to_end(tmp_path, capsys):
     pytest.importorskip("hdf5plugin")
     bench = _load_recipe("toy_benchmark")
     out = tmp_path / "bench"
-    argv = ["--out", str(out), "--methods", "lewm", "--seeds", "0", "--epochs", "1", "--episodes", "12",
+    argv = ["--out", str(out), "--methods", "lewm", "--seeds", "0", "--epochs", "2", "--episodes", "12",
             "--num-eval", "2",
             "--train-args", "--embed-dim 32 --enc-depth 1 --pred-depth 1 --batch-size 8 --num-workers 0",
             "--probe-args", "--batch-size 16 --max-frames 64 --surprise-windows 16",
@@ -233,6 +233,7 @@ def test_toy_benchmark_end_to_end(tmp_path, capsys):
     plan = json.loads((out / "results" / "plan_lewm_s0.json").read_text())
     assert probe["config"]["model"]["preset"] == "toy,lewm" and plan["config"]["model"]["preset"] == "toy,lewm"
     assert set(plan["metrics"]) == {"success_rate", "random/success_rate", "plan_ms"}
+    assert [p.name for p in (out / "runs" / "lewm_s0").glob("*.pt")] == ["epoch_02.pt"]
     table = (out / "table_probe.md").read_text().splitlines()
     assert table[0].startswith("| config.model.preset | probe_r2_mean") and "toy,lewm" in table[2]
     # A second call finds every output and runs nothing again.

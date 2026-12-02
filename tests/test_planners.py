@@ -139,3 +139,22 @@ def test_mppi_control_cost_is_optional():
     assert torch.equal(plan(), plan(control_cost=0.0))
     assert not torch.equal(plan(), plan(control_cost=50.0))
 
+
+
+@pytest.mark.parametrize("representation", ["cls", "patches"])
+def test_chunked_rollouts_give_the_same_plan(representation):
+    # Candidates are independent in eval mode, so evaluating them in chunks (here 7 rows, which does
+    # not divide B * S = 32) only bounds memory: the costs, and therefore the plan, are unchanged.
+    model = JEPAWorldModel(
+        _tiny_encoder(), action_dim=2, embed_dim=32, history_size=2, representation=representation, **TINY_MODEL
+    ).eval()
+    init_px, goal_px = torch.randn(2, 2, 3, 28, 28), torch.randn(2, 1, 3, 28, 28)
+    for make in (
+        lambda chunk: CEMSolver(model, horizon=3, num_samples=16, topk=4, n_steps=3, max_batch=chunk),
+        lambda chunk: MPPISolver(model, horizon=3, num_samples=16, n_steps=3, max_batch=chunk),
+    ):
+        plans = []
+        for chunk in (None, 7):
+            torch.manual_seed(0)
+            plans.append(make(chunk).plan(init_px, goal_px, action_dim=2))
+        torch.testing.assert_close(plans[1], plans[0], rtol=1e-5, atol=1e-6)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 
 from cleanjepa.models.jepa import JEPAWorldModel
-from cleanjepa.planners._common import prepare_context
+from cleanjepa.planners._common import prepare_context, rollout_costs
 from cleanjepa.utils import eval_mode
 
 
@@ -21,6 +21,7 @@ class CEMSolver:
         var_scale: Initial sampling standard deviation.
         min_std: Lower bound on sampling std to avoid premature collapse.
         action_clip: Optional symmetric bound [-action_clip, action_clip] on sampled actions.
+        max_batch: Candidate rollouts evaluated at once (None: all B * S); bounds memory, same result.
     """
 
     def __init__(
@@ -33,6 +34,7 @@ class CEMSolver:
         var_scale: float = 1.0,
         min_std: float = 1e-3,
         action_clip: float | None = None,
+        max_batch: int | None = None,
     ):
         if not 1 <= topk <= num_samples:
             raise ValueError(f"topk={topk} must be in [1, num_samples={num_samples}]")
@@ -44,6 +46,7 @@ class CEMSolver:
         self.var_scale = var_scale
         self.min_std = min_std
         self.action_clip = action_clip
+        self.max_batch = max_batch
 
     @torch.no_grad()
     def plan(
@@ -80,9 +83,7 @@ class CEMSolver:
                     candidates = candidates.clamp(-self.action_clip, self.action_clip)
                 act_seq = torch.cat([past_flat, candidates.reshape(B * S, self.horizon, action_dim)], dim=1)
 
-                rollout_emb = self.model.rollout(init_flat, act_seq)
-                rollout_emb = rollout_emb.reshape(B, S, *rollout_emb.shape[1:])
-                costs = self.model.goal_cost(rollout_emb, goal_emb)  # (B, S)
+                costs = rollout_costs(self.model, init_flat, act_seq, goal_emb, S, self.max_batch)  # (B, S)
 
                 elite_idx = costs.topk(self.topk, dim=1, largest=False).indices  # (B, topk)
                 gather_idx = elite_idx.unsqueeze(-1).unsqueeze(-1).expand(-1, -1, self.horizon, action_dim)

@@ -70,6 +70,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--threshold", type=float, default=0.1, help="Success distance in position units.")
     p.add_argument("--num-samples", type=int, default=300, help="CEM/MPPI candidates per iteration.")
     p.add_argument("--n-steps", type=int, default=30, help="Planner iterations per replanning step.")
+    p.add_argument("--max-batch", type=int, default=None, help="Candidate rollouts at once (bounds memory).")
     p.add_argument("--size", type=int, default=IMG_SIZE, help="Rendered frame size (resized to the model's).")
     p.add_argument("--step-size", type=float, default=STEP_SIZE)
     p.add_argument("--seed", type=int, default=0)
@@ -210,7 +211,7 @@ def main() -> None:
         if cfg.get("frameskip") != 1 or action_dim != 2:
             raise SystemExit(f"Need a --frameskip 1 checkpoint with 2-D actions, got frameskip={cfg.get('frameskip')} "
                              f"and action_dim={action_dim}.")  # fmt: skip
-        planner = build_planner(args.planner, model, args.horizon, args.num_samples, args.n_steps)
+        planner = build_planner(args.planner, model, args.horizon, args.num_samples, args.n_steps, args.max_batch)
         policy = PlannerPolicy(model, planner, goal, action_stats["mean"], action_stats["std"], cfg["img_size"], args.size)
         metrics["success_rate"] = run(policy)["success"].float().mean().item()
         metrics["plan_ms"] = 1000 * sum(policy.plan_seconds) / len(policy.plan_seconds)

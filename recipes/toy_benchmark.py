@@ -11,7 +11,8 @@ confidence interval across seeds.
 
 Every stage is an ordinary command (`--dry-run` prints them all), so any cell of the table can be
 re-run alone. A stage whose output already exists is skipped, so an interrupted benchmark resumes
-where it stopped; a training run resumes from its newest checkpoint. Runs execute in parallel,
+where it stopped; a training run resumes from its newest checkpoint. Once a run finishes training,
+only its final checkpoint is kept (`--keep-checkpoints` keeps all). Runs execute in parallel,
 `--jobs-per-gpu` at a time on each GPU in `--gpus`.
 
 The dataset seed is fixed (`--data-seed`) so all methods and training seeds see the same data; the
@@ -53,6 +54,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--train-args", type=str, default="", help="Extra train_wm.py flags, e.g. '--amp bf16'.")
     p.add_argument("--probe-args", type=str, default="", help="Extra probe_wm.py flags.")
     p.add_argument("--plan-args", type=str, default="", help="Extra eval_toy.py flags.")
+    p.add_argument("--keep-checkpoints", action="store_true", help="Keep every epoch's checkpoint, not just the last.")
     p.add_argument("--dry-run", action="store_true", help="Print the commands without running them.")
     return p.parse_args(argv)
 
@@ -99,6 +101,13 @@ def summary_commands(args: argparse.Namespace) -> list[tuple[Path, list[str]]]:
     ]  # fmt: skip
 
 
+def prune_checkpoints(final: Path) -> None:
+    """Delete a finished run's per-epoch checkpoints except `final`; train_wm.py saves one per epoch."""
+    for ckpt in final.parent.glob("epoch_*.pt"):
+        if ckpt != final:
+            ckpt.unlink()
+
+
 def execute(output: Path, cmd: list[str], log: Path, env: dict[str, str] | None = None) -> None:
     """Run one stage unless its output exists; append its output to `log`."""
     if output.exists():
@@ -139,6 +148,8 @@ def main(argv: list[str] | None = None) -> None:
             log = out / "runs" / f"{method}_s{seed}" / "log.txt"
             for output, cmd in run_commands(args, data, method, seed):
                 execute(output, cmd, log, env)
+                if output.suffix == ".pt" and not args.keep_checkpoints:
+                    prune_checkpoints(output)
             print(f"done {method} seed={seed}", flush=True)
         finally:
             slots.put(gpu)
