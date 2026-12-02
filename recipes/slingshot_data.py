@@ -7,19 +7,40 @@ of three scripted pilots, so the data covers arriving and stopping, wandering, a
     wander  (35%)  smooth random thrust (an Ornstein-Uhlenbeck process)
     coast   (15%)  mostly no thrust, with occasional bursts
 
-Row t of the file holds frame t and the thrust applied between frames t and t + 1. Each frame shows
-the exhaust flame of the previous thrust. Extra columns (level, ship state, target) are stored for
-analysis and are ignored by training.
+The file uses the LeWM / stable-worldmodel layout of `HDF5TrajectoryDataset`, one row per physics
+step:
 
+  pixels       uint8   (N, H, W, 3)   frame t (shows the exhaust flame of the previous thrust)
+  action       float32 (N, 2)         thrust from step t to step t + 1, in [-1, 1]
+  pos, vel     float32 (N, 2)         ship state at step t (probe targets)
+  crashed      bool    (N,)
+  target       float32 (N, 2)         target ring centre
+  level, mode  int8    (N,)           level 1..4 and pilot 0..2
+  episode_idx  int64   (N,)
+  step_idx     int64   (N,)           t within the episode
+
+Train with `--frameskip 5` (`slingshot.FRAMESKIP`): one model step is one macro step of five
+physics steps, and its action is the five thrusts in order (10-D). `eval_slingshot.py` only accepts
+checkpoints with that frameskip. Extra columns are ignored by training.
+
+All random draws use a CPU generator seeded with `--seed`, so the layouts, starts, pilots, and
+actions do not depend on the device; simulation and rendering run on the GPU when available.
+
+There is no official counterpart; the game is defined in `cleanjepa/envs/slingshot.py`.
 Requires the `[wm]` extras (`h5py`, `hdf5plugin`, `numpy`).
 
-Example:
-  python recipes/slingshot_data.py --out data/slingshot_train.h5 --episodes 2000 --seed 0
+Pipeline:
+  python recipes/slingshot_data.py --out data/slingshot/train.h5 --episodes 2000 --size 64 --seed 0
+  python recipes/train_wm.py --data data/slingshot/train.h5 --frameskip 5 --img-size 64 \
+      --patch-size 8 --epochs 10 --save-dir runs/slingshot
+  python recipes/eval_slingshot.py --ckpt runs/slingshot/epoch_10.pt --size 64 \
+      --out runs/slingshot/eval.json
 """
 
 from __future__ import annotations
 
 import argparse
+import sys
 import time
 from pathlib import Path
 
@@ -47,12 +68,22 @@ def scripted_actions(
     params: dict[str, torch.Tensor],
     gen: torch.Generator,
 ) -> torch.Tensor:
-    """(B, 2) thrust for each game's pilot. `params` holds per-game state and is updated in place."""
+    """(B, 2) thrust for each game's pilot. `params` holds per-game state and is updated in place.
+
+    `gen` is a CPU generator; draws are moved to the game's device.
+    """
     B, device = state.pos.size(0), state.pos.device
+
+    def rand(*shape: int) -> torch.Tensor:
+        return torch.rand(*shape, generator=gen).to(device)
+
+    def randn(*shape: int) -> torch.Tensor:
+        return torch.randn(*shape, generator=gen).to(device)
+
     # Pilot: PD control towards a waypoint, cancelling part of the gravity.
     reached = (state.pos - params["waypoint"]).norm(dim=-1) < 0.05
-    new_waypoint = sling.WALL + 0.1 + torch.rand(B, 2, generator=gen, device=device) * (1 - 2 * sling.WALL - 0.2)
-    to_target = torch.rand(B, generator=gen, device=device) < 0.6
+    new_waypoint = sling.WALL + 0.1 + rand(B, 2) * (1 - 2 * sling.WALL - 0.2)
+    to_target = rand(B) < 0.6
     new_waypoint = torch.where(to_target[:, None], layout.target, new_waypoint)
     params["waypoint"] = torch.where((reached & ~to_target)[:, None], new_waypoint, params["waypoint"])
     error = params["waypoint"] - state.pos
@@ -60,27 +91,38 @@ def scripted_actions(
     pd = pd - params["gcomp"][:, None] * sling.gravity(state.pos, layout.planets) / sling.THRUST
 
     # Wander: a smooth random walk of the thrust.
-    params["ou"] = 0.9 * params["ou"] + 0.35 * torch.randn(B, 2, generator=gen, device=device)
+    params["ou"] = 0.9 * params["ou"] + 0.35 * randn(B, 2)
     # Coast: rare short bursts.
-    burst = torch.rand(B, 1, generator=gen, device=device) < 0.05
-    coast = torch.where(burst, torch.randn(B, 2, generator=gen, device=device), torch.zeros(B, 2, device=device))
+    burst = rand(B, 1) < 0.05
+    coast = torch.where(burst, randn(B, 2), torch.zeros(B, 2, device=device))
 
-    noise = 0.15 * torch.randn(B, 2, generator=gen, device=device)
+    noise = 0.15 * randn(B, 2)
     action = torch.where((mode == 0)[:, None], pd + noise, torch.where((mode == 1)[:, None], params["ou"], coast))
     return action.clamp(-1, 1)
 
 
 @torch.no_grad()
 def simulate(level: torch.Tensor, steps: int, size: int, gen: torch.Generator) -> dict[str, torch.Tensor]:
-    """Play one batch of (B,) games for `steps` physics steps and return per-step tensors."""
+    """Play one batch of (B,) games for `steps` physics steps.
+
+    Args:
+        level: (B,) levels on the simulation device.
+        steps: Physics steps T per game.
+        size: Frame height and width.
+        gen: CPU generator for every random draw.
+
+    Returns:
+        Per-step tensors with leading (B, T): pixels uint8 (B, T, H, W, 3), action, pos, vel,
+        target (B, T, 2), and crashed, level, mode (B, T).
+    """
     device = level.device
     B = level.size(0)
     layout = sling.sample_layouts(level, gen, device)
     state = sling.sample_starts(layout, gen)
-    mode = torch.multinomial(torch.tensor([0.5, 0.35, 0.15], device=device), B, replacement=True, generator=gen)
+    mode = torch.multinomial(torch.tensor([0.5, 0.35, 0.15]), B, replacement=True, generator=gen).to(device)
 
     def uniform(lo: float, hi: float) -> torch.Tensor:
-        return lo + (hi - lo) * torch.rand(B, generator=gen, device=device)
+        return lo + (hi - lo) * torch.rand(B, generator=gen).to(device)
 
     params = {
         "waypoint": layout.target.clone(),
@@ -122,7 +164,7 @@ def main() -> None:
         raise SystemExit("Install the HDF5 extras (`pip install -e '.[wm]'`) to write datasets.") from exc
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    gen = torch.Generator(device=device).manual_seed(args.seed)
+    gen = torch.Generator().manual_seed(args.seed)
     levels = torch.tensor([int(x) for x in args.levels.split(",")], device=device)
     if not set(levels.tolist()) <= set(sling.LEVELS):
         raise SystemExit(f"--levels must be a subset of {sorted(sling.LEVELS)}")
@@ -135,10 +177,9 @@ def main() -> None:
     s = args.size
     t0 = time.time()
     with h5py.File(out, "w") as f:
-        f.attrs["game"] = "slingshot"
-        f.attrs["frameskip_hint"] = sling.FRAMESKIP
-        f.attrs["seed"] = args.seed
-        f.attrs["levels"] = args.levels
+        f.attrs.update({"world": "cleanjepa.slingshot", "frameskip_hint": sling.FRAMESKIP, "seed": args.seed,
+                        "levels": args.levels, "episodes": args.episodes, "steps": args.steps, "size": s,
+                        "command": " ".join(sys.argv)})  # fmt: skip
         cols = {
             "pixels": f.create_dataset(
                 "pixels", (n_rows, s, s, 3), dtype="uint8", chunks=(1, s, s, 3), **hdf5plugin.Blosc(cname="lz4")
@@ -150,8 +191,8 @@ def main() -> None:
             "target": f.create_dataset("target", (n_rows, 2), dtype="float32"),
             "level": f.create_dataset("level", (n_rows,), dtype="int8"),
             "mode": f.create_dataset("mode", (n_rows,), dtype="int8"),
-            "episode_idx": f.create_dataset("episode_idx", (n_rows,), dtype="int32"),
-            "step_idx": f.create_dataset("step_idx", (n_rows,), dtype="int32"),
+            "episode_idx": f.create_dataset("episode_idx", (n_rows,), dtype="int64"),
+            "step_idx": f.create_dataset("step_idx", (n_rows,), dtype="int64"),
         }
         for start in range(0, args.episodes, args.batch):
             B = min(args.batch, args.episodes - start)

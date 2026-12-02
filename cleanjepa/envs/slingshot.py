@@ -9,7 +9,16 @@ Each episode draws a new layout, and four levels add one difficulty each:
     4 starfield  background stars flicker at random every frame (a visual distractor)
 
 Everything is batched pure PyTorch, so data can be generated and rendered on the GPU. The same
-constants drive the playable web version, so keep them in sync with that page.
+constants drive the playable web version (`web/slingshot/physics.js`), so keep them in sync with
+that page.
+
+Randomness: every random draw uses the given `torch.Generator` on that generator's own device and
+is then moved to the game's device, so a CPU generator with a fixed seed gives the same layouts,
+starts, and flicker on any device.
+
+World-model evaluation follows the LeWM protocol (plan towards a goal frame with model predictive
+control, and surprise on physically impossible transitions); see `recipes/eval_slingshot.py`. The
+game has no official counterpart.
 
 Shapes: B = batch of games, P = planets, K = asteroids, S = stars, H x W = image size.
 """
@@ -45,6 +54,18 @@ TARGET = (0.498, 0.878, 0.761)  # mint
 SHIP = (1.000, 0.957, 0.863)  # cream
 FLAME = (1.000, 0.702, 0.278)  # amber
 STAR = (0.812, 0.890, 1.000)
+
+
+def _rand(gen: torch.Generator | None, device: torch.device, *shape: int) -> torch.Tensor:
+    """Uniform [0, 1) draws on the generator's device, moved to `device` (see the module docstring)."""
+    source = gen.device if gen is not None else device
+    return torch.rand(*shape, generator=gen, device=source).to(device)
+
+
+def _randn(gen: torch.Generator | None, device: torch.device, *shape: int) -> torch.Tensor:
+    """Standard normal draws on the generator's device, moved to `device`."""
+    source = gen.device if gen is not None else device
+    return torch.randn(*shape, generator=gen, device=source).to(device)
 
 
 @dataclass(frozen=True)
@@ -99,7 +120,7 @@ def _place(
         this for layouts with enough free space that this is vanishingly rare.
     """
     lo = WALL + radius[:, None, None]
-    cand = lo + torch.rand(B, tries, 2, generator=gen, device=device) * (1 - 2 * lo)
+    cand = lo + _rand(gen, device, B, tries, 2) * (1 - 2 * lo)
     ok = torch.ones(B, tries, dtype=torch.bool, device=device)
     for centres, radii in clearance:
         dist = (cand[:, :, None] - centres[:, None]).norm(dim=-1)  # (B, tries, M)
@@ -112,14 +133,24 @@ def _place(
 def sample_layouts(
     level: torch.Tensor, gen: torch.Generator | None = None, device: torch.device | str = "cpu"
 ) -> Layout:
-    """Draw random layouts for (B,) levels, deterministically for a given generator."""
+    """Draw random layouts for (B,) levels.
+
+    Args:
+        level: (B,) level numbers in 1..4.
+        gen: Random generator (default: a CPU generator seeded with 0). The same generator state
+            gives the same layouts.
+        device: Device of the returned tensors.
+
+    Returns:
+        A Layout of B games on `device`.
+    """
     device = torch.device(device)
     level = level.to(device)
     B = level.size(0)
-    gen = gen if gen is not None else torch.Generator(device=device).manual_seed(0)
+    gen = gen if gen is not None else torch.Generator().manual_seed(0)
 
     def uniform(lo: float, hi: float, *shape: int) -> torch.Tensor:
-        return lo + (hi - lo) * torch.rand(B, *shape, generator=gen, device=device)
+        return lo + (hi - lo) * _rand(gen, device, B, *shape)
 
     target = _place(B, [], torch.full((B,), TARGET_RADIUS, device=device), 0.0, gen, device)
     placed = [(target[:, None], torch.full((B, 1), TARGET_RADIUS, device=device))]
@@ -132,7 +163,8 @@ def sample_layouts(
         planets[:, i, 2] = r
         placed.append((planets[:, i : i + 1, :2], planets[:, i : i + 1, 2]))
 
-    n_asteroids = torch.where(level >= 3, torch.randint(3, MAX_ASTEROIDS + 1, (B,), generator=gen, device=device), 0)
+    drawn = torch.randint(3, MAX_ASTEROIDS + 1, (B,), generator=gen, device=gen.device).to(device)
+    n_asteroids = torch.where(level >= 3, drawn, 0)
     asteroids = torch.zeros(B, MAX_ASTEROIDS, 3, device=device)
     for i in range(MAX_ASTEROIDS):
         r = uniform(0.03, 0.05) * (n_asteroids > i)
@@ -140,12 +172,17 @@ def sample_layouts(
         asteroids[:, i, 2] = r
         placed.append((asteroids[:, i : i + 1, :2], asteroids[:, i : i + 1, 2]))
 
-    stars = torch.rand(B, NUM_STARS, 2, generator=gen, device=device)
+    stars = _rand(gen, device, B, NUM_STARS, 2)
     return Layout(level, planets, asteroids, target, stars)
 
 
 def sample_starts(layout: Layout, gen: torch.Generator, min_target_distance: float = 0.3) -> State:
-    """Draw clear start positions at least `min_target_distance` from the target, with a random drift."""
+    """Draw clear starts at least `min_target_distance` from the target, with a random drift.
+
+    Returns:
+        A State with pos and vel (B, 2) on the layout's device; the drift speed is uniform in
+        [0, START_SPEED) and its direction uniform.
+    """
     B, device = layout.level.size(0), layout.level.device
     obstacles = [
         (layout.planets[..., :2], layout.planets[..., 2]),
@@ -153,14 +190,18 @@ def sample_starts(layout: Layout, gen: torch.Generator, min_target_distance: flo
         (layout.target[:, None], torch.full((B, 1), min_target_distance - SHIP_RADIUS, device=device)),
     ]
     pos = _place(B, obstacles, torch.full((B,), SHIP_RADIUS, device=device), 0.05, gen, device)
-    angle = torch.rand(B, generator=gen, device=device) * 2 * math.pi
-    speed = torch.rand(B, generator=gen, device=device) * START_SPEED
+    angle = _rand(gen, device, B) * 2 * math.pi
+    speed = _rand(gen, device, B) * START_SPEED
     vel = speed[:, None] * torch.stack([angle.cos(), angle.sin()], dim=-1)
     return State(pos, vel, torch.zeros(B, dtype=torch.bool, device=device))
 
 
 def gravity(pos: torch.Tensor, planets: torch.Tensor) -> torch.Tensor:
-    """Softened gravity at (B, 2) positions from (B, P, 3) planets; radius-0 planets add nothing."""
+    """Softened gravity at (B, 2) positions from (B, P, 3) planets; radius-0 planets add nothing.
+
+    Returns:
+        (B, 2) velocity change per physics step.
+    """
     delta = planets[..., :2] - pos[:, None]  # (B, P, 2)
     radius = planets[..., 2]
     # Mass grows with R^2, so every planet pulls with the same strength at its surface (below full thrust).
@@ -171,7 +212,17 @@ def gravity(pos: torch.Tensor, planets: torch.Tensor) -> torch.Tensor:
 
 
 def step(state: State, layout: Layout, action: torch.Tensor) -> State:
-    """Advance one physics step. action: (B, 2) thrust, clipped to the unit disc."""
+    """Advance one physics step (semi-implicit Euler: velocity first, then position).
+
+    Args:
+        state: Current state of B games.
+        layout: Their layouts.
+        action: (B, 2) thrust; thrust outside the unit disc is scaled back onto it.
+
+    Returns:
+        The next State. Walls zero the velocity component that hits them; touching a planet or
+        an asteroid crashes the ship, which then never moves again.
+    """
     action = action / action.norm(dim=-1, keepdim=True).clamp_min(1.0)
     vel = state.vel + THRUST * action + gravity(state.pos, layout.planets)
     vel = vel * (MAX_SPEED / vel.norm(dim=-1, keepdim=True).clamp_min(MAX_SPEED))
@@ -220,11 +271,17 @@ def render(
     thrust: torch.Tensor | None = None,
     gen: torch.Generator | None = None,
 ) -> torch.Tensor:
-    """Draw (B, 3, size, size) RGB frames in [0, 1] with anti-aliased edges.
+    """Draw RGB frames with anti-aliased edges.
 
     Args:
+        state: State of B games.
+        layout: Their layouts.
+        size: Image height and width (H = W = size).
         thrust: Optional (B, 2) last thrust, drawn as an exhaust flame behind the ship.
         gen: Generator for level-4 star flicker. The flicker is redrawn on every call.
+
+    Returns:
+        (B, 3, H, W) float frames in [0, 1]; image row 0 is the top of the field (y = 1).
     """
     B, device = state.pos.size(0), state.pos.device
     px = 1.0 / size
@@ -252,7 +309,7 @@ def render(
 
     # Stars: faint and steady, except on level 4, where each star's brightness flickers every frame.
     flicker = (layout.level == 4).float()[:, None]
-    noise = torch.rand(B, NUM_STARS, generator=gen, device=device)
+    noise = _rand(gen, device, B, NUM_STARS)
     brightness = 0.22 * (1 - flicker) + flicker * noise
     star = disc(dist(layout.stars), torch.full((B, NUM_STARS), 0.6 * px, device=device))
     img = paint(img, (star * brightness[..., None, None]).amax(dim=1), rgb(STAR))
@@ -315,7 +372,21 @@ def oracle_action(
 ) -> torch.Tensor:
     """Plan with the true simulator (CEM over constant-per-macro-step thrust) and return (B, 2).
 
-    This is the reference "oracle" for evaluation: if it cannot solve a layout, no model should.
+    This is the reference "oracle" for evaluation: a strong planner with exact dynamics, so a
+    layout it cannot solve is a hard layout rather than a model failure. It is not guaranteed to be
+    optimal.
+
+    Args:
+        state: Current state of B games.
+        layout: Their layouts.
+        gen: Generator for the CEM noise.
+        horizon: Planned macro steps.
+        samples: Candidate plans per game per iteration (S).
+        elites: Plans kept per iteration.
+        iters: CEM iterations.
+
+    Returns:
+        (B, 2) thrust to hold for the next macro step.
     """
     B, device = state.pos.size(0), state.pos.device
     idx = torch.arange(B, device=device).repeat_interleave(samples)
@@ -324,7 +395,7 @@ def oracle_action(
     mean = torch.zeros(B, horizon, 2, device=device)
     std = torch.full((B, horizon, 2), 0.8, device=device)
     for _ in range(iters):
-        noise = torch.randn(B, samples, horizon, 2, generator=gen, device=device)
+        noise = _randn(gen, device, B, samples, horizon, 2)
         plans = (mean[:, None] + std[:, None] * noise).clamp(-1, 1)
         cost = rollout_cost(sub_state, sub_layout, plans.reshape(B * samples, horizon, 2)).view(B, samples)
         top = cost.topk(elites, dim=1, largest=False).indices
@@ -334,5 +405,8 @@ def oracle_action(
 
 
 def with_teleport(state: State, offset: torch.Tensor) -> State:
-    """Move the ship by a (B, 2) offset without changing anything else (for surprise tests)."""
+    """Move the ship by a (B, 2) offset, clamped to the walls, keeping its velocity.
+
+    This is a physically impossible transition, used to test whether a world model is surprised.
+    """
     return replace(state, pos=(state.pos + offset).clamp(WALL, 1 - WALL))

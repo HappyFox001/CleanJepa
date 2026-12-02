@@ -76,26 +76,117 @@ def test_slingshot_success_and_render():
     assert changed.tolist() == [False, False, False, True]
 
 
-def test_slingshot_data_and_eval_scripts(monkeypatch, tmp_path, capsys):
-    pytest.importorskip("h5py")
-    pytest.importorskip("hdf5plugin")
-    data = tmp_path / "slingshot.h5"
-    argv = ["slingshot_data.py", "--out", str(data), "--episodes", "8", "--steps", "30", "--size", "32", "--batch", "4"]
+def test_slingshot_gravity_matches_the_closed_form():
+    from cleanjepa.envs import slingshot as sling
+
+    planets = torch.zeros(1, 2, 3)
+    planets[0, 0] = torch.tensor([0.5, 0.5, 0.1])
+    g = sling.gravity(torch.tensor([[0.7, 0.5]]), planets)
+    # g = GRAVITY * THRUST * R^2 * d / (|d|^2 + R^2)^(3/2), pointing at the planet; radius-0 slots add nothing.
+    expected = sling.GRAVITY * sling.THRUST * 0.1**2 * 0.2 / (0.2**2 + 0.1**2) ** 1.5
+    assert torch.allclose(g, torch.tensor([[-expected, 0.0]]), atol=1e-12, rtol=1e-5)
+
+
+def _write_data(monkeypatch, tmp_path, name="slingshot.h5", episodes=8, steps=30, size=32, seed=0):
+    out = tmp_path / name
+    argv = ["slingshot_data.py", "--out", str(out), "--episodes", str(episodes), "--steps", str(steps),
+            "--size", str(size), "--batch", "4", "--seed", str(seed)]  # fmt: skip
     monkeypatch.setattr(sys, "argv", argv)
     _load_recipe("slingshot_data").main()
+    return out
+
+
+def test_slingshot_data_follows_the_physics_and_the_seed(monkeypatch, tmp_path):
+    h5py = pytest.importorskip("h5py")
+    pytest.importorskip("hdf5plugin")
+    from cleanjepa.data import HDF5TrajectoryDataset
+    from cleanjepa.envs import slingshot as sling
+
+    path = _write_data(monkeypatch, tmp_path)
+    again = _write_data(monkeypatch, tmp_path, name="again.h5")
+    with h5py.File(path, "r") as f, h5py.File(again, "r") as g:
+        cols = {k: torch.from_numpy(f[k][:]) for k in ("pos", "vel", "crashed", "action", "level", "episode_idx", "step_idx")}
+        assert torch.equal(torch.from_numpy(f["pixels"][:]), torch.from_numpy(g["pixels"][:]))
+        assert f["pixels"].shape == (240, 32, 32, 3) and f.attrs["frameskip_hint"] == sling.FRAMESKIP
+    assert cols["episode_idx"].tolist() == [e for e in range(8) for _ in range(30)]
+    assert cols["step_idx"].tolist() == list(range(30)) * 8
+    assert cols["level"].tolist() == [1 + e % 4 for e in range(8) for _ in range(30)]
+
+    # Level 1 has no planets or asteroids, so the empty layout gives its exact next states.
+    rows = (cols["level"] == 1) & (cols["step_idx"] < 29)
+    empty = sling.Layout(cols["level"][rows], torch.zeros(int(rows.sum()), 2, 3),
+                         torch.zeros(int(rows.sum()), 5, 3), torch.zeros(int(rows.sum()), 2), torch.zeros(1))  # fmt: skip
+    state = sling.State(cols["pos"][rows], cols["vel"][rows], cols["crashed"][rows])
+    nxt = sling.step(state, empty, cols["action"][rows])
+    idx = rows.nonzero().squeeze(1) + 1
+    assert torch.allclose(nxt.pos, cols["pos"][idx], atol=1e-6) and torch.allclose(nxt.vel, cols["vel"][idx], atol=1e-6)
+
+    data = HDF5TrajectoryDataset(str(path), num_steps=4, frameskip=sling.FRAMESKIP, img_size=32)
+    assert data.action_dim == 2 * sling.FRAMESKIP and len(data) == 8 * (30 - 19)
+
+
+def test_slingshot_teleport_pairs_differ_only_in_the_last_frame():
+    eval_slingshot = _load_recipe("eval_slingshot")
+    sling, layout, state, _ = _game()
+    true, jumped, thrust = eval_slingshot.teleport_pairs(layout, state, history=3, size=32, offset=0.2, seed=0)
+    assert true.shape == jumped.shape == (4, 4, 32, 32, 3) and thrust.shape == (4, 3, sling.FRAMESKIP, 2)
+    assert torch.equal(true[:, :3], jumped[:, :3])
+    assert ((true[:, 3].int() - jumped[:, 3].int()).abs().flatten(1).amax(1) > 0).all()
+    # The true clip follows the physics: its last frame is the rendered state after three macro steps.
+    s = state
+    for t in range(3):
+        s = sling.macro_step(s, layout, thrust[:, t])
+    gen = torch.Generator().manual_seed(1)
+    for _ in range(3):  # Replay the flicker draws of the earlier frames.
+        sling.render(s, layout, 32, gen=gen)
+    expected = eval_slingshot.to_uint8(sling.render(s, layout, 32, thrust=thrust[:, 2, -1], gen=gen))
+    assert torch.equal(true[:, 3], expected)
+
+
+def test_slingshot_play_stops_finished_games_and_counts_steps():
+    eval_slingshot = _load_recipe("eval_slingshot")
+    sling, layout, state, _ = _game(levels=(1, 1))
+    # Game 0 starts at rest on the target, so it succeeds before acting; game 1 keeps thrusting.
+    start = sling.State(torch.stack([layout.target[0], state.pos[1]]), torch.stack([torch.zeros(2), state.vel[1]]),
+                        state.crashed)  # fmt: skip
+
+    def push(s, frames, blocks, active):
+        return torch.ones(len(active), sling.FRAMESKIP, 2)
+
+    out = eval_slingshot.play(push, layout, start, budget=3, size=16, render_seed=0)
+    assert out["success"].tolist() == [True, False] and out["steps"].tolist() == [0, 3]
+    assert out["delta_v"][0] == 0 and out["delta_v"][1] == pytest.approx(3 * sling.FRAMESKIP * sling.THRUST)
+
+
+def test_slingshot_pipeline_train_and_evaluate(monkeypatch, tmp_path):
+    pytest.importorskip("h5py")
+    pytest.importorskip("hdf5plugin")
+    data = _write_data(monkeypatch, tmp_path)
     train_args = ["--data", str(data), "--img-size", "32", "--patch-size", "8", "--frameskip", "5", "--epochs", "1"]
     _train(monkeypatch, _load_recipe("train_wm"), *train_args, "--save-dir", str(tmp_path / "run"))
 
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "recipes"))
     eval_slingshot = _load_recipe("eval_slingshot")
-    common = ["--episodes", "2", "--budget", "3", "--horizon", "2", "--samples", "8", "--iters", "2"]
-    for policy in (["--policy", "random"], ["--policy", "model", "--ckpt", str(tmp_path / "run" / "epoch_01.pt")]):
-        out = tmp_path / f"{policy[1]}.json"
-        monkeypatch.setattr(sys, "argv", ["eval_slingshot.py", *policy, *common, "--out", str(out)])
-        eval_slingshot.main()
-        result = json.loads(out.read_text())
-        assert set(result["levels"]) == {"drift", "gravity", "asteroids", "starfield"}
-        assert 0 <= result["success_rate"] <= 1
+    common = ["--episodes", "1", "--budget", "2", "--horizon", "2", "--samples", "8", "--iters", "2", "--size", "32",
+              "--oracle-samples", "8", "--oracle-iters", "1", "--oracle-horizon", "2", "--surprise-episodes", "2"]  # fmt: skip
+    out = tmp_path / "eval.json"
+    monkeypatch.setattr(sys, "argv", ["eval_slingshot.py", "--ckpt", str(tmp_path / "run" / "epoch_01.pt"), *common,
+                                      "--out", str(out)])  # fmt: skip
+    eval_slingshot.main()
+    result = json.loads(out.read_text())
+    assert result["schema"] == "cleanjepa.result/v1" and result["kind"] == "eval_slingshot"
+    metrics = result["metrics"]
+    for policy in ("model", "oracle", "random", "coast"):
+        for level in ("drift", "gravity", "asteroids", "starfield"):
+            assert 0 <= metrics[f"{policy}/{level}/success_rate"] <= metrics[f"{policy}/{level}/reached_rate"] <= 1
+    assert metrics["success_rate"] == metrics["model/success_rate"] and 0 <= metrics["surprise/auc"] <= 1
+    assert result["config"]["model"]["frameskip"] == 5
+
+    # Without a checkpoint only the baselines run, on the same games.
+    monkeypatch.setattr(sys, "argv", ["eval_slingshot.py", *common, "--baselines", "coast", "--out", str(out)])
+    eval_slingshot.main()
+    again = json.loads(out.read_text())["metrics"]
+    assert set(again) == {k for k in metrics if k.startswith("coast/")}
+    assert all(again[k] == metrics[k] for k in again)
 
 
 PARITY_JS = """
