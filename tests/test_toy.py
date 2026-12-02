@@ -242,3 +242,72 @@ def test_toy_benchmark_end_to_end(tmp_path, capsys):
     before = [log.read_text() for log in logs]
     bench.main(argv)
     assert [log.read_text() for log in logs] == before
+
+
+class _ExactToyModel(torch.nn.Module):
+    """World model with the toy world's exact state and dynamics: the latent is the square's position.
+
+    `copy=True` ignores the actions and predicts no motion, the baseline the probes must separate.
+    """
+
+    def __init__(self, act_mean, act_std, copy=False):
+        super().__init__()
+        from cleanjepa.data.toy import SQUARE
+
+        self.history_size, self.copy, self.square = 3, copy, SQUARE
+        self.act_mean, self.act_std = act_mean, act_std
+        self.anchor = torch.nn.Parameter(torch.zeros(()))  # Gives the recipes a device to read.
+
+    def encode_pixels(self, pixels):
+        """Normalized (B, T, 3, S, S) frames -> (B, T, 2) positions read from the square's left/top edge."""
+        bright = (pixels[:, :, 0] > 0).float()  # White is positive after ImageNet normalization.
+        size = bright.size(-1)
+        cols = torch.arange(size, dtype=torch.float32)
+        x = (bright.sum(dim=-2) * cols).sum(-1) / bright.sum(dim=(-2, -1)) - (self.square - 1) / 2
+        y = (bright.sum(dim=-1) * cols).sum(-1) / bright.sum(dim=(-2, -1)) - (self.square - 1) / 2
+        return torch.stack([x, y], dim=-1) / (size - self.square)
+
+    def encode_actions(self, actions):
+        return actions * self.act_std + self.act_mean  # Back to raw actions.
+
+    def predict(self, emb, act_emb):
+        return emb if self.copy else step(emb, act_emb)
+
+    def rollout(self, init_emb, action_seq):
+        from cleanjepa.models.jepa import autoregressive_rollout
+
+        return autoregressive_rollout(self, init_emb, action_seq)
+
+
+def test_probe_wm_prediction_probe_and_skip_surprise_known_answers(monkeypatch, tmp_path):
+    h5py = pytest.importorskip("h5py")
+    pytest.importorskip("hdf5plugin")
+    data = _write_toy(monkeypatch, tmp_path, episodes=16)
+    with h5py.File(data, "r") as f:
+        actions = torch.from_numpy(f["action"][:])
+    stats = (actions.mean(0), actions.std(0, unbiased=False) + 1e-6)  # As HDF5TrajectoryDataset normalizes.
+    cfg = {"img_size": 16, "history_size": 3, "frameskip": 1, "val_fraction": 0.0}
+    probe_wm = _load_recipe("probe_wm")
+
+    def run(copy=False, *extra):
+        monkeypatch.setattr(probe_wm, "load_world_model", lambda *a: (_ExactToyModel(*stats, copy=copy), cfg, None))
+        out = tmp_path / f"probe_{copy}_{len(extra)}.json"
+        argv = ["probe_wm.py", "--ckpt", "unused", "--data", str(data), "--targets", "pos", "--batch-size", "16",
+                "--max-frames", "128", "--surprise-windows", "96", "--no-baseline", "--out", str(out), *extra]  # fmt: skip
+        monkeypatch.setattr(sys, "argv", argv)
+        probe_wm.main()
+        return json.loads(out.read_text())
+
+    exact, copy = run(), run(True)
+    m = exact["metrics"]
+    # Exact latents and dynamics: the 3-step prediction decodes to the true state, up to the pixel grid.
+    # A target taken one frame off would lose about a tenth of the variance (one step of 0.15).
+    assert m["probe_r2_mean"] > 0.99 and m["pred_probe_r2_mean"] > 0.98
+    assert m["surprise_skip_auc"] > 0.9 and m["surprise_auc"] > 0.9
+    assert exact["config"]["pred_steps"] == 3 and exact["config"]["skip"] == 1
+    # Ignoring the actions keeps the state probe but loses the prediction.
+    assert copy["metrics"]["probe_r2_mean"] == m["probe_r2_mean"]
+    assert copy["metrics"]["pred_probe_r2_mean"] < m["pred_probe_r2_mean"] - 0.1
+    # A skip of 0 swaps in the true next frame itself: no evidence either way.
+    same = run(False, "--skip", "0")["metrics"]
+    assert same["surprise_skip_auc"] == 0.5 and same["surprise_skip_mean"] == same["surprise_normal_mean"]
