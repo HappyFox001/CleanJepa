@@ -140,6 +140,10 @@ def resolve_amp(amp: str, device: torch.device) -> tuple[bool, torch.dtype, bool
 
     Returns:
         Whether autocast is enabled, its dtype, and whether a GradScaler is needed.
+
+    Raises:
+        ValueError: `amp` is not one of "none", "bf16", "fp16". An unknown value must not silently
+            change the training numerics, so it is refused like an unknown checkpoint format.
     """
     if amp == "none":
         # The dtype is unused while autocast is disabled, but PyTorch 2.1 rejects anything other than
@@ -147,7 +151,9 @@ def resolve_amp(amp: str, device: torch.device) -> tuple[bool, torch.dtype, bool
         return False, torch.bfloat16, False
     if amp == "bf16":
         return True, torch.bfloat16, False
-    if device.type != "cuda":
-        print("[CleanJepa] --amp fp16 is only supported on CUDA; falling back to bf16 on CPU.")
-        return True, torch.bfloat16, False
-    return True, torch.float16, True
+    if amp == "fp16":
+        if device.type != "cuda":
+            print(f"[CleanJepa] --amp fp16 is only supported on CUDA; falling back to bf16 on {device.type}.")
+            return True, torch.bfloat16, False
+        return True, torch.float16, True
+    raise ValueError(f"Unsupported --amp {amp!r}; expected one of 'none', 'bf16', 'fp16'.")

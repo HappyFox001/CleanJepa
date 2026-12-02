@@ -1,4 +1,4 @@
-"""cleanjepa.training: resume checks, run directories, seeding, and the LR schedule."""
+"""cleanjepa.training: resume checks, run directories, seeding, the LR schedule, and AMP modes."""
 
 import json
 import math
@@ -73,10 +73,28 @@ def test_warmup_cosine_known_values():
     assert f(6) == pytest.approx(0.5 * (1 + math.cos(math.pi * 4 / 8)))
 
 
-def test_resolve_amp_falls_back_on_cpu(capsys):
+def test_resolve_amp_documented_modes_on_cpu_and_cuda():
+    # `resolve_amp` branches only on the device-type string, so plain `torch.device` objects (no CUDA
+    # context) exercise every branch on CPU-only machines.
     cpu, cuda = torch.device("cpu"), torch.device("cuda")
     assert resolve_amp("none", cpu) == (False, torch.bfloat16, False)
+    assert resolve_amp("none", cuda) == (False, torch.bfloat16, False)
     assert resolve_amp("bf16", cpu) == (True, torch.bfloat16, False)
+    assert resolve_amp("bf16", cuda) == (True, torch.bfloat16, False)
     assert resolve_amp("fp16", cuda) == (True, torch.float16, True)
-    assert resolve_amp("fp16", cpu) == (True, torch.bfloat16, False)
-    assert "falling back to bf16" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("device_type", ["cpu", "mps"])
+def test_resolve_amp_fp16_falls_back_to_bf16_off_cuda(device_type, capsys):
+    assert resolve_amp("fp16", torch.device(device_type)) == (True, torch.bfloat16, False)
+    note = capsys.readouterr().out
+    assert "--amp fp16 is only supported on CUDA" in note
+    # The note names the run's actual device type, not a hard-coded "CPU".
+    assert f"falling back to bf16 on {device_type}" in note
+
+
+@pytest.mark.parametrize("amp", ["auto", "float16", "fp8", ""])
+def test_resolve_amp_rejects_unknown_modes(amp):
+    for device in (torch.device("cpu"), torch.device("cuda")):
+        with pytest.raises(ValueError, match="none.*bf16.*fp16"):
+            resolve_amp(amp, device)
