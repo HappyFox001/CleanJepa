@@ -57,7 +57,8 @@ def rollout_costs(
 
     Candidates are independent in eval mode, so rolling them out `max_batch` rows at a time gives
     the same costs while bounding peak memory; patch-token models with hundreds of candidates
-    otherwise need memory proportional to B * S at once.
+    otherwise need memory proportional to B * S at once. Costs use the final rollout state, as
+    `JEPAWorldModel.goal_cost` does.
 
     Args:
         model: World model in eval mode.
@@ -72,6 +73,10 @@ def rollout_costs(
     """
     rows = init_flat.size(0)
     step = rows if max_batch is None else max(1, max_batch)
-    rollout = torch.cat([model.rollout(init_flat[i : i + step], act_seq[i : i + step]) for i in range(0, rows, step)])
-    rollout = rollout.reshape(rows // num_candidates, num_candidates, *rollout.shape[1:])  # (B, S, H + K, ...)
-    return model.goal_cost(rollout, goal_emb)
+    # `goal_cost` scores the final state, so each chunk keeps only that: full trajectories of
+    # thousands of patch-token candidates would otherwise fill the memory the chunks save.
+    final = torch.cat(
+        [model.rollout(init_flat[i : i + step], act_seq[i : i + step])[:, -1:] for i in range(0, rows, step)]
+    )
+    final = final.reshape(rows // num_candidates, num_candidates, *final.shape[1:])  # (B, S, 1, ...)
+    return model.goal_cost(final, goal_emb)
