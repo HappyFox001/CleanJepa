@@ -199,3 +199,46 @@ def test_planner_policy_maps_normalized_plans_back_to_actions():
     assert torch.allclose(past0, ((torch.zeros(2) - mean) / std).reshape(1, 1, 2))  # The zero action.
     assert torch.equal(frames1[:, 0], frames0[:, 1]) and not torch.equal(frames1[:, 1], frames1[:, 0])
     assert torch.allclose(past1, ((raw - mean) / std).reshape(1, 1, 2))  # The executed (clipped) action.
+
+
+def test_toy_benchmark_commands_and_resume(tmp_path, capsys):
+    bench = _load_recipe("toy_benchmark")
+    out = tmp_path / "bench"
+    bench.main(["--out", str(out), "--methods", "lewm,lpwm", "--seeds", "0,1", "--epochs", "3", "--dry-run"])
+    lines = capsys.readouterr().out.splitlines()
+    # Data once, three stages per method and seed, then one table per evaluation.
+    assert len(lines) == 1 + 3 * 4 + 2
+    assert sum("--preset toy,lpwm" in line and "--seed 1" in line for line in lines) == 1
+    assert all("--resume" not in line for line in lines)
+    # A run interrupted after epoch 2 continues from that checkpoint.
+    args = bench.parse_args(["--out", str(out), "--epochs", "3"])
+    run_dir = out / "runs" / "lewm_s0"
+    run_dir.mkdir(parents=True)
+    for epoch in (1, 2):
+        (run_dir / f"epoch_{epoch:02d}.pt").touch()
+    train = bench.run_commands(args, out / "data" / "toy.h5", "lewm", 0)[0][1]
+    assert train[train.index("--resume") + 1] == str(run_dir / "epoch_02.pt")
+
+
+def test_toy_benchmark_end_to_end(tmp_path, capsys):
+    pytest.importorskip("h5py")
+    pytest.importorskip("hdf5plugin")
+    bench = _load_recipe("toy_benchmark")
+    out = tmp_path / "bench"
+    argv = ["--out", str(out), "--methods", "lewm", "--seeds", "0", "--epochs", "1", "--episodes", "12",
+            "--num-eval", "2",
+            "--train-args", "--embed-dim 32 --enc-depth 1 --pred-depth 1 --batch-size 8 --num-workers 0",
+            "--probe-args", "--batch-size 16 --max-frames 64 --surprise-windows 16",
+            "--plan-args", "--num-samples 8 --n-steps 2 --budget 3"]  # fmt: skip
+    bench.main(argv)
+    probe = json.loads((out / "results" / "probe_lewm_s0.json").read_text())
+    plan = json.loads((out / "results" / "plan_lewm_s0.json").read_text())
+    assert probe["config"]["model"]["preset"] == "toy,lewm" and plan["config"]["model"]["preset"] == "toy,lewm"
+    assert plan["metrics"]["oracle/success_rate"] == 1.0
+    table = (out / "table_probe.md").read_text().splitlines()
+    assert table[0].startswith("| config.model.preset | probe_r2_mean") and "toy,lewm" in table[2]
+    # A second call finds every output and runs nothing again.
+    logs = sorted(out.rglob("log.txt"))
+    before = [log.read_text() for log in logs]
+    bench.main(argv)
+    assert [log.read_text() for log in logs] == before

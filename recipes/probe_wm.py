@@ -135,7 +135,7 @@ def main() -> None:
         metrics,
         config={"ckpt": args.ckpt, "targets": targets, "l2": args.l2, "seed": args.seed, "split": split_source,
                 "n_train_frames": len(train_y), "n_test_frames": len(test_y), "n_surprise_windows": len(pick),
-                "model": {k: cfg.get(k) for k in ("encoder", "rep", "head", "reg", "embed_dim", "history_size")}},
+                "model": {k: cfg.get(k) for k in ("preset", "encoder", "rep", "head", "reg", "embed_dim", "history_size", "seed")}},
         data={"path": args.data, "fingerprint": file_fingerprint(args.data)},
     )  # fmt: skip
     for k, v in metrics.items():

@@ -11,6 +11,9 @@ Supports composing any combination of:
 Multi-GPU example (4 GPUs, global batch 128):
   torchrun --nproc_per_node 4 recipes/train_wm.py --data /path/to/pusht_c1.h5 --batch-size 128 --save-dir runs/pusht_ddp
 
+Presets name paper settings and compose left to right; explicit flags override them:
+  python recipes/train_wm.py --data data/toy/toy.h5 --preset toy,lpwm --epochs 30 --save-dir runs/toy_lpwm
+
 Examples:
   # Instant smoke test on the toy square world (cleanjepa.data.toy), generated in memory
   python recipes/train_wm.py --synthetic --epochs 2
@@ -76,7 +79,7 @@ from cleanjepa.training import (
 # may move; its action statistics and number of steps per epoch are compared instead.
 RESUME_FREE_ARGS = {
     "data", "num_workers", "compile", "save_dir", "resume", "log_every", "wandb", "wandb_project", "run_name",
-    "deterministic", "val_batches",
+    "deterministic", "val_batches", "preset",
 }  # fmt: skip
 # Values that checkpoints saved before these flags existed were trained with.
 LEGACY_ARGS = {
@@ -89,10 +92,38 @@ REG_ARGS = {
     "vicreg_std_correction": "vicreg",
 }  # fmt: skip
 DEFAULT_REG_WEIGHT = {"sigreg": 0.09, "rdmreg": 0.5, "vicreg": 0.09, "none": 0.0}
+# Named flag defaults. `--preset` takes a comma-separated list applied left to right, and flags given on
+# the command line override every preset. Method presets set the paper's model choices; `toy` sets the
+# small sizes that suit the 16x16 toy square world (one model step per environment step).
+PRESETS: dict[str, dict[str, object]] = {
+    "lewm": {"rep": "cls", "head": "direct", "reg": "sigreg"},
+    "lpwm": {"rep": "cls", "head": "direct", "reg": "rdmreg", "rdm_p": 1.0, "rdm_mu": 0.0},
+    "vicreg": {"rep": "cls", "head": "direct", "reg": "vicreg"},
+    # DINO-WM predicts raw frozen DINOv2 patch features, which cannot collapse: no projector or regularizer.
+    "dino-wm": {
+        "encoder": "dinov2", "rep": "patches", "pool": 1, "no_projector": True, "embed_dim": 384, "reg": "none",
+        "img_size": 224, "patch_size": 14,
+    },
+    "toy": {
+        "frameskip": 1, "history_size": 3, "img_size": 16, "patch_size": 4, "embed_dim": 64, "enc_depth": 4,
+        "enc_heads": 4, "pred_depth": 2, "pred_heads": 4, "lr": 3e-4,
+    },
+}  # fmt: skip
+
+
+def resolve_presets(names: str) -> dict[str, object]:
+    """Merge the comma-separated presets in `names`, later presets overriding earlier ones."""
+    merged: dict[str, object] = {}
+    for name in filter(None, (n.strip() for n in names.split(","))):
+        if name not in PRESETS:
+            raise ValueError(f"Unknown preset {name!r}; choose from {sorted(PRESETS)}.")
+        merged.update(PRESETS[name])
+    return merged
 
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Train a composable JEPA World Model.")
+    p.add_argument("--preset", type=str, default=None, help=f"Comma-separated flag presets: {', '.join(PRESETS)}.")
     # Data
     source = p.add_mutually_exclusive_group(required=True)
     source.add_argument("--data", type=str, default=None, help="Path to HDF5 trajectory file (e.g. pusht_c1.h5).")
@@ -145,6 +176,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--wandb-project", type=str, default="cleanjepa")
     p.add_argument("--run-name", type=str, default=None)
     args = p.parse_args()
+    if args.preset:
+        # Presets replace the parser defaults, so a flag given explicitly still wins on the re-parse.
+        try:
+            p.set_defaults(**resolve_presets(args.preset))
+        except ValueError as e:
+            p.error(str(e))
+        args = p.parse_args()
 
     # Resolve defaults here so that checkpoints record the values that were actually used.
     if args.img_size is None:

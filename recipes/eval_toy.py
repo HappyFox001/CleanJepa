@@ -215,7 +215,8 @@ def main() -> None:
         planned = summarize("planner", run(policy))
         metrics.update({"success_rate": planned["planner/success_rate"], **planned})
         config["model"] = {k: cfg.get(k) for k in (
-            "encoder", "rep", "head", "reg", "embed_dim", "history_size", "img_size", "patch_size", "epochs", "seed",
+            "preset", "encoder", "rep", "head", "reg", "embed_dim", "history_size", "img_size", "patch_size", "epochs",
+            "seed",
         )}  # fmt: skip
         config["train_data"] = cfg.get("data")
 

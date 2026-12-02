@@ -233,6 +233,29 @@ def test_train_wm_holds_out_episodes_and_logs_validation(monkeypatch, tmp_path):
         _train(monkeypatch, train_wm, *resume)
 
 
+def test_presets_compose_and_explicit_flags_win(monkeypatch):
+    train_wm = _load_recipe("train_wm")
+
+    def parse(*argv):
+        monkeypatch.setattr(sys, "argv", ["train_wm.py", "--data", "x.h5", *argv])
+        return train_wm.parse_args()
+
+    plain = vars(parse())
+    for name, values in train_wm.PRESETS.items():
+        assert set(values) <= set(plain), f"preset {name} sets unknown flags"
+        args = vars(parse("--preset", name))
+        assert {k: args[k] for k in values} == values
+    toy_lpwm = parse("--preset", "toy,lpwm")
+    assert (toy_lpwm.reg, toy_lpwm.reg_weight, toy_lpwm.img_size, toy_lpwm.embed_dim) == ("rdmreg", 0.5, 16, 64)
+    # A later preset overrides an earlier one; an explicit flag overrides both, wherever it appears.
+    assert parse("--preset", "toy,dino-wm").embed_dim == 384
+    assert parse("--embed-dim", "32", "--preset", "toy,dino-wm").embed_dim == 32
+    assert parse("--preset", "toy", "--lr", "1e-3").lr == 1e-3
+    assert parse("--preset", "lewm").lr == plain["lr"]
+    with pytest.raises(SystemExit):
+        parse("--preset", "toy,unknown")
+
+
 def test_dino_wm_commands_keep_raw_patches(monkeypatch):
     # Read the documented commands, so the flags in the docs cannot drift from this check: the
     # full command in the train_wm.py docstring and the one in the README's methods table.

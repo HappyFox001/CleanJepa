@@ -71,6 +71,13 @@ python recipes/train_wm.py --data pusht_expert_train.h5 --amp bf16 --save-dir ru
 python recipes/probe_wm.py --ckpt runs/pusht/epoch_10.pt --data pusht_expert_train.h5 --targets proprio
 ```
 
+Compare methods on the toy world in one command: train each `--preset`, probe the latents, plan with
+CEM, and print a table across seeds:
+
+```bash
+python recipes/toy_benchmark.py --out runs/toy_bench --methods lewm,lpwm,vicreg --seeds 0,1,2
+```
+
 ## Methods
 
 | Method | Paper | Run it | Built from |
