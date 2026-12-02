@@ -2,8 +2,9 @@
 
 For every method preset and seed this runs three plain recipe commands, each writing its own output:
   1. `train_wm.py --preset toy,<method> --seed <seed>` on one shared toy dataset (`toy_data.py`).
-  2. `probe_wm.py --targets pos`: ridge probe of the square's position and swap surprise, on the
-     checkpoint's held-out episodes, written as a `cleanjepa.result/v1` file.
+  2. `probe_wm.py --targets pos`: ridge probe of the square's position, the same probe on open-loop
+     predictions, and swap and skip surprise, on the checkpoint's held-out episodes, written as a
+     `cleanjepa.result/v1` file.
   3. `eval_toy.py`: closed-loop planning success in the exact toy dynamics, also `cleanjepa.result/v1`.
 Then `summarize_results.py` prints one table per evaluation, grouped by preset, with mean and 95%
 confidence interval across seeds.
@@ -33,7 +34,7 @@ from pathlib import Path
 from queue import Queue
 
 RECIPES = Path(__file__).resolve().parent
-PROBE_METRICS = "probe_r2_mean,baseline_probe_r2_mean,surprise_auc"
+PROBE_METRICS = "probe_r2_mean,pred_probe_r2_mean,surprise_auc,surprise_skip_auc,baseline_probe_r2_mean"
 PLAN_METRICS = "success_rate,planner/final_dist_mean,random/success_rate"
 
 
