@@ -164,3 +164,23 @@ def test_masked_recipes_train_online_networks_but_not_the_ema_target(monkeypatch
         module.main()
     (online_has_grad, target_grads), = checked
     assert all(online_has_grad) and all(g is None for g in target_grads)
+
+
+@pytest.mark.parametrize("recipe", ["train_ijepa", "train_vjepa"])
+def test_masked_recipes_refuse_checkpoints_without_protocol(monkeypatch, tmp_path, recipe):
+    # Checkpoints saved before the official mask sampling and schedules have no `protocol` arg;
+    # resuming them must fail instead of switching masks and schedules mid-run.
+    tiny = ["--embed-dim", "32", "--heads", "4", "--depth", "1", "--pred-depth", "1", "--batch-size", "8"]
+    if recipe == "train_vjepa":
+        tiny += ["--num-frames", "4", "--img-size", "28", "--patch-size", "7"]
+    name = "ijepa" if recipe == "train_ijepa" else "vjepa"
+    monkeypatch.setattr(sys, "argv", [f"{recipe}.py", *tiny, "--epochs", "1", "--save-dir", str(tmp_path)])
+    _load_recipe(recipe).main()
+    path = tmp_path / f"{name}_epoch_01.pt"
+    ckpt = torch.load(path, map_location="cpu")
+    assert ckpt["args"]["protocol"] == "official-v1"
+    del ckpt["args"]["protocol"]
+    torch.save(ckpt, path)
+    monkeypatch.setattr(sys, "argv", [f"{recipe}.py", *tiny, "--epochs", "1", "--resume", str(path)])  # Only the protocol differs.
+    with pytest.raises(SystemExit, match="protocol mismatch"):
+        _load_recipe(recipe).main()

@@ -56,6 +56,9 @@ from cleanjepa.models import MaskedPredictor
 from cleanjepa.training import resume_mismatches, seed_epoch
 
 RESUME_FREE_ARGS = {"resume", "save_dir", "compile", "num_workers"}
+# Saved with the resolved args, so resuming a checkpoint trained with other mask sampling or
+# schedules (older checkpoints lack the key) is refused instead of switching them mid-run.
+PROTOCOL = "official-v1"
 
 
 def block_size(grid: int, scale: tuple[float, float], aspect: tuple[float, float], gen: torch.Generator) -> tuple[int, int]:
@@ -187,6 +190,7 @@ def main() -> None:
     p.add_argument("--resume", type=str, default=None)
     p.add_argument("--seed", type=int, default=0)
     args = p.parse_args()
+    args.protocol = PROTOCOL  # Not a flag: it names the mask sampling and schedules of this code.
 
     torch.manual_seed(args.seed)
     enable_fast_math()
@@ -223,6 +227,9 @@ def main() -> None:
     if args.resume:
         ckpt = torch.load(args.resume, map_location=device)
         changed = resume_mismatches(ckpt["args"], vars(args), free=RESUME_FREE_ARGS)
+        if any(k == "protocol" for k, _, _ in changed):
+            raise SystemExit(f"--resume checkpoint protocol mismatch ({ckpt['args'].get('protocol', 'none recorded')} vs "
+                             f"{PROTOCOL}): it was trained with other mask sampling or schedules; start a new run.")
         if changed:
             raise SystemExit(f"--resume mismatch in {sorted(k for k, _, _ in changed)}: start a new run to change these.")
         encoder.load_state_dict(ckpt["encoder"])
