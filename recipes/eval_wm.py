@@ -237,7 +237,7 @@ class PlanningPolicy:
         self.img_size, self.action_block, self.receding_horizon = img_size, action_block, receding_horizon
         self.env = None
         self.buffers: list[deque] = []
-        self.num_plans = 0  # Planner calls, for logging.
+        self.plan_seconds: list[float] = []  # Wall time of each planner call.
 
     def set_env(self, env: object) -> None:
         """Attach the vectorized env (`num_envs`, `action_space` (num_envs, A_raw), `single_action_space`)."""
@@ -269,12 +269,17 @@ class PlanningPolicy:
         need = [i for i in range(n) if not done[i] and not self.buffers[i]]
         if need:
             raw_dim = self.mean.numel()
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)
+            t0 = time.perf_counter()
             plan = self.planner.plan(
                 self._frames(info_dict["pixels"], need),
                 self._frames(info_dict["goal"], need),
                 action_dim=self.action_block * raw_dim,
             )  # (B, horizon, action_block * A_raw), normalized
-            self.num_plans += 1
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)
+            self.plan_seconds.append(time.perf_counter() - t0)
             keep = plan[:, : self.receding_horizon].detach().float().cpu()
             # Row-major split, as in training: block t holds raw steps t * action_block .. (t + 1) * action_block - 1.
             steps = keep.reshape(len(need), -1, raw_dim) * self.std + self.mean  # (B, rh * action_block, A_raw)
@@ -402,20 +407,16 @@ def main() -> None:
         make_planner(args, model), action_stats["mean"], action_stats["std"], cfg["img_size"],
         args.action_block, args.receding_horizon, device,
     )  # fmt: skip
-    t0 = time.perf_counter()
     out = run_world(args, HDF5EvalDataset(args.data), policy, episodes, starts)
-    elapsed = time.perf_counter() - t0
 
     successes = [bool(s) for s in out["episode_successes"]]
     metrics = {
         "success_rate": sum(successes) / len(successes),
-        "num_success": sum(successes),
-        "num_eval": len(successes),
-        "eval_time_s": elapsed,
-        "planner_calls": policy.num_plans,
+        "plan_ms": 1000 * sum(policy.plan_seconds) / max(len(policy.plan_seconds), 1),  # Control-loop latency.
     }
     result = make_result("plan_swm", metrics, config, data)
     result["episode_successes"] = successes
+    result["planner_calls"] = len(policy.plan_seconds)
     if out.get("seeds") is not None:
         result["env_seeds"] = [int(s) for s in out["seeds"]]
     # swm reports a percentage; it should agree with our fraction.

@@ -289,6 +289,6 @@ def test_eval_wm_dry_run_and_closed_loop(monkeypatch, tmp_path, capsys):
     assert record["callables"] == eval_wm.STATE_CALLABLES
     result = json.loads(out.read_text())
     assert result["kind"] == "plan_swm" and result["episode_successes"] == [True, False]
-    assert result["metrics"]["success_rate"] == 0.5 and result["metrics"]["num_success"] == 1
+    assert result["metrics"]["success_rate"] == 0.5 and result["metrics"]["plan_ms"] > 0
     # Each plan covers 5 blocks x 5 steps = 25 env steps, so 6 steps need a single planner call.
-    assert result["metrics"]["planner_calls"] == 1
+    assert result["planner_calls"] == 1

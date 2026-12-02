@@ -170,15 +170,22 @@ def test_slingshot_pipeline_train_and_evaluate(monkeypatch, tmp_path):
               "--oracle-samples", "8", "--oracle-iters", "1", "--oracle-horizon", "2", "--surprise-episodes", "2"]  # fmt: skip
     out = tmp_path / "eval.json"
     monkeypatch.setattr(sys, "argv", ["eval_slingshot.py", "--ckpt", str(tmp_path / "run" / "epoch_01.pt"), *common,
-                                      "--out", str(out)])  # fmt: skip
+                                      "--baselines", "oracle,random,coast", "--out", str(out)])  # fmt: skip
     eval_slingshot.main()
     result = json.loads(out.read_text())
     assert result["schema"] == "cleanjepa.result/v1" and result["kind"] == "eval_slingshot"
     metrics = result["metrics"]
+    levels = ("drift", "gravity", "asteroids", "starfield")
     for policy in ("model", "oracle", "random", "coast"):
-        for level in ("drift", "gravity", "asteroids", "starfield"):
-            assert 0 <= metrics[f"{policy}/{level}/success_rate"] <= metrics[f"{policy}/{level}/reached_rate"] <= 1
-    assert metrics["success_rate"] == metrics["model/success_rate"] and 0 <= metrics["surprise/auc"] <= 1
+        per_level = [metrics[f"{policy}/{level}/success_rate"] for level in levels]
+        assert metrics[f"{policy}/success_rate"] == pytest.approx(sum(per_level) / len(levels))  # One game per level.
+        assert 0 <= metrics[f"{policy}/crash_rate"] <= 1
+    assert metrics["success_rate"] == metrics["model/success_rate"] and metrics["crash_rate"] == metrics["model/crash_rate"]
+    assert 0 <= metrics["surprise_auc"] <= 1
+    assert set(metrics) == {"success_rate", "crash_rate", "surprise_auc"} | {
+        f"{p}/{k}" for p in ("model", "oracle", "random", "coast")
+        for k in ("success_rate", "crash_rate", *(f"{level}/success_rate" for level in levels))
+    }
     assert result["config"]["model"]["frameskip"] == 5
 
     # Without a checkpoint only the baselines run, on the same games.

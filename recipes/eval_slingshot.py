@@ -16,19 +16,16 @@ they do not depend on the device):
    A game succeeds when the ship rests in the target ring (`slingshot.is_success`) before the
    `--budget` macro steps run out; a finished or crashed game stops acting.
 
-   Metrics per policy and level: `success_rate`, `crash_rate`, `reached_rate` (the ship came
-   within the success distance at some macro step, at any speed), `final_dist_mean`, `steps_mean`
-   (macro steps until success, a crash, or the budget), and `delta_v_mean` (total thrust used).
-   `reached_rate` well above `success_rate` means the policy finds the target but does not stop:
-   the goal frame shows the ship at rest, but one frame cannot show velocity, so the goal cost
-   alone does not ask the model to stop.
+   Metrics per policy: `{policy}/success_rate` overall and per level (`{policy}/{level}/success_rate`)
+   and `{policy}/crash_rate`; the model's are also reported as `success_rate` and `crash_rate`. The
+   default baseline is `random` (the chance level); `oracle` and `coast` run on request.
 
 2. Surprise on impossible transitions (violation of expectation, as in LeWM). For
    `--surprise-episodes` games per level, the ship flies `history_size` macro steps under random
    thrust; the next frame is either the true one or the same game with the ship teleported by
    `--surprise-offset` (`slingshot.with_teleport`). Both versions share the frames before the
    jump, the actions, and the star flicker. The surprise of the next frame is the model's one-step
-   latent prediction error (`cleanjepa.evaluation.surprise_scores`); `surprise/auc` is the ROC AUC
+   latent prediction error (`cleanjepa.evaluation.surprise_scores`); `surprise_auc` is the ROC AUC
    of teleported against true frames (0.5 is chance).
 
 Results use the `cleanjepa.result/v1` format. Without `--ckpt` only the baselines run, and the
@@ -71,7 +68,7 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="World-model evaluation in Slingshot Courier.")
     p.add_argument("--ckpt", type=str, default=None, help="train_wm.py checkpoint; omit to run only the baselines.")
     p.add_argument("--planner", choices=["cem", "mppi", "grad"], default="cem")
-    p.add_argument("--baselines", type=str, default=",".join(BASELINES), help="Comma-separated, or 'none'.")
+    p.add_argument("--baselines", type=str, default="random", help=f"Comma-separated from {BASELINES}, or 'none'.")
     p.add_argument("--levels", type=str, default="1,2,3,4")
     p.add_argument("--episodes", type=int, default=50, help="Planning games per level.")
     p.add_argument("--budget", type=int, default=40, help="Macro steps per game.")
@@ -221,18 +218,11 @@ def play(
 
 
 def summarize(name: str, out: dict[str, torch.Tensor], level: torch.Tensor, levels: list[int]) -> dict[str, float]:
-    """Per-level and overall metrics named `{name}/{level}/{metric}` and `{name}/{metric}`."""
-    metrics = {}
-    for tag, mask in [(sling.LEVELS[lv], level == lv) for lv in levels] + [(None, torch.ones_like(level, dtype=torch.bool))]:
-        prefix = f"{name}/{tag}" if tag else name
-        metrics.update({
-            f"{prefix}/success_rate": out["success"][mask].float().mean().item(),
-            f"{prefix}/crash_rate": out["crashed"][mask].float().mean().item(),
-            f"{prefix}/reached_rate": out["reached"][mask].float().mean().item(),
-            f"{prefix}/final_dist_mean": out["final_dist"][mask].mean().item(),
-            f"{prefix}/steps_mean": out["steps"][mask].float().mean().item(),
-            f"{prefix}/delta_v_mean": out["delta_v"][mask].mean().item(),
-        })  # fmt: skip
+    """`{name}/success_rate` overall and per level (`{name}/{level}/success_rate`), and `{name}/crash_rate`."""
+    metrics = {f"{name}/success_rate": out["success"].float().mean().item(),
+               f"{name}/crash_rate": out["crashed"].float().mean().item()}  # fmt: skip
+    for lv in levels:
+        metrics[f"{name}/{sling.LEVELS[lv]}/success_rate"] = out["success"][level == lv].float().mean().item()
     return metrics
 
 
@@ -357,6 +347,7 @@ def main() -> None:
         metrics.update(summarize(name, out, level, levels))
     if "model" in policies:
         metrics["success_rate"] = metrics["model/success_rate"]
+        metrics["crash_rate"] = metrics["model/crash_rate"]
 
     if model is not None and args.surprise_episodes > 0:
         s_gen = torch.Generator().manual_seed(args.seed + 5)
@@ -371,12 +362,7 @@ def main() -> None:
         img_size = policies["model"].img_size
         normal = surprise_scores(model, model_inputs(true, img_size), actions)[:, -1]  # (B,)
         anomalous = surprise_scores(model, model_inputs(jumped, img_size), actions)[:, -1]  # (B,)
-        metrics["surprise/auc"] = roc_auc(normal, anomalous)
-        metrics["surprise/true_mean"] = normal.mean().item()
-        metrics["surprise/teleport_mean"] = anomalous.mean().item()
-        for lv in levels:
-            m = s_level == lv
-            metrics[f"surprise/{sling.LEVELS[lv]}/auc"] = roc_auc(normal[m], anomalous[m])
+        metrics["surprise_auc"] = roc_auc(normal, anomalous)
 
     data = {"world": "cleanjepa.slingshot", "size": args.size, "frameskip": sling.FRAMESKIP}
     result = make_result("eval_slingshot", metrics, config, data=data)

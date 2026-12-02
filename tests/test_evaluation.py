@@ -183,6 +183,6 @@ def test_probe_wm_end_to_end(monkeypatch, tmp_path, capsys):
     result = json.loads(out.read_text())
     assert result["schema"] == "cleanjepa.result/v1" and result["config"]["split"] == "checkpoint"
     metrics = result["metrics"]
-    assert {"probe_r2/pos[0]", "probe_r2/pos[1]", "baseline_probe_r2_mean", "surprise_auc"} <= set(metrics)
+    assert set(metrics) == {"probe_r2_mean", "pred_probe_r2_mean", "surprise_auc"}
     assert 0 <= metrics["surprise_auc"] <= 1 and all(math.isfinite(v) for v in metrics.values())
 

@@ -144,7 +144,7 @@ def test_toy_pipeline_train_probe_plan(monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "argv", [*argv, "--out", str(probe_out)])
     _load_recipe("probe_wm").main()
     probe = json.loads(probe_out.read_text())["metrics"]
-    assert {"probe_r2/pos[0]", "probe_r2/pos[1]", "surprise_auc"} <= set(probe)
+    assert set(probe) == {"probe_r2_mean", "pred_probe_r2_mean", "surprise_auc"}
     assert all(math.isfinite(v) for v in probe.values())
 
     eval_toy = _load_recipe("eval_toy")
@@ -158,10 +158,8 @@ def test_toy_pipeline_train_probe_plan(monkeypatch, tmp_path):
         metrics = result["metrics"]
         assert result["schema"] == "cleanjepa.result/v1" and result["kind"] == "plan_toy"
         assert result["config"]["planner"] == planner and result["config"]["model"]["img_size"] == 16
-        assert metrics["oracle/success_rate"] == 1.0 and metrics["oracle/steps_mean"] <= 3
-        assert metrics["success_rate"] == metrics["planner/success_rate"]
-        assert metrics["planner/success_rate"] in {0.0, 0.25, 0.5, 0.75, 1.0}
-        assert 0 < metrics["planner/steps_mean"] <= 3
+        assert set(metrics) == {"success_rate", "random/success_rate", "plan_ms"}
+        assert metrics["success_rate"] in {0.0, 0.25, 0.5, 0.75, 1.0} and metrics["plan_ms"] > 0
         assert all(math.isfinite(v) for v in metrics.values())
 
 
@@ -234,7 +232,7 @@ def test_toy_benchmark_end_to_end(tmp_path, capsys):
     probe = json.loads((out / "results" / "probe_lewm_s0.json").read_text())
     plan = json.loads((out / "results" / "plan_lewm_s0.json").read_text())
     assert probe["config"]["model"]["preset"] == "toy,lewm" and plan["config"]["model"]["preset"] == "toy,lewm"
-    assert plan["metrics"]["oracle/success_rate"] == 1.0
+    assert set(plan["metrics"]) == {"success_rate", "random/success_rate", "plan_ms"}
     table = (out / "table_probe.md").read_text().splitlines()
     assert table[0].startswith("| config.model.preset | probe_r2_mean") and "toy,lewm" in table[2]
     # A second call finds every output and runs nothing again.
@@ -293,7 +291,7 @@ def test_probe_wm_prediction_probe_and_skip_surprise_known_answers(monkeypatch, 
         monkeypatch.setattr(probe_wm, "load_world_model", lambda *a: (_ExactToyModel(*stats, copy=copy), cfg, None))
         out = tmp_path / f"probe_{copy}_{len(extra)}.json"
         argv = ["probe_wm.py", "--ckpt", "unused", "--data", str(data), "--targets", "pos", "--batch-size", "16",
-                "--max-frames", "128", "--surprise-windows", "96", "--no-baseline", "--out", str(out), *extra]  # fmt: skip
+                "--max-frames", "128", "--surprise-windows", "96", "--out", str(out), *extra]  # fmt: skip
         monkeypatch.setattr(sys, "argv", argv)
         probe_wm.main()
         return json.loads(out.read_text())
@@ -303,11 +301,10 @@ def test_probe_wm_prediction_probe_and_skip_surprise_known_answers(monkeypatch, 
     # Exact latents and dynamics: the 3-step prediction decodes to the true state, up to the pixel grid.
     # A target taken one frame off would lose about a tenth of the variance (one step of 0.15).
     assert m["probe_r2_mean"] > 0.97 and m["pred_probe_r2_mean"] > m["probe_r2_mean"] - 0.02
-    assert m["surprise_skip_auc"] > 0.9 and m["surprise_auc"] > 0.9
+    assert m["surprise_auc"] > 0.9
     assert exact["config"]["pred_steps"] == 3 and exact["config"]["skip"] == 1
     # Ignoring the actions keeps the state probe but loses the prediction.
     assert copy["metrics"]["probe_r2_mean"] == m["probe_r2_mean"]
     assert copy["metrics"]["pred_probe_r2_mean"] < m["pred_probe_r2_mean"] - 0.1
-    # A skip of 0 swaps in the true next frame itself: no evidence either way.
-    same = run(False, "--skip", "0")["metrics"]
-    assert same["surprise_skip_auc"] == 0.5 and same["surprise_skip_mean"] == same["surprise_normal_mean"]
+    # A skip of 0 swaps in the true next frame itself: identical scores, no evidence either way.
+    assert run(False, "--skip", "0")["metrics"]["surprise_auc"] == 0.5

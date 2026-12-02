@@ -1,21 +1,18 @@
-"""Evaluate a trained world model's representation: state probes and surprise detection.
+"""Evaluate a trained world model's representation: three core metrics on held-out episodes.
 
-1. State probe: encode single frames, fit a ridge regression from latents to ground-truth state
-   columns of the HDF5 file (e.g. positions, velocities) on training episodes, and report the
-   per-dimension R^2 on held-out episodes. The same probe on an untrained model of identical
-   architecture is reported as a baseline, so architecture-only decodability is not mistaken for
-   learning. (For a frozen DINOv2 encoder only the predictor and head are untrained in the baseline.)
-2. Prediction probe: on held-out windows, roll the model out `--pred-steps` steps open-loop from
-   its history with the true actions, decode the predicted latent with the probe fitted on real
-   frames, and report R^2 against the true state of that frame. The state probe shows that the
-   latents hold the state; this shows that the predictions get it right.
-3. Surprise: compare the one-step prediction error of real next frames with impossible ones, and
-   report the ROC AUC (0.5 = blind to the change) for two kinds:
-   - swap: the next frame comes from another trajectory. A scene change, detectable without any
-     dynamics.
-   - skip: the next frame comes from the same trajectory `--skip` steps later. The scene is
-     unchanged and only the motion contradicts the action, so detecting it takes
-     action-conditioned dynamics.
+1. `probe_r2_mean` (state probe): encode single frames, fit a ridge regression from latents to
+   ground-truth state columns of the HDF5 file (e.g. positions, velocities) on training episodes,
+   and report R^2 on held-out episodes, averaged over state dimensions.
+2. `pred_probe_r2_mean` (prediction probe): roll the model out `--pred-steps` steps open-loop from
+   its history with the true actions, decode the predicted latent with the same probe, and report
+   R^2 against the true state of that frame. The state probe shows that the latents hold the state;
+   this shows that the predictions get it right, on a scale that does not depend on the method's
+   latent geometry (unlike latent MSE).
+3. `surprise_auc` (violation of expectation): the ROC AUC of the one-step prediction error on
+   impossible next frames against real ones (0.5 = blind). The impossible frame comes from the same
+   trajectory `--skip` steps too far ahead: the scene is unchanged and only the motion contradicts
+   the action, so detecting it takes action-conditioned dynamics (a frame from another trajectory
+   is detectable from the scene alone).
 
 The train/held-out split reuses the checkpoint's own episode split when it has one. Results use the
 `cleanjepa.result/v1` format. Requires the `[wm]` extras.
@@ -31,7 +28,7 @@ import argparse
 import torch
 
 from cleanjepa import eval_mode, file_fingerprint, gpu_normalize_pixels
-from cleanjepa.checkpoint import build_world_model, load_world_model
+from cleanjepa.checkpoint import load_world_model
 from cleanjepa.data import HDF5TrajectoryDataset, split_episodes
 from cleanjepa.evaluation import ridge_probe, roc_auc, surprise_scores
 from cleanjepa.models.jepa import JEPAWorldModel
@@ -46,11 +43,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--max-frames", type=int, default=20000, help="Frames sampled per split for the probe.")
     p.add_argument("--surprise-windows", type=int, default=2000, help="Held-out windows for prediction and surprise.")
     p.add_argument("--pred-steps", type=int, default=3, help="Open-loop steps before the prediction probe.")
-    p.add_argument("--skip", type=int, default=1, help="Steps the skip-surprise frame lies ahead of the true next frame.")
+    p.add_argument("--skip", type=int, default=1, help="Steps the impossible frame lies ahead of the true next frame.")
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--l2", type=float, default=1e-3)
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--no-baseline", action="store_true", help="Skip the untrained-model baseline.")
     p.add_argument("--out", type=str, default=None)
     return p.parse_args()
 
@@ -104,64 +100,44 @@ def main() -> None:
 
         train_frames, train_y = read(sample_rows(train_eps))
         test_frames, test_y = read(sample_rows(test_eps))
-        names = [f"{t}[{i}]" if np.prod(f[t].shape[1:]) > 1 else t for t in targets for i in range(int(np.prod(f[t].shape[1:])))]
 
-    def probe(m: JEPAWorldModel) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
-        z_train = encode_frames(m, train_frames, cfg["img_size"], args.batch_size)
-        z_test = encode_frames(m, test_frames, cfg["img_size"], args.batch_size)
-        return ridge_probe(z_train, train_y, z_test, test_y, l2=args.l2), z_train
-
-    trained, z_train_model = probe(model)
-    metrics: dict[str, float] = {"probe_r2_mean": trained["r2_mean"].item(), "probe_train_r2_mean": trained["train_r2_mean"].item()}
-    metrics.update({f"probe_r2/{n}": v for n, v in zip(names, trained["r2"].tolist(), strict=True)})
-    if not args.no_baseline:
-        torch.manual_seed(args.seed)
-        baseline = build_world_model(cfg, model.action_encoder.net[0].in_features, device).eval()
-        metrics["baseline_probe_r2_mean"] = probe(baseline)[0]["r2_mean"].item()
+    z_train = encode_frames(model, train_frames, cfg["img_size"], args.batch_size)
+    z_test = encode_frames(model, test_frames, cfg["img_size"], args.batch_size)
+    metrics = {"probe_r2_mean": ridge_probe(z_train, train_y, z_test, test_y, l2=args.l2)["r2_mean"].item()}
 
     # Held-out windows of H history frames and enough future frames for both tests:
-    # frames 0..H-1 are the history, frame H the true next frame, frame H + skip the skip frame, and
-    # frame H - 1 + pred_steps the target of the prediction probe.
+    # frames 0..H-1 are the history, frame H the true next frame, frame H + skip the impossible one,
+    # and frame H - 1 + pred_steps the target of the prediction probe.
     H, fs = cfg["history_size"], cfg["frameskip"]
     windows = HDF5TrajectoryDataset(
         args.data, num_steps=H + max(args.pred_steps, args.skip + 1), frameskip=fs, img_size=cfg["img_size"],
         episodes=test_eps,
     )  # fmt: skip
     pick = torch.randperm(len(windows), generator=gen)[: args.surprise_windows].tolist()
-    if len(pick) % args.batch_size == 1:
-        pick = pick[:-1]  # Swapping within a batch of one would swap a window with itself.
     rows = windows.indices[pick] + (H - 1 + args.pred_steps) * fs  # File row of each prediction target.
-    order = np.argsort(rows)  # h5py reads increasing indices; `pick` stays random so swaps mix episodes.
+    order = np.argsort(rows)  # h5py reads increasing indices.
     with h5py.File(args.data, "r") as f:
         cols = [np.asarray(f[t][rows[order]], dtype=np.float32).reshape(len(rows), -1) for t in targets]
     pred_y = torch.from_numpy(np.concatenate(cols, axis=1)[np.argsort(order)])  # Back in `pick` order.
-    scores: dict[str, list[torch.Tensor]] = {"normal": [], "swap": [], "skip": []}
+    real_scores, skip_scores = [], []
     pred_z = []
     for i in range(0, len(pick), args.batch_size):
         batch = [windows[j] for j in pick[i : i + args.batch_size]]
         pixels = torch.stack([b["pixels"] for b in batch]).to(device)  # (B, L, C, H_img, W_img)
         actions = torch.stack([b["action"] for b in batch]).to(device)  # (B, L, A)
         real = pixels[:, : H + 1]
-        scores["normal"].append(surprise_scores(model, real, actions[:, : H + 1])[:, -1].cpu())
-        swap = real.clone()
-        swap[:, -1] = real.roll(1, dims=0)[:, -1]  # Each window's next frame comes from another window.
-        scores["swap"].append(surprise_scores(model, swap, actions[:, : H + 1])[:, -1].cpu())
+        real_scores.append(surprise_scores(model, real, actions[:, : H + 1])[:, -1].cpu())
         skip = real.clone()
         skip[:, -1] = pixels[:, H + args.skip]  # Same trajectory, args.skip steps too far ahead.
-        scores["skip"].append(surprise_scores(model, skip, actions[:, : H + 1])[:, -1].cpu())
+        skip_scores.append(surprise_scores(model, skip, actions[:, : H + 1])[:, -1].cpu())
         with eval_mode(model):
             history = model.encode_pixels(pixels[:, :H])
             rollout = model.rollout(history, actions[:, : H - 1 + args.pred_steps])  # (B, H + pred_steps, ...)
         z = rollout[:, -1].float()
         pred_z.append((z.mean(dim=1) if z.ndim == 3 else z).cpu())  # Pool patches as encode_frames does.
-    normal = torch.cat(scores["normal"])
-    metrics["surprise_auc"] = roc_auc(normal, torch.cat(scores["swap"]))
-    metrics["surprise_skip_auc"] = roc_auc(normal, torch.cat(scores["skip"]))
-    metrics["surprise_normal_mean"] = normal.mean().item()
-    metrics["surprise_swapped_mean"] = torch.cat(scores["swap"]).mean().item()
-    metrics["surprise_skip_mean"] = torch.cat(scores["skip"]).mean().item()
-    fit = ridge_probe(z_train_model, train_y, torch.cat(pred_z), pred_y, l2=args.l2)  # Probe fitted on real frames.
+    fit = ridge_probe(z_train, train_y, torch.cat(pred_z), pred_y, l2=args.l2)  # Probe fitted on real frames.
     metrics["pred_probe_r2_mean"] = fit["r2_mean"].item()
+    metrics["surprise_auc"] = roc_auc(torch.cat(real_scores), torch.cat(skip_scores))
 
     result = make_result(
         "probe",

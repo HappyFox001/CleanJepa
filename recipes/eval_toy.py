@@ -8,9 +8,10 @@ the first in the true dynamics, and replans, for at most `--budget` steps. A tas
 square comes within `--threshold` of the goal (Euclidean, in position units) at any step; the episode
 then stops, so the final distance is the distance at success or at the end of the budget.
 
-Two baselines run on the same tasks: `oracle` (the exact `oracle_action`, which reaches every goal
-in at most K steps, so its success rate is 1 by construction) and `random` (uniform actions). Without
-`--ckpt` only the baselines run.
+Metrics: `success_rate` of the model's planner; `random/success_rate`, uniform random actions on the
+same tasks (the chance level); and `plan_ms`, the mean wall time of one planner call for the whole
+batch of tasks (the control-loop latency). Without `--ckpt` only the random baseline runs. Every
+goal is reachable: the exact `oracle_action` reaches each within K steps.
 
 Success threshold (default 0.1): a frame determines the position only up to the rendering grid,
 half a pixel cell (1/24 at 16x16) per axis, so a planner that matches the goal frame exactly can
@@ -44,13 +45,14 @@ Full pipeline (small models suit 16x16 frames):
 from __future__ import annotations
 
 import argparse
+import time
 from collections.abc import Callable
 
 import torch
 
 from cleanjepa import gpu_normalize_pixels
 from cleanjepa.checkpoint import load_world_model
-from cleanjepa.data.toy import IMG_SIZE, STEP_SIZE, oracle_action, render, step
+from cleanjepa.data.toy import IMG_SIZE, STEP_SIZE, render, step
 from cleanjepa.planners import build_planner
 from cleanjepa.results import make_result, write_result
 
@@ -149,6 +151,7 @@ class PlannerPolicy:
         self.frames: torch.Tensor | None = None  # (B, history, 3, H, W)
         self.past: torch.Tensor | None = None  # (B, history - 1, 2) normalized actions between frames
         self.last: torch.Tensor | None = None  # (B, 2) normalized action that led to the newest frame
+        self.plan_seconds: list[float] = []  # Wall time of each planner call.
 
     def _frames(self, pos: torch.Tensor) -> torch.Tensor:
         """(B, 2) positions -> (B, 1, 3, H, W) normalized model inputs."""
@@ -166,19 +169,17 @@ class PlannerPolicy:
             self.frames = torch.cat([self.frames[:, 1:], frame], dim=1)
             if H > 1:
                 self.past = torch.cat([self.past[:, 1:], self.last[:, None]], dim=1)
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        t0 = time.perf_counter()
         plan = self.planner.plan(self.frames, self.goal_px, action_dim=2, past_actions=self.past)  # (B, horizon, 2)
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        self.plan_seconds.append(time.perf_counter() - t0)
         raw = (plan[:, 0] * self.std + self.mean).clamp(-1.0, 1.0)
         # The history records the action that was actually executed, i.e. after clipping.
         self.last = (raw - self.mean) / self.std
         return raw.cpu()
-
-
-def summarize(name: str, out: dict[str, torch.Tensor]) -> dict[str, float]:
-    return {
-        f"{name}/success_rate": out["success"].float().mean().item(),
-        f"{name}/final_dist_mean": out["final_dist"].mean().item(),
-        f"{name}/steps_mean": out["steps"].float().mean().item(),
-    }
 
 
 def main() -> None:
@@ -189,10 +190,9 @@ def main() -> None:
     def run(policy: Policy) -> dict[str, torch.Tensor]:
         return run_tasks(policy, start, goal, args.budget, args.threshold, args.step_size)
 
-    metrics = {"start_dist_mean": (goal - start).norm(dim=-1).mean().item()}
-    metrics.update(summarize("oracle", run(lambda pos: oracle_action(pos, goal, args.step_size))))
     random_gen = torch.Generator().manual_seed(args.seed + 1)
-    metrics.update(summarize("random", run(lambda pos: torch.rand(pos.shape, generator=random_gen) * 2 - 1)))
+    chance = run(lambda pos: torch.rand(pos.shape, generator=random_gen) * 2 - 1)
+    metrics = {"random/success_rate": chance["success"].float().mean().item()}
 
     config: dict[str, object] = {k: getattr(args, k) for k in (
         "ckpt", "planner", "num_eval", "reach_steps", "horizon", "budget", "threshold", "num_samples", "n_steps",
@@ -212,8 +212,8 @@ def main() -> None:
                              f"and action_dim={action_dim}.")  # fmt: skip
         planner = build_planner(args.planner, model, args.horizon, args.num_samples, args.n_steps)
         policy = PlannerPolicy(model, planner, goal, action_stats["mean"], action_stats["std"], cfg["img_size"], args.size)
-        planned = summarize("planner", run(policy))
-        metrics.update({"success_rate": planned["planner/success_rate"], **planned})
+        metrics["success_rate"] = run(policy)["success"].float().mean().item()
+        metrics["plan_ms"] = 1000 * sum(policy.plan_seconds) / len(policy.plan_seconds)
         config["model"] = {k: cfg.get(k) for k in (
             "preset", "encoder", "rep", "head", "reg", "embed_dim", "history_size", "img_size", "patch_size", "epochs",
             "seed",
