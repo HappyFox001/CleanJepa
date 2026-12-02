@@ -154,7 +154,9 @@ class ModelPolicy:
         pixels = model_inputs(torch.stack(frames[-H:], dim=1)[idx], self.img_size)  # (b, H, 3, h, w)
         past = self.normalize(torch.stack(blocks[-(H - 1) :], dim=1)[idx]) if H > 1 else None  # (b, H - 1, A)
         action_dim = 2 * sling.FRAMESKIP
-        with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"):
+        # PyTorch 2.1 rejects float16 for CPU autocast even when it is disabled, so CPU names bfloat16.
+        dtype = torch.float16 if device.type == "cuda" else torch.bfloat16
+        with torch.autocast(device_type=device.type, dtype=dtype, enabled=device.type == "cuda"):
             plan = self.planner.plan(pixels, self.goal[idx], action_dim, past_actions=past)  # (b, horizon, A)
         first = plan[:, 0].float().view(-1, sling.FRAMESKIP, 2)
         out[idx] = (first * self.std + self.mean).clamp(-1, 1)
