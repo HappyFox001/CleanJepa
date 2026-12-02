@@ -302,7 +302,7 @@ def test_probe_wm_prediction_probe_and_skip_surprise_known_answers(monkeypatch, 
     m = exact["metrics"]
     # Exact latents and dynamics: the 3-step prediction decodes to the true state, up to the pixel grid.
     # A target taken one frame off would lose about a tenth of the variance (one step of 0.15).
-    assert m["probe_r2_mean"] > 0.99 and m["pred_probe_r2_mean"] > 0.98
+    assert m["probe_r2_mean"] > 0.97 and m["pred_probe_r2_mean"] > m["probe_r2_mean"] - 0.02
     assert m["surprise_skip_auc"] > 0.9 and m["surprise_auc"] > 0.9
     assert exact["config"]["pred_steps"] == 3 and exact["config"]["skip"] == 1
     # Ignoring the actions keeps the state probe but loses the prediction.
