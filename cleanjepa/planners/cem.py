@@ -69,9 +69,8 @@ class CEMSolver:
             S = self.num_samples
             device = init_pixels.device
 
-            init_flat, past_flat, goal_emb = prepare_context(
-                self.model, init_pixels, goal_pixels, action_dim, past_actions, S
-            )
+            # One copy of the history per batch item; rollout_costs gathers it per chunk of candidates.
+            init_emb, past, goal_emb = prepare_context(self.model, init_pixels, goal_pixels, action_dim, past_actions, 1)
 
             mean = torch.zeros(B, self.horizon, action_dim, device=device)
             std = torch.full((B, self.horizon, action_dim), self.var_scale, device=device)
@@ -81,9 +80,7 @@ class CEMSolver:
                 candidates = mean.unsqueeze(1) + std.unsqueeze(1) * noise  # (B, S, horizon, A)
                 if self.action_clip is not None:
                     candidates = candidates.clamp(-self.action_clip, self.action_clip)
-                act_seq = torch.cat([past_flat, candidates.reshape(B * S, self.horizon, action_dim)], dim=1)
-
-                costs = rollout_costs(self.model, init_flat, act_seq, goal_emb, S, self.max_batch)  # (B, S)
+                costs = rollout_costs(self.model, init_emb, past, candidates, goal_emb, self.max_batch)  # (B, S)
 
                 elite_idx = costs.topk(self.topk, dim=1, largest=False).indices  # (B, topk)
                 gather_idx = elite_idx.unsqueeze(-1).unsqueeze(-1).expand(-1, -1, self.horizon, action_dim)
