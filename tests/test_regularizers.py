@@ -163,3 +163,85 @@ def test_ema_momentum_is_linear():
     values = [EMAEncoder.linear_momentum(step, 10, base=0.998) for step in (0, 5, 10)]
     assert values == pytest.approx([0.998, 0.999, 1.0])
 
+
+
+class _OfficialLeWMSIGReg(torch.nn.Module):
+    """SIGReg transcribed from the official LeWM code (github.com/lucas-maes/le-wm, module.py at
+    commit 8edfeb3; MIT License, Copyright (c) 2026 Lucas Maes)."""
+
+    def __init__(self, knots=17, num_proj=1024):
+        super().__init__()
+        self.num_proj = num_proj
+        t = torch.linspace(0, 3, knots, dtype=torch.float32)
+        dt = 3 / (knots - 1)
+        weights = torch.full((knots,), 2 * dt, dtype=torch.float32)
+        weights[[0, -1]] = dt
+        window = torch.exp(-t.square() / 2.0)
+        self.register_buffer("t", t)
+        self.register_buffer("phi", window)
+        self.register_buffer("weights", weights * window)
+
+    def forward(self, proj):
+        A = torch.randn(proj.size(-1), self.num_proj, device=proj.device)
+        A = A.div_(A.norm(p=2, dim=0))
+        x_t = (proj @ A).unsqueeze(-1) * self.t
+        err = (x_t.cos().mean(-3) - self.phi).square() + x_t.sin().mean(-3).square()
+        statistic = (err @ self.weights) * proj.size(-2)
+        return statistic.mean()
+
+
+def test_lewm_loss_matches_official():
+    # Official lejepa_forward (train.py) with history_size = 3 and num_preds = 1: the predictor
+    # sees the first 3 frames, targets are frames 1..3, and SIGReg runs per time step over (T, B, D).
+    gen = torch.Generator().manual_seed(0)
+    emb = torch.randn(16, 4, 32, generator=gen) * 1.7 + 0.3  # (B, T, D)
+    pred = torch.randn(16, 3, 32, generator=gen)  # (B, history_size, D)
+    torch.manual_seed(0)
+    official = (pred - emb[:, 1:]).pow(2).mean() + 0.09 * _OfficialLeWMSIGReg()(emb.transpose(0, 1))
+    torch.manual_seed(0)
+    ours = (pred - emb[:, 1:]).pow(2).mean() + 0.09 * SIGReg()(emb)  # As in recipes/train_wm.py.
+    assert torch.allclose(ours, official, rtol=1e-6, atol=0)
+
+
+def _official_sliced_wasserstein(features, projection_vectors, target_samples):
+    """Core of `sliced_wasserstein_distance_for_one_view` from the official Rectified LpJEPA code
+    (github.com/YilunKuang/rectified-lp-jepa, solo/losses/rectified_lpjepa.py at commit 5ae61ab;
+    MIT License, Copyright 2021 solo-learn development team), with the target draw passed in."""
+    projected_features = torch.matmul(features, projection_vectors.T)
+    projected_targets = torch.matmul(target_samples, projection_vectors.T)
+    sorted_features, _ = torch.sort(projected_features, dim=0)
+    sorted_targets, _ = torch.sort(projected_targets, dim=0)
+    return torch.mean(torch.mean((sorted_features - sorted_targets) ** 2, dim=0))
+
+
+@pytest.mark.parametrize("p,mu", [(1.0, 0.0), (1.0, -0.5), (2.0, 0.3)])
+def test_rdmreg_matches_official_sliced_wasserstein(p, mu):
+    # Official `determine_sigma_for_lp_dist`: unit variance of GN_p before rectification.
+    official_sigma = math.gamma(1 / p) ** 0.5 / (p ** (1 / p) * math.gamma(3 / p) ** 0.5)
+    reg = RDMReg(p=p, mu=mu, num_proj=256)
+    assert reg.sigma == pytest.approx(official_sigma, rel=1e-12)
+
+    gen = torch.Generator().manual_seed(1)
+    z = torch.relu(torch.randn(64, 24, generator=gen))
+    target = torch.relu(mu + reg.sigma * torch.randn(64, 24, generator=gen))
+    reg.sample_target = lambda shape, device: target.reshape(shape)  # Share the target draw.
+    torch.manual_seed(2)
+    ours = reg(z)[0]
+    torch.manual_seed(2)
+    proj = torch.randn(24, 256)  # Same draw as RDMReg; the official code holds these as rows.
+    proj = proj / proj.norm(dim=0, keepdim=True)
+    assert ours.item() == pytest.approx(_official_sliced_wasserstein(z, proj.T, target).item(), rel=1e-5)
+
+
+def test_rdmreg_target_matches_official_sampler():
+    # The official code samples p = 1 with torch's Laplace(mu, sigma) and p = 2 with mu + sigma * N(0, 1).
+    torch.manual_seed(0)
+    qs = torch.tensor([0.5, 0.6, 0.75, 0.9, 0.99])
+    for p, mu in ((1.0, 0.0), (1.0, -0.5), (2.0, 0.0)):
+        reg = RDMReg(p=p, mu=mu)
+        if p == 1.0:
+            official = torch.distributions.Laplace(mu, reg.sigma).sample((400_000,))
+        else:
+            official = mu + reg.sigma * torch.randn(400_000)
+        ours = reg.sample_target((400_000,), torch.device("cpu"))
+        assert torch.allclose(ours.quantile(qs), torch.relu(official).quantile(qs), atol=0.02)

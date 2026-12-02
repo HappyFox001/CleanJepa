@@ -36,7 +36,7 @@ class EMAEncoder(nn.Module):
             b_t.copy_(b_o)
 
     @staticmethod
-    def linear_momentum(step: int, total_steps: int, base: float = 0.996, final: float = 1.0) -> float:
+    def linear_momentum(step: int, total_steps: float, base: float = 0.996, final: float = 1.0) -> float:
         """Linear schedule used by the official I-JEPA (base 0.996) and V-JEPA (base 0.998) code."""
         progress = min(max(step / max(total_steps, 1), 0.0), 1.0)
         return base + (final - base) * progress

@@ -29,6 +29,54 @@ def test_ijepa_masks_follow_official_layout():
             assert not set(c.tolist()) & set(t.tolist())  # The context never sees a target patch.
 
 
+def test_ijepa_block_sizes_match_official():
+    # (target, context) sizes from the official MaskCollator._sample_block_size on a 14 x 14 grid,
+    # with a torch.Generator seeded 0..7 (facebookresearch/ijepa at commit 52c1ae9).
+    official = [(6, 6), (7, 5), (7, 5), (5, 6), (6, 5), (7, 5), (6, 5), (6, 5)]
+    ijepa = _load_recipe("train_ijepa")
+    for seed, size in enumerate(official):
+        gen = torch.Generator().manual_seed(seed)
+        assert ijepa.block_size(14, (0.15, 0.2), (0.75, 1.5), gen) == size
+        assert ijepa.block_size(14, (0.85, 1.0), (1.0, 1.0), gen) == (13, 13)
+
+
+def test_vjepa_block_sizes_match_official():
+    # Spatial sizes from the official _MaskGenerator._sample_block_size on a 14 x 14 grid, with a
+    # torch.Generator seeded 0..7 (facebookresearch/jepa at commit 51c59d5).
+    official = {
+        0.15: [(5, 6), (6, 5), (6, 5), (5, 5), (5, 6), (6, 5), (7, 4), (6, 5)],
+        0.7: [(11, 13), (12, 11), (13, 11), (11, 12), (11, 13), (14, 10), (14, 10), (13, 10)],
+    }
+    vjepa = _load_recipe("train_vjepa")
+    for scale, sizes in official.items():
+        for seed, size in enumerate(sizes):
+            assert vjepa.block_size(14, 14, scale, torch.Generator().manual_seed(seed)) == size
+
+
+@pytest.mark.parametrize(
+    "recipe,lr,official",
+    [
+        # (lr, weight decay, momentum) at updates 0, 1, 48, 185, 369 of 370 (37 iterations x 10
+        # epochs, warmup 40 / 300 of them), from the official WarmupCosineSchedule, CosineWDSchedule
+        # and momentum generator stepped as in the official training loops.
+        ("train_ijepa", 1e-3, [
+            (0.0002163265, 0.0400064884, 0.996), (0.0002326531, 0.040025953, 0.9960108108),
+            (0.001, 0.0553552656, 0.9965189189), (0.0006143709, 0.221528324, 0.998), (1e-06, 0.4, 0.9999891892),
+        ]),
+        ("train_vjepa", 6.25e-4, [
+            (0.0002086735, 0.0400041616, 0.998), (0.0002173469, 0.0400166461, 0.9980043243),
+            (0.000625, 0.0498998526, 0.9982075676), (0.0004703682, 0.1657756859, 0.9988),
+            (7.43335e-05, 0.3659102989, 0.9995956757),
+        ]),
+    ],
+)  # fmt: skip
+def test_masked_recipe_schedules_match_official(recipe, lr, official):
+    module = _load_recipe(recipe)
+    args = types.SimpleNamespace(lr=lr, warmup_frac=40 / 300)
+    for step, expected in zip((0, 1, 48, 185, 369), official, strict=True):
+        assert module.schedules(step, 370, args) == pytest.approx(expected, rel=0, abs=1e-10)  # 10 decimals.
+
+
 def test_vjepa_masks_are_spatiotemporal_tubes():
     vjepa = _load_recipe("train_vjepa")
     gen = torch.Generator().manual_seed(0)
@@ -47,9 +95,9 @@ def test_masked_recipes_schedules_and_exact_resume(monkeypatch, tmp_path, recipe
     module = _load_recipe(recipe)
     args = types.SimpleNamespace(lr=1.0, warmup_frac=0.25)
     lr0, wd0, m0 = module.schedules(0, 100, args)
-    lr_end, wd_end, m_end = module.schedules(100, 100, args)
-    assert 0.1 < lr0 < 0.5 and lr_end < 1e-6 and wd0 == pytest.approx(0.04) and wd_end == pytest.approx(0.4)
-    assert m0 < m_end == pytest.approx(1.0)
+    lr_end, wd_end, m_end = module.schedules(99, 100, args)
+    assert 0.1 < lr0 < 0.5 and lr_end < 0.2 and wd0 == pytest.approx(0.04, abs=1e-4) and wd_end > 0.35
+    assert m0 < m_end <= 1.0
 
     tiny = ["--embed-dim", "32", "--heads", "4", "--depth", "1", "--pred-depth", "1", "--batch-size", "8"]
     if recipe == "train_vjepa":

@@ -7,10 +7,17 @@ Follows the official V-JEPA setup (facebookresearch/jepa, configs/pretrain/vitl1
     context is everything outside its union, and the losses of the two groups are averaged.
   - L1 loss (loss_exp = 1), EMA momentum linear from 0.998 to 1.0.
   - AdamW with linear LR warmup (from ~32% of the peak, over the first 13% of steps) then cosine
-    decay, and weight decay cosine-increased from 0.04 to 0.4 (none on biases and norms).
+    decay, and weight decay cosine-increased from 0.04 to 0.4 (none on biases and norms). As in the
+    official code (ipe_scale = 1.25), the cosine and momentum schedules span 1.25x the training
+    steps, so they end at about 15% of the peak LR, weight decay 0.37, and momentum 0.9996.
 
-Differences from the official code: a much smaller default model and clip, and masks of different
-sizes within a batch are trimmed to the smallest by a random subset (official: the first k indices).
+Differences from the official code:
+  - A much smaller default model and clip.
+  - Learned position embeddings (official: fixed 3D sin-cos) and LayerNorm eps 1e-5 (official 1e-6).
+  - One predictor mask token shared by both mask groups, truncated-normal initialized (official:
+    one zero-initialized token per group).
+  - Masks of different sizes within a batch are trimmed to the smallest by a random subset
+    (official: the first k indices).
 
 Data: --data reads clips from an HDF5 trajectory file; without it the recipe trains on clips of
 the toy square world (`cleanjepa.data.toy`).
@@ -44,25 +51,40 @@ from cleanjepa.training import resume_mismatches, seed_epoch
 
 RESUME_FREE_ARGS = {"resume", "save_dir", "compile", "num_workers"}
 MASK_GROUPS = ((8, 0.15), (2, 0.7))  # (number of blocks, spatial scale of each block)
+IPE_SCALE = 1.25  # Official ipe_scale: schedules are laid out for 1.25x the actual training steps.
+
+
+def block_size(h_grid: int, w_grid: int, scale: float, gen: torch.Generator) -> tuple[int, int]:
+    """Sample the (height, width) of a spatial block covering `scale` of an h_grid x w_grid frame.
+
+    Makes the same three draws as the official `_sample_block_size` (temporal scale, spatial scale,
+    aspect ratio). Both scales are fixed here, so only the aspect ratio, linear in 0.75-1.5, varies.
+    """
+    _, _, r = (torch.rand(1, generator=gen).item() for _ in range(3))
+    ratio = 0.75 + r * (1.5 - 0.75)
+    keep = int(h_grid * w_grid * scale)
+    # max(1, ...) only guards grids too small for the official sizes; it never changes them otherwise.
+    return min(h_grid, max(1, round(math.sqrt(keep * ratio)))), min(w_grid, max(1, round(math.sqrt(keep / ratio))))
 
 
 def sample_group_masks(
     batch: int, t_grid: int, h_grid: int, w_grid: int, num_blocks: int, scale: float, gen: torch.Generator
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """One mask group: (context (B, Mc), target (B, Mt)) token indices over a (t, h, w) grid."""
-    area = scale * h_grid * w_grid
-    ratio = math.exp(math.log(0.75) + (math.log(1.5) - math.log(0.75)) * torch.rand(1, generator=gen).item())
-    bh = min(h_grid, max(1, round(math.sqrt(area * ratio))))
-    bw = min(w_grid, max(1, round(math.sqrt(area / ratio))))
+    bh, bw = block_size(h_grid, w_grid, scale, gen)
     contexts, targets = [], []
     for _ in range(batch):
-        spatial = torch.zeros(h_grid, w_grid, dtype=torch.bool)
-        for _ in range(num_blocks):
-            top = torch.randint(0, h_grid - bh + 1, (1,), generator=gen).item()
-            left = torch.randint(0, w_grid - bw + 1, (1,), generator=gen).item()
-            spatial[top : top + bh, left : left + bw] = True
-        if spatial.all():  # Keep at least one visible column so the context is never empty.
-            spatial[torch.randint(0, h_grid, (1,), generator=gen), torch.randint(0, w_grid, (1,), generator=gen)] = False
+        # As in the official sampler, redraw all block positions until some token stays visible.
+        for _attempt in range(1000):
+            spatial = torch.zeros(h_grid, w_grid, dtype=torch.bool)
+            for _ in range(num_blocks):
+                top = torch.randint(0, h_grid - bh + 1, (1,), generator=gen).item()
+                left = torch.randint(0, w_grid - bw + 1, (1,), generator=gen).item()
+                spatial[top : top + bh, left : left + bw] = True
+            if not spatial.all():
+                break
+        else:
+            raise ValueError(f"{num_blocks} blocks of {bh}x{bw} keep covering the {h_grid}x{w_grid} grid.")
         tube = spatial.expand(t_grid, -1, -1).flatten()  # The same blocks at every time step.
         targets.append(tube.nonzero().squeeze(1))
         contexts.append((~tube).nonzero().squeeze(1))
@@ -75,15 +97,23 @@ def sample_group_masks(
 
 
 def schedules(step: int, total: int, args: argparse.Namespace) -> tuple[float, float, float]:
-    """(learning rate, weight decay, EMA momentum) at `step` of `total`."""
-    warm = max(1, int(args.warmup_frac * total))
-    start = 2e-4 / 6.25e-4  # Official start_lr / lr.
-    if step < warm:
-        lr = args.lr * (start + (1 - start) * step / warm)
+    """(learning rate, weight decay, EMA momentum) for update `step` (0-based) of `total`.
+
+    Matches the official `WarmupCosineSchedule`, `CosineWDSchedule` (stepped once before each update,
+    so update k uses schedule step k + 1) and momentum generator (update k uses index k). As there,
+    the cosine and momentum horizons are IPE_SCALE * total, so training ends before the LR reaches
+    its floor and before the momentum reaches 1; the warmup is not stretched.
+    """
+    horizon = int(IPE_SCALE * total)
+    warm, s = int(args.warmup_frac * total), step + 1
+    start, final = args.lr * 2e-4 / 6.25e-4, args.lr * 1e-6 / 6.25e-4  # Official start_lr, final_lr / lr.
+    if s < warm:
+        lr = start + (args.lr - start) * s / max(1, warm)
     else:
-        lr = args.lr * 0.5 * (1 + math.cos(math.pi * (step - warm) / max(1, total - warm)))
-    wd = 0.4 - (0.4 - 0.04) * 0.5 * (1 + math.cos(math.pi * step / max(1, total)))
-    return lr, wd, EMAEncoder.linear_momentum(step, total, base=0.998)
+        progress = (s - warm) / max(1, horizon - warm)
+        lr = max(final, final + (args.lr - final) * 0.5 * (1 + math.cos(math.pi * progress)))
+    wd = min(0.4, 0.4 + (0.04 - 0.4) * 0.5 * (1 + math.cos(math.pi * s / max(1, horizon))))
+    return lr, wd, EMAEncoder.linear_momentum(step, IPE_SCALE * total, base=0.998)
 
 
 def main() -> None:

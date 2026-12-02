@@ -304,3 +304,28 @@ def test_masked_predictor_shapes_and_permutation_equivariance():
     # Predictions depend on the target positions: other positions give other outputs.
     moved = pred(ctx, ctx_idx, tgt_idx.flip(0))
     assert not torch.allclose(moved, out, atol=1e-3)
+
+
+def test_masked_predictor_matches_official_ijepa_predictor():
+    # Reference output of the official I-JEPA VisionTransformerPredictor (facebookresearch/ijepa at
+    # commit 52c1ae9) loaded with these weights, with LayerNorm eps 1e-5 to match CleanJepa: context
+    # tokens plus position embeddings, then one mask token plus position embedding per target, and
+    # the outputs at the target positions.
+    pred = MaskedPredictor(num_tokens=16, enc_dim=8, pred_dim=12, depth=2, heads=2).eval()
+    gen = torch.Generator().manual_seed(0)
+    with torch.no_grad():
+        for _, p in sorted(pred.named_parameters()):
+            p.copy_(torch.randn(p.shape, generator=gen) * 0.5)
+    ctx = torch.randn(2, 5, 8, generator=gen)
+    ctx_idx = torch.tensor([[0, 2, 5, 7, 9], [1, 4, 6, 11, 14]])
+    tgt_idx = torch.tensor([[3, 10, 15], [0, 8, 13]])
+    official = torch.tensor([
+        [[2.802828, 0.483837, 2.040395, 1.225021, -0.869766, 1.036001, 1.190682, 1.685399],
+         [2.809998, 0.472203, 2.048809, 1.167480, -0.815089, 0.993210, 1.267955, 1.678594],
+         [2.813848, 0.458687, 1.963652, 1.411798, -0.765822, 0.952002, 1.180723, 1.562906]],
+        [[2.853040, 0.338464, 1.949975, 1.221966, -0.643758, 0.957019, 1.264275, 1.584045],
+         [2.818364, 0.400789, 1.960948, 1.204033, -0.770029, 1.009958, 1.231274, 1.643155],
+         [2.781004, 0.411343, 1.874183, 1.182459, -0.818327, 1.112031, 1.100572, 1.616171]],
+    ])  # fmt: skip
+    with torch.no_grad():
+        assert torch.allclose(pred(ctx, ctx_idx, tgt_idx), official, atol=1e-5)

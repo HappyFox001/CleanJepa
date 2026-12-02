@@ -7,11 +7,21 @@ Follows the official I-JEPA setup (facebookresearch/ijepa, configs/in1k_vith14_e
   - Encoder without a CLS token; targets are the EMA encoder's layer-normed patch features.
   - Smooth-L1 loss, EMA momentum linear from 0.996 to 1.0.
   - AdamW with linear LR warmup (from 20% of the peak, over the first 13% of steps, as 40 of 300
-    epochs) then cosine decay to ~0, and weight decay cosine-increased from 0.04 to 0.4.
+    epochs) then cosine decay to 0.1% of the peak, and weight decay cosine-increased from 0.04 to
+    0.4, stepped as in the official schedulers.
 
-Differences from the official code: a smaller default model and image size, context blocks are
-trimmed to a common length by a random subset (official: the first k indices), and one predictor
-pass covers all 4 target blocks at once (official: one pass per block).
+Differences from the official code:
+  - A smaller default model and image size.
+  - Learned position embeddings (official: fixed 2D sin-cos) and LayerNorm eps 1e-5 (official 1e-6).
+  - Blocks may touch the bottom and right edges of the patch grid. The official
+    `torch.randint(0, height - h)` excludes the last row and column from every block, so those
+    patches are never in the context or a target.
+  - Target blocks are not redrawn when they hold min_keep patches or fewer (official: redrawn,
+    which never ends on grids where a 15-20% block is that small).
+  - Context blocks are trimmed to a common length by a random subset (official: the first k
+    indices).
+  - One predictor pass covers all 4 target blocks at once (official: one pass per block, so mask
+    tokens of different blocks do not attend to each other).
 
 Data: --data reads frames from an HDF5 `pixels` column (e.g. a world-model dataset); without it the
 recipe trains on frames of the toy square world (`cleanjepa.data.toy`).
@@ -49,12 +59,17 @@ RESUME_FREE_ARGS = {"resume", "save_dir", "compile", "num_workers"}
 
 
 def block_size(grid: int, scale: tuple[float, float], aspect: tuple[float, float], gen: torch.Generator) -> tuple[int, int]:
-    """Sample a (height, width) block covering `scale` of a grid x grid patch map."""
-    s = scale[0] + (scale[1] - scale[0]) * torch.rand(1, generator=gen).item()
-    log_a = math.log(aspect[0]) + (math.log(aspect[1]) - math.log(aspect[0])) * torch.rand(1, generator=gen).item()
-    area, ratio = s * grid * grid, math.exp(log_a)
-    h = min(grid - 1, max(1, round(math.sqrt(area * ratio))))
-    w = min(grid - 1, max(1, round(math.sqrt(area / ratio))))
+    """Sample a (height, width) block covering `scale` of a grid x grid patch map.
+
+    As in the official `_sample_block_size`, one uniform draw sets both the scale and the aspect
+    ratio (both linear in it), the patch count is floored, and each side stays below `grid`.
+    """
+    r = torch.rand(1, generator=gen).item()
+    keep = int(grid * grid * (scale[0] + r * (scale[1] - scale[0])))
+    ratio = aspect[0] + r * (aspect[1] - aspect[0])
+    # max(1, ...) only guards grids too small for the official sizes; it never changes them otherwise.
+    h = min(grid - 1, max(1, round(math.sqrt(keep * ratio))))
+    w = min(grid - 1, max(1, round(math.sqrt(keep / ratio))))
     return h, w
 
 
@@ -74,15 +89,21 @@ def sample_masks(
 
     contexts, targets = [], []
     for _ in range(batch):
-        for _attempt in range(20):
-            tgt = [place(th, tw) for _ in range(num_targets)]
-            covered = torch.zeros(grid * grid, dtype=torch.bool)
-            covered[torch.cat(tgt)] = True
+        tgt = [place(th, tw) for _ in range(num_targets)]
+        # As in the official sampler: redraw the context block until it keeps more than min_keep
+        # patches outside the targets, and after every 20 failures stop excluding one more target.
+        tries, timeout = 0, 20
+        while True:
             ctx_mask = torch.zeros(grid * grid, dtype=torch.bool)
             ctx_mask[place(ch, cw)] = True
-            ctx = (ctx_mask & ~covered).nonzero().squeeze(1)
-            if len(ctx) >= min_keep:
+            for block in tgt[: max(num_targets - tries, 0)]:
+                ctx_mask[block] = False
+            ctx = ctx_mask.nonzero().squeeze(1)
+            if len(ctx) > min_keep or tries > num_targets:
                 break
+            timeout -= 1
+            if timeout == 0:
+                tries, timeout = tries + 1, 20
         contexts.append(ctx)
         targets.append(torch.cat(tgt))
     # Context sizes differ per image; keep a random subset of the smallest size so they stack.
@@ -128,14 +149,21 @@ class SquareFrames(Dataset):
 
 
 def schedules(step: int, total: int, args: argparse.Namespace) -> tuple[float, float, float]:
-    """(learning rate, weight decay, EMA momentum) at `step` of `total`."""
-    warm = max(1, int(args.warmup_frac * total))
-    if step < warm:
-        lr = args.lr * (0.2 + 0.8 * step / warm)
+    """(learning rate, weight decay, EMA momentum) for update `step` (0-based) of `total`.
+
+    Matches the official `WarmupCosineSchedule` and `CosineWDSchedule` (stepped once before each
+    update, so update k uses schedule step k + 1) and the official momentum generator (update k uses
+    index k). LR rises linearly from 0.2 * lr over the warmup, then follows a cosine down to
+    1e-3 * lr (official start_lr 2e-4 and final_lr 1e-6 at lr 1e-3).
+    """
+    warm, s = int(args.warmup_frac * total), step + 1
+    start, final = 0.2 * args.lr, 1e-3 * args.lr
+    if s < warm:
+        lr = start + (args.lr - start) * s / max(1, warm)
     else:
-        lr = args.lr * 0.5 * (1 + math.cos(math.pi * (step - warm) / max(1, total - warm)))
-    progress = step / max(1, total)
-    wd = 0.4 - (0.4 - 0.04) * 0.5 * (1 + math.cos(math.pi * progress))
+        progress = (s - warm) / max(1, total - warm)
+        lr = max(final, final + (args.lr - final) * 0.5 * (1 + math.cos(math.pi * progress)))
+    wd = min(0.4, 0.4 + (0.04 - 0.4) * 0.5 * (1 + math.cos(math.pi * s / max(1, total))))
     return lr, wd, EMAEncoder.linear_momentum(step, total, base=0.996)
 
 
