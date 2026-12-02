@@ -7,6 +7,8 @@ import pytest
 import torch
 from helpers import _load_recipe
 
+from cleanjepa import make_adamw
+
 
 @pytest.mark.parametrize("recipe", ["train_ijepa", "train_vjepa"])
 def test_masked_recipes_reject_oversized_batches(monkeypatch, recipe):
@@ -66,3 +68,51 @@ def test_masked_recipes_schedules_and_exact_resume(monkeypatch, tmp_path, recipe
     with pytest.raises(SystemExit, match="mismatch"):
         run("--lr", "0.5", "--resume", str(tmp_path / "full" / f"{name}_epoch_01.pt"))
 
+
+
+class _StopTraining(Exception):
+    pass
+
+
+@pytest.mark.parametrize("recipe", ["train_ijepa", "train_vjepa"])
+def test_masked_recipes_train_online_networks_but_not_the_ema_target(monkeypatch, recipe):
+    module = _load_recipe(recipe)
+    made, checked = {}, []
+
+    class RecordedEMA(module.EMAEncoder):
+        def __init__(self, online):
+            super().__init__(online)
+            made["online"], made["ema"] = online, self
+
+    class RecordedPredictor(module.MaskedPredictor):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            made["predictor"] = self
+
+    def recorded_adamw(groups, **kwargs):
+        optimizer = make_adamw(groups, **kwargs)
+
+        def before_first_step(opt, *_):
+            stepped = {id(p) for group in opt.param_groups for p in group["params"]}
+            online = [*made["online"].parameters(), *made["predictor"].parameters()]
+            target = list(made["ema"].target.parameters())
+            # The optimizer holds exactly the online encoder and the predictor, never the target.
+            assert stepped == {id(p) for p in online} and not stepped & {id(p) for p in target}
+            # One backward reaches every online parameter (no gate starts at zero here) and no target one.
+            checked.append(([p.grad is not None and bool(p.grad.any()) for p in online], [p.grad for p in target]))
+            raise _StopTraining
+
+        optimizer.register_step_pre_hook(before_first_step)
+        return optimizer
+
+    monkeypatch.setattr(module, "EMAEncoder", RecordedEMA)
+    monkeypatch.setattr(module, "MaskedPredictor", RecordedPredictor)
+    monkeypatch.setattr(module, "make_adamw", recorded_adamw)
+    tiny = ["--embed-dim", "32", "--heads", "4", "--depth", "1", "--pred-depth", "1", "--batch-size", "8"]
+    if recipe == "train_vjepa":
+        tiny += ["--num-frames", "4", "--img-size", "28", "--patch-size", "7"]
+    monkeypatch.setattr(sys, "argv", [f"{recipe}.py", *tiny, "--epochs", "1"])
+    with pytest.raises(_StopTraining):
+        module.main()
+    (online_has_grad, target_grads), = checked
+    assert all(online_has_grad) and all(g is None for g in target_grads)

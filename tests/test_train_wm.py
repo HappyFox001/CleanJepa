@@ -1,5 +1,6 @@
 """recipes/train_wm.py: resume, protocol checks, validation, provenance."""
 
+import copy
 import json
 import math
 import os
@@ -19,7 +20,7 @@ from helpers import (
     _write_square_h5,
 )
 
-from cleanjepa import VICReg, gpu_normalize_pixels
+from cleanjepa import SIGReg, VICReg, gpu_normalize_pixels, make_adamw
 from cleanjepa.checkpoint import CHECKPOINT_FORMAT, load_world_model
 from cleanjepa.data import ToyTrajectoryDataset, render
 
@@ -263,3 +264,156 @@ def test_train_wm_ddp_two_cpu_ranks(tmp_path):
     assert ckpt["steps_per_epoch"] == 256 // 16  # Each rank takes 8 samples per step from its half.
     rows = [json.loads(line) for line in (tmp_path / "metrics.jsonl").read_text().splitlines()]
     assert len({(r["epoch"], r["step"], tuple(sorted(r))) for r in rows}) == len(rows)  # Only rank 0 logs.
+
+
+# Training-logic checks: a few optimizer steps of the real train_wm.py loop on the toy world, read
+# back from metrics.jsonl. Batch 32, so batch-statistic regularizers see enough samples to act.
+LOGIC_ARGS = ["--synthetic", "--batch-size", "32", "--lr", "1e-3", "--log-every", "1"]
+
+
+def _step_rows(monkeypatch, save_dir, *extra, train_wm=None):
+    """Per-step metric rows of a --synthetic train_wm.py run (256 episodes / 32 = 8 steps per epoch)."""
+    _train(monkeypatch, train_wm or _load_recipe("train_wm"), *LOGIC_ARGS, "--save-dir", str(save_dir), *extra)
+    rows = [json.loads(line) for line in (save_dir / "metrics.jsonl").read_text().splitlines()]
+    return [row for row in rows if "pred_loss" in row]
+
+
+def _late_mean(rows, key, n=4):
+    return sum(row[key] for row in rows[-n:]) / n
+
+
+@pytest.mark.parametrize("reg", ["sigreg", "rdmreg", "vicreg"])
+def test_train_wm_prediction_improves_relative_to_embedding_spread(monkeypatch, tmp_path, reg):
+    rows = _step_rows(monkeypatch, tmp_path, "--reg", reg, "--epochs", "3")
+    assert len(rows) == 24
+    assert all(math.isfinite(row[k]) for row in rows for k in ("loss", "pred_loss", "reg_loss", "emb_std"))
+    # The regularizers set the embedding scale (VICReg roughly doubles it here), so the raw prediction
+    # loss can rise while the predictor improves. Relative to the embedding variance it must fall.
+    for row in rows:
+        row["rel_pred"] = row["pred_loss"] / row["emb_std"] ** 2
+    assert _late_mean(rows, "rel_pred") < 0.6 * rows[0]["rel_pred"]
+
+
+def test_train_wm_sigreg_prevents_the_collapse_of_reg_none(monkeypatch, tmp_path):
+    train_wm = _load_recipe("train_wm")
+    args = ["--epochs", "3"]
+    none = _step_rows(monkeypatch, tmp_path / "none", *args, "--reg", "none", train_wm=train_wm)
+    sig = _step_rows(monkeypatch, tmp_path / "sigreg", *args, "--reg", "sigreg", train_wm=train_wm)
+    assert none[0]["emb_std"] == sig[0]["emb_std"]  # Same seed: the same initial embeddings.
+    # Without a regularizer the prediction loss alone shrinks the embeddings; SIGReg spreads them out.
+    assert _late_mean(none, "emb_std") < 0.6 * none[0]["emb_std"]
+    assert _late_mean(sig, "emb_std") > sig[0]["emb_std"]
+
+    # A SIGReg loss cut off from the graph (e.g. a stray detach) still logs a value but behaves like
+    # --reg none, so the checks above catch it.
+    class Disconnected(SIGReg):
+        def forward(self, x):
+            return super().forward(x).detach()
+
+    monkeypatch.setattr(train_wm, "SIGReg", Disconnected)
+    cut = _step_rows(monkeypatch, tmp_path / "cut", *args, "--reg", "sigreg", train_wm=train_wm)
+    assert cut[0]["reg_loss"] == sig[0]["reg_loss"]
+    assert _late_mean(cut, "emb_std") < 0.6 * cut[0]["emb_std"]
+
+
+def test_train_wm_bf16_autocast_matches_fp32_and_keeps_losses_fp32(monkeypatch, tmp_path):
+    train_wm = _load_recipe("train_wm")
+    seen = []
+
+    class Recorded(SIGReg):
+        def forward(self, x):
+            out = super().forward(x)
+            seen.append((x.dtype, out.dtype))
+            return out
+
+    monkeypatch.setattr(train_wm, "SIGReg", Recorded)
+    fp32 = _step_rows(monkeypatch, tmp_path / "fp32", "--epochs", "1", train_wm=train_wm)
+    assert set(seen) == {(torch.float32, torch.float32)}
+    seen.clear()
+    bf16 = _step_rows(monkeypatch, tmp_path / "bf16", "--epochs", "1", "--amp", "bf16", train_wm=train_wm)
+    # The embeddings really are bf16 (CPU autocast is on), and SIGReg still returns an FP32 loss.
+    assert set(seen) == {(torch.bfloat16, torch.float32)}
+    # The first steps agree up to bf16 rounding; later steps drift apart as the weights diverge.
+    for a, b in zip(fp32[:3], bf16[:3], strict=True):
+        assert b["pred_loss"] == pytest.approx(a["pred_loss"], rel=0.05)
+        assert b["reg_loss"] == pytest.approx(a["reg_loss"], rel=0.05)
+
+
+class _StopTraining(Exception):
+    pass
+
+
+@pytest.mark.parametrize("rep", ["cls", "patches"])
+def test_train_wm_every_trainable_parameter_gets_gradient(monkeypatch, tmp_path, rep):
+    train_wm = _load_recipe("train_wm")
+    models, without_grad = [], []
+
+    class Recorded(train_wm.JEPAWorldModel):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            models.append(self)
+
+    def recorded_adamw(params, **kwargs):
+        optimizer = make_adamw(params, **kwargs)
+
+        def before_step(*_):
+            named = models[0].named_parameters()
+            without_grad.append({n for n, p in named if p.requires_grad and (p.grad is None or not p.grad.any())})
+            if len(without_grad) == 3:
+                raise _StopTraining
+
+        optimizer.register_step_pre_hook(before_step)
+        return optimizer
+
+    monkeypatch.setattr(train_wm, "JEPAWorldModel", Recorded)
+    monkeypatch.setattr(train_wm, "make_adamw", recorded_adamw)
+    with pytest.raises(_StopTraining):
+        _train(monkeypatch, train_wm, "--synthetic", "--rep", rep, "--epochs", "1")
+    names = [n for n, p in models[0].named_parameters() if p.requires_grad]
+    assert len(names) == sum(1 for _ in models[0].parameters())  # The ViT encoder is fully trainable.
+    # AdaLN-zero: every predictor block is gated by a zero-initialized modulation, which is also the
+    # only path from the actions. So on the first step only the modulation, the encoder, the
+    # projector and the prediction head learn; once the modulation moves, every parameter does.
+    gated = {n for n in names if n.startswith("action_encoder.") or (n.startswith("predictor.layers.") and ".ada." not in n)}
+    assert gated and any(n.startswith("encoder.") for n in names) and any(n.startswith("projector.") for n in names)
+    assert without_grad == [gated, set(), set()]
+
+
+def test_projector_batchnorm_running_stats_lag_early_in_training(monkeypatch, tmp_path):
+    # Expected behaviour, pinned so that a change to it is deliberate: early in training the
+    # projector's BatchNorm running statistics trail the fast-moving batch statistics, so eval-mode
+    # embeddings (validation) are much smaller than train-mode ones and the eval-mode prediction loss
+    # is lower than the train-mode loss on the same frames. Refreshing the statistics closes the gap.
+    _train(monkeypatch, _load_recipe("train_wm"), "--synthetic", "--lr", "1e-3", "--epochs", "1", "--save-dir", str(tmp_path))
+    model, _, _ = load_world_model(str(tmp_path / "epoch_01.pt"), torch.device("cpu"))
+    toy = ToyTrajectoryDataset(num_episodes=64, seed=7, episode_len=4, size=28)
+    pixels = gpu_normalize_pixels(torch.stack([toy[i]["pixels"] for i in range(64)]), img_size=28)
+    actions = torch.stack([toy[i]["action"] for i in range(64)])
+
+    def evaluate(batch_stats, refresh=False):
+        """(pred loss, embedding std) in eval mode, with BatchNorm on batch or running statistics."""
+        m = copy.deepcopy(model).eval()
+        norms = [mod for mod in m.modules() if isinstance(mod, torch.nn.BatchNorm1d)]
+        assert len(norms) == 2  # The projector and the prediction head.
+        with torch.no_grad():
+            if refresh:
+                for bn in norms:
+                    bn.reset_running_stats()
+                    bn.momentum = None  # Cumulative average: one pass sets the batch statistics.
+                    bn.train()
+                m.encode_pixels(pixels)
+                m.predict(m.encode_pixels(pixels)[:, :3], m.encode_actions(actions)[:, :3])
+                for bn in norms:
+                    bn.eval()
+            for bn in norms:
+                bn.train(batch_stats)  # Dropout stays off: only BatchNorm differs between the modes.
+            emb = m.encode_pixels(pixels)
+            pred = m.predict(emb[:, :3], m.encode_actions(actions)[:, :3])
+        return (pred - emb[:, 1:]).pow(2).mean().item(), emb.std(dim=0).mean().item()
+
+    (train_loss, train_std), (eval_loss, eval_std) = evaluate(True), evaluate(False)
+    assert eval_std < 0.5 * train_std
+    assert eval_loss < 0.8 * train_loss
+    refreshed_loss, refreshed_std = evaluate(False, refresh=True)
+    assert refreshed_std == pytest.approx(train_std, rel=0.05)
+    assert refreshed_loss == pytest.approx(train_loss, rel=0.05)
