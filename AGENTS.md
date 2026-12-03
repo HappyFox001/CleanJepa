@@ -120,8 +120,10 @@ PyTorch 2.1 (`test-min-versions`). CI is CPU-only.
   GitHub configuration under `.github/` (issue and PR templates, `SECURITY.md`) is not affected.
 - Method details, differences from the official code, and usage belong in module and recipe
   docstrings, where they stay next to the code they describe.
-- Keep the README short: what the project is, how to install and run it, the methods table, and a
-  library example. It is not a place for experiment results.
+- Keep the README short: what the project is, how to install and run it, the methods table, the
+  planning results table, and a library example. The planning results table is the only place for
+  numbers: one row per environment, one column per method, planning success rate as mean ± 95% CI
+  over seeds, and a link to the raw results it summarizes (see "Results and data").
 
 ## Comments and docstrings
 
@@ -154,6 +156,9 @@ PyTorch 2.1 (`test-min-versions`). CI is CPU-only.
 - A reported number states its dataset, epochs, seeds used, evaluation protocol, and commit, using the
   `cleanjepa.result/v1` format (`cleanjepa.results.make_result`). How many seeds to run is the user's
   choice; `recipes/summarize_results.py` aggregates them when there are several.
+- Raw results are archived outside the repository in the Hugging Face dataset `CleanJepa/results`,
+  as `<world>/<date>/` with the result files, training logs, summary tables, and the command that
+  produced them. Publishing there needs the maintainer's go-ahead.
 - Never commit datasets (`*.h5`), checkpoints (`*.pt`, `*.ckpt`), logs, videos, credentials,
   scratch notes, or chat transcripts. Keep `.gitignore` strict so `git status` stays clean.
 

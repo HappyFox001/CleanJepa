@@ -101,6 +101,16 @@ python recipes/toy_benchmark.py --out runs/toy_bench --methods lewm,lpwm,vicreg 
 World models plan with `CEMSolver`, `MPPISolver`, or `GradientPlanner`. Each recipe lists its
 differences from the official code in its docstring.
 
+## Planning results
+
+| Success rate | LpWM | DINO-WM | LeWM | VICReg | Random actions |
+|---|---|---|---|---|---|
+| Toy square world | 0.93 ± 0.06 | 0.92 ± 0.08 | 0.78 ± 0.17 | 0.76 ± 0.04 | 0.22 ± 0.15 |
+
+Mean ± 95% CI over 3 seeds. Toy square world: `toy_benchmark.py` (30 epochs per method, CEM on 100 random
+start/goal tasks reachable within 3 actions). Raw results, training logs, and the exact
+command: [CleanJepa/results](https://huggingface.co/datasets/CleanJepa/results/tree/main/toy-square/2026-12-03).
+
 ## Use it as a library
 
 ```python
