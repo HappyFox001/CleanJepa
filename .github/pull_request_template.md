@@ -2,6 +2,8 @@
 
 <!-- Briefly describe what this PR changes and why. -->
 
+Closes #<!-- issue number; merging closes it. Delete this line if the PR resolves no issue. -->
+
 ## Type of Change
 
 - [ ] Bug fix (`fix`)

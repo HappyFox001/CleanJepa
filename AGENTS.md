@@ -180,3 +180,31 @@ PyTorch 2.1 (`test-min-versions`). CI is CPU-only.
 - **Auto-push**: after every meaningful, verified update (tests pass, `git diff --check` is clean, no
   scratch files staged), commit and `git push origin main`. The `main` branch requires the `test` CI
   check, so check the CI result after pushing.
+
+## Issues and releases
+
+- **Issues**: planned work lives in GitHub issues.
+  - Each roadmap direction has one tracking issue, `Roadmap: <direction>`, whose checklist links its
+    task issues. Add every new task issue to that checklist.
+  - A task issue states its background, what to change, the files, "Done when" (a known-answer test
+    or a comparison with the official code), and its size.
+  - Labels: one direction, the modules it touches (`models`, `reg`, `planners`, `data`, `recipes`),
+    and a type (`bug`, `new method`, `fidelity gap`, `benchmark`). `good first issue` and
+    `help wanted` mark issues open to newcomers.
+- **Closing issues**: an issue is closed as soon as it is resolved.
+  - A PR that resolves an issue says `Closes #N` in its description, so merging it closes the issue
+    and ticks the tracking checklist. Check "Done when" is met before merging.
+  - Work that lands without `Closes #N`, or an issue that is resolved some other way or dropped, is
+    closed by hand with a comment linking the commit or giving the reason.
+  - Tracking issues stay open: the directions are iterated continuously.
+- **Contributor PRs**: a first-time contributor's CI waits for approval. Read the whole diff,
+  especially changes under `.github/`, before approving the run. Merge after CI passes and the
+  review is done, then thank the contributor on the PR.
+- **Releases**: pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`, which reruns the CI
+  tests, builds and checks the distributions, and publishes to PyPI with Trusted Publishing after
+  the maintainer approves the `pypi` environment.
+  - Bump `version` in `pyproject.toml` and `__version__` in `cleanjepa/__init__.py` in a PR, then
+    tag the merged commit on `main`.
+  - A published version cannot be replaced, and `README.md` becomes its PyPI page, so fix the README
+    first (links and images use absolute GitHub URLs).
+  - A release needs the maintainer's go-ahead.
