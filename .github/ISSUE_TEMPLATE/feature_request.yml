@@ -1,7 +1,7 @@
 name: Feature / Recipe Request
 description: Propose a new JEPA variant, regularizer, planner, recipe, or benchmark
 title: "[Feature]: "
-labels: ["enhancement"]
+labels: []  # The maintainer adds the direction, module, and type labels at triage.
 body:
   - type: textarea
     id: motivation
