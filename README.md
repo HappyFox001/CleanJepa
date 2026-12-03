@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo.svg" width="108" height="108" alt="CleanJepa logo" />
+  <img src="https://raw.githubusercontent.com/HappyFox001/CleanJepa/main/assets/logo.svg" width="108" height="108" alt="CleanJepa logo" />
 </p>
 
 <h1 align="center">CleanJepa</h1>
@@ -12,15 +12,15 @@
   <a href="https://github.com/HappyFox001/CleanJepa/actions/workflows/ci.yml"><img src="https://github.com/HappyFox001/CleanJepa/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <img src="https://img.shields.io/badge/python-3.10%2B-blue" alt="Python 3.10+" />
   <img src="https://img.shields.io/badge/pytorch-2.1%2B-ee4c2c" alt="PyTorch 2.1+" />
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="License: MIT" /></a>
+  <a href="https://github.com/HappyFox001/CleanJepa/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="License: MIT" /></a>
 </p>
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
   <a href="#methods">Methods</a> ·
   <a href="#use-it-as-a-library">Library</a> ·
-  <a href="ROADMAP.md">Roadmap</a> ·
-  <a href="CONTRIBUTING.md">Contributing</a>
+  <a href="https://github.com/HappyFox001/CleanJepa/blob/main/ROADMAP.md">Roadmap</a> ·
+  <a href="https://github.com/HappyFox001/CleanJepa/blob/main/CONTRIBUTING.md">Contributing</a>
 </p>
 
 ---
@@ -122,6 +122,12 @@ command: [CleanJepa/results](https://huggingface.co/datasets/CleanJepa/results/t
 
 ## Use it as a library
 
+The library is on PyPI and needs only PyTorch; the recipes stay in the repository.
+
+```bash
+pip install cleanjepa
+```
+
 ```python
 import torch
 from cleanjepa import CEMSolver, JEPAWorldModel, SIGReg, ViTEncoder
@@ -153,8 +159,8 @@ tests/         Fast CPU tests, one file per area
 
 ## Learn more
 
-- [ROADMAP.md](ROADMAP.md): goals and directions
-- [CONTRIBUTING.md](CONTRIBUTING.md): adding a method and reporting results
+- [ROADMAP.md](https://github.com/HappyFox001/CleanJepa/blob/main/ROADMAP.md): goals and directions
+- [CONTRIBUTING.md](https://github.com/HappyFox001/CleanJepa/blob/main/CONTRIBUTING.md): adding a method and reporting results
 
 ## Citation
 
@@ -174,4 +180,4 @@ I-JEPA, V-JEPA, and VICReg, and on the design of nanoGPT and CleanRL.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](https://github.com/HappyFox001/CleanJepa/blob/main/LICENSE)
