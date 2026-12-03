@@ -2,7 +2,9 @@
 
 import json
 import math
+import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 import torch
@@ -237,6 +239,47 @@ def test_toy_benchmark_resumes_from_the_largest_epoch_number(tmp_path):
     assert train[train.index("--resume") + 1] == str(run_dir / "epoch_100.pt")
 
 
+def test_toy_benchmark_reuses_a_result_only_for_the_same_command(monkeypatch, tmp_path):
+    bench = _load_recipe("toy_benchmark")
+    out = tmp_path / "bench"
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        # The stage writes a result recording its command line, as make_result's provenance does.
+        calls.append(cmd)
+        result = Path(cmd[cmd.index("--out") + 1])
+        result.parent.mkdir(parents=True, exist_ok=True)
+        result.write_text(json.dumps({"provenance": {"argv": cmd[1:]}}))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(bench.subprocess, "run", fake_run)
+
+    def plan(*flags):
+        args = bench.parse_args(["--out", str(out), *flags])
+        output, cmd = bench.run_commands(args, out / "data" / "toy.h5", "lewm", 0)[2]
+        bench.execute(output, cmd, out / "log.txt")
+        argv = json.loads(output.read_text())["provenance"]["argv"]
+        return output, {flag: argv[argv.index(flag) + 1] for flag in ("--planner", "--num-eval")}
+
+    output, used = plan()
+    assert len(calls) == 1 and used == {"--planner": "cem", "--num-eval": "100"}
+    assert plan() == (output, used) and len(calls) == 1  # Unchanged request: reused.
+    assert plan("--planner", "mppi")[1] == {"--planner": "mppi", "--num-eval": "100"} and len(calls) == 2
+    assert plan("--planner", "mppi", "--num-eval", "10")[1]["--num-eval"] == "10" and len(calls) == 3
+    output.write_text("{}")  # A result without provenance cannot show which command wrote it.
+    plan("--planner", "mppi", "--num-eval", "10")
+    assert len(calls) == 4
+
+    # The tables cover this command's runs only, and the planning table names the planner.
+    (out / "results" / "plan_vicreg_s9.json").write_text("{}")
+    args = bench.parse_args(["--out", str(out), "--methods", "lewm", "--seeds", "0"])
+    probe_cmd, plan_cmd = (cmd for _, cmd in bench.summary_commands(args, [("lewm", 0)], existing_only=True))
+    files = [arg for arg in plan_cmd if arg.endswith(".json")]
+    assert files == [str(out / "results" / "plan_lewm_s0.json")]
+    assert plan_cmd[plan_cmd.index("--group") + 1] == "config.model.preset,config.planner"
+    assert not [arg for arg in probe_cmd if arg.endswith(".json")]  # No probe result exists yet.
+
+
 def _bench_with_fake_stages(monkeypatch, bench):
     """Run toy_benchmark.main without subprocesses: a stage that would run writes its output file."""
     ran = []
@@ -297,6 +340,8 @@ def test_toy_benchmark_end_to_end(tmp_path, capsys):
     assert [p.name for p in (out / "runs" / "lewm_s0").glob("*.pt")] == ["epoch_02.pt"]
     table = (out / "table_probe.md").read_text().splitlines()
     assert table[0].startswith("| config.model.preset | probe_r2_mean") and "toy,lewm" in table[2]
+    plan_table = (out / "table_plan.md").read_text().splitlines()
+    assert plan_table[0].startswith("| config.model.preset | config.planner | success_rate") and "cem" in plan_table[2]
     # A second call finds every output and runs nothing again.
     logs = sorted(out.rglob("log.txt"))
     before = [log.read_text() for log in logs]

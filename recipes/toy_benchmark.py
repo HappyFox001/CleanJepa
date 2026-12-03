@@ -6,14 +6,16 @@ For every method preset and seed this runs three plain recipe commands, each wri
      held-out episodes, written as a `cleanjepa.result/v1` file.
   3. `eval_toy.py`: closed-loop planning success, the random-action chance level, and planning
      latency in the exact toy dynamics, also `cleanjepa.result/v1`.
-Then `summarize_results.py` prints one table per evaluation, grouped by preset, with mean and 95%
-confidence interval across seeds.
+Then `summarize_results.py` prints one table per evaluation over this command's runs, grouped by
+preset (and planner, for planning), with mean and 95% confidence interval across seeds.
 
 Every stage is an ordinary command (`--dry-run` prints them all), so any cell of the table can be
 re-run alone. A stage whose output already exists is skipped, so an interrupted benchmark resumes
-where it stopped; a training run resumes from its newest checkpoint. Once a run finishes training,
-its checkpoints before the final one are deleted (`--keep-checkpoints` keeps all). Runs execute in
-parallel, `--jobs-per-gpu` at a time on each GPU in `--gpus`.
+where it stopped, and a training run resumes from its newest checkpoint. A probe or planning result
+is reused only if the same command wrote it (its provenance records the command line); a changed
+request, such as another --planner or --num-eval, runs the stage again and replaces the result.
+Once a run finishes training, its checkpoints before the final one are deleted (`--keep-checkpoints`
+keeps all). Runs execute in parallel, `--jobs-per-gpu` at a time on each GPU in `--gpus`.
 
 The dataset seed is fixed (`--data-seed`) so all methods and training seeds see the same data; the
 training seed also sets the probe and planning seeds. This protocol is CleanJepa's own: the toy world
@@ -26,6 +28,7 @@ Example:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shlex
 import subprocess
@@ -91,14 +94,26 @@ def run_commands(args: argparse.Namespace, data: Path, method: str, seed: int) -
     ]  # fmt: skip
 
 
-def summary_commands(args: argparse.Namespace) -> list[tuple[Path, list[str]]]:
+def summary_commands(
+    args: argparse.Namespace, runs: list[tuple[str, int]], existing_only: bool = False
+) -> list[tuple[Path, list[str]]]:
+    """One table per evaluation over exactly this command's runs, not every file in `results/`.
+
+    Results left by earlier commands (other methods, seeds, or planners) would otherwise be
+    presented as part of this run. `existing_only` drops the files of runs that failed.
+    """
     results = Path(args.out) / "results"
     py, summarize = sys.executable, str(RECIPES / "summarize_results.py")
-    return [
-        (Path(args.out) / f"table_{kind}.md",
-         [py, summarize, str(results / f"{kind}_*.json"), "--group", "config.model.preset", "--metrics", metrics])
-        for kind, metrics in (("probe", PROBE_METRICS), ("plan", PLAN_METRICS))
-    ]  # fmt: skip
+    tables = [("probe", "config.model.preset", PROBE_METRICS),
+              ("plan", "config.model.preset,config.planner", PLAN_METRICS)]  # fmt: skip
+    commands = []
+    for kind, group, metrics in tables:
+        files = [results / f"{kind}_{method}_s{seed}.json" for method, seed in runs]
+        if existing_only:
+            files = [f for f in files if f.exists()]
+        cmd = [py, summarize, *map(str, files), "--group", group, "--metrics", metrics]
+        commands.append((Path(args.out) / f"table_{kind}.md", cmd))
+    return commands
 
 
 def checkpoint_epoch(path: Path) -> int:
@@ -117,10 +132,29 @@ def prune_checkpoints(final: Path) -> None:
             ckpt.unlink()
 
 
+def reusable(output: Path, cmd: list[str]) -> bool:
+    """Whether `output` already holds what `cmd` would produce.
+
+    A result file is reused only if its provenance records this exact command line (`cmd` without
+    the interpreter), so a changed planner, --num-eval, or extra flag is never answered by a stale
+    result. Other outputs (dataset, checkpoints) are reused if they exist.
+    """
+    if not output.exists():
+        return False
+    if output.suffix != ".json":
+        return True
+    try:
+        return json.loads(output.read_text())["provenance"]["argv"] == cmd[1:]
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
 def execute(output: Path, cmd: list[str], log: Path, env: dict[str, str] | None = None) -> None:
-    """Run one stage unless its output exists; append its output to `log`."""
-    if output.exists():
+    """Run one stage unless `output` already holds its result; append its output to `log`."""
+    if reusable(output, cmd):
         return
+    if output.exists():
+        print(f"rerunning {output}: it was written by a different command", flush=True)
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open("a") as f:
         f.write("$ " + shlex.join(cmd) + "\n")
@@ -138,7 +172,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.dry_run:
         stages = [(data, data_command(args, data))]
         stages += [stage for m, s in runs for stage in run_commands(args, data, m, s)]
-        for _, cmd in stages + summary_commands(args):
+        for _, cmd in stages + summary_commands(args, runs):
             print(shlex.join(cmd))
         return
 
@@ -170,7 +204,7 @@ def main(argv: list[str] | None = None) -> None:
                 future.result()
             except RuntimeError as e:
                 failures.append(f"{method} seed={seed}: {e}")
-    for table, cmd in summary_commands(args):
+    for table, cmd in summary_commands(args, runs, existing_only=True):
         done = subprocess.run(cmd, capture_output=True, text=True)
         table.write_text(done.stdout)
         print(f"\n{table.name}\n{done.stdout}{done.stderr}", end="")
