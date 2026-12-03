@@ -315,6 +315,54 @@ def test_train_wm_ddp_two_cpu_ranks(tmp_path):
     assert len({(r["epoch"], r["step"], tuple(sorted(r))) for r in rows}) == len(rows)  # Only rank 0 logs.
 
 
+class _Windows(torch.utils.data.Dataset):
+    """`n` training windows, each just its index."""
+
+    def __init__(self, n):
+        self.n = n
+
+    def __len__(self):
+        return self.n
+
+    def __getitem__(self, i):
+        return i
+
+
+def _rank_batches(train_wm, n, global_batch, world_size):
+    """The batches every rank's training loader yields in one epoch, as lists of window indices."""
+    batches = []
+    for rank in range(world_size):
+        loader = train_wm.make_train_loader(
+            _Windows(n), global_batch // world_size, rank, world_size, torch.Generator().manual_seed(0), 0, False
+        )
+        if world_size > 1:
+            loader.sampler.set_epoch(0)
+        batches.append([batch.tolist() for batch in loader])
+    return batches
+
+
+@pytest.mark.parametrize(
+    "n, world_size, per_rank",
+    [
+        (100, 2, 50),  # 50 windows per rank, below the 64 each asks for: one step on the whole split.
+        (128, 2, 64),  # Exactly one full global batch.
+        (100, 1, 100),  # A single process caps the batch the same way.
+    ],
+)
+def test_train_loader_takes_a_real_step_on_small_splits(n, world_size, per_rank):
+    train_wm = _load_recipe("train_wm")
+    batches = _rank_batches(train_wm, n, 128, world_size)
+    # Every rank takes the same number of steps (one), so DDP's gradient all-reduce lines up.
+    assert [[len(b) for b in rank] for rank in batches] == [[per_rank]] * world_size
+    assert sorted(i for rank in batches for b in rank for i in b) == list(range(n))  # Disjoint shards.
+
+
+def test_train_loader_refuses_fewer_windows_than_ranks():
+    train_wm = _load_recipe("train_wm")
+    with pytest.raises(SystemExit, match="1 training windows cannot be split over 2 ranks"):
+        _rank_batches(train_wm, 1, 128, 2)
+
+
 # Training-logic checks: a few optimizer steps of the real train_wm.py loop on the toy world, read
 # back from metrics.jsonl. Batch 32, so batch-statistic regularizers see enough samples to act.
 LOGIC_ARGS = ["--synthetic", "--batch-size", "32", "--lr", "1e-3", "--log-every", "1"]

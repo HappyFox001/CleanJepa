@@ -41,7 +41,7 @@ import torch
 import torch.distributed as dist
 from torch import nn
 from torch.nn.parallel import DistributedDataParallel
-from torch.utils.data import DataLoader, DistributedSampler, RandomSampler
+from torch.utils.data import DataLoader, Dataset, DistributedSampler, RandomSampler
 
 from cleanjepa import (
     FrozenDINOv2Encoder,
@@ -208,6 +208,44 @@ class WorldModelStep(nn.Module):
         return emb, self.model.predict(emb[:, : self.history_size], act[:, : self.history_size])
 
 
+def make_train_loader(
+    dataset: Dataset,
+    rank_batch: int,
+    rank: int,
+    world_size: int,
+    shuffle_rng: torch.Generator,
+    num_workers: int,
+    pin_memory: bool,
+) -> DataLoader:
+    """Training loader that yields at least one full batch on every rank.
+
+    Each rank draws a disjoint shard when `world_size > 1` (set_epoch() reseeds it every epoch). A
+    split smaller than the requested batch trains on the whole split at once instead: capping the
+    batch by the dataset rather than by the rank's shard left every rank with zero batches (100
+    windows over 2 ranks at batch 128 gives 50 per rank, below the 64 each asks for), and the epoch
+    then "finished" and saved a checkpoint without a single update.
+
+    Raises:
+        SystemExit: there are fewer windows than ranks, so some rank would get none.
+    """
+    if world_size > 1:
+        sampler = DistributedSampler(dataset, num_replicas=world_size, rank=rank, shuffle=True, drop_last=True)
+    else:
+        sampler = RandomSampler(dataset, generator=shuffle_rng)
+    if len(sampler) == 0:
+        raise SystemExit(f"{len(dataset)} training windows cannot be split over {world_size} ranks.")
+    return DataLoader(
+        dataset,
+        batch_size=min(rank_batch, len(sampler)),
+        sampler=sampler,
+        generator=torch.Generator(),
+        drop_last=True,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+        persistent_workers=(num_workers > 0),
+    )
+
+
 @torch.no_grad()
 def validate(
     model: JEPAWorldModel,
@@ -321,21 +359,13 @@ def main() -> None:
     # Shuffling and worker seeding get their own generators so that neither depends on how much
     # global randomness (dropout, SIGReg projections) was used before. See the per-epoch seeding below.
     shuffle_rng = torch.Generator()
-    if world_size > 1:
-        # Every rank draws a disjoint shard; set_epoch() below reseeds it from (seed, epoch).
-        sampler = DistributedSampler(dataset, num_replicas=world_size, rank=rank, shuffle=True, drop_last=True)
-    else:
-        sampler = RandomSampler(dataset, generator=shuffle_rng)
-    loader = DataLoader(
-        dataset,
-        batch_size=min(rank_batch, len(dataset)),
-        sampler=sampler,
-        generator=torch.Generator(),
-        drop_last=True,
-        num_workers=num_workers,
-        pin_memory=(device.type == "cuda"),
-        persistent_workers=(num_workers > 0),
-    )
+    loader = make_train_loader(dataset, rank_batch, rank, world_size, shuffle_rng, num_workers, device.type == "cuda")
+    sampler = loader.sampler
+    if main_rank and loader.batch_size < rank_batch:
+        print(
+            f"[CleanJepa] --batch-size {args.batch_size} exceeds the {len(dataset)} training windows; "
+            f"training on {loader.batch_size * world_size} per step."
+        )
 
     val_loader = None
     if val_dataset is not None:
