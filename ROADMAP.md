@@ -29,7 +29,7 @@ Any direction can move at any time; each change is small and finished by the sta
 | Fidelity | Agreement with the papers and the official code | It has a known-answer test or a numerical comparison against the official implementation |
 | Correctness | Training logic, resume, checkpoint compatibility | It has a regression test that fails on the bug it guards against |
 | Performance | PyTorch-native speedups that a researcher can read and undo | It has an equivalence test and before/after timings from `recipes/bench_speed.py` |
-| Evaluation and environments | The toy square world, small built-in games (e.g. Slingshot Courier on branch `feat/slingshot-courier`), probes, surprise scores, planning protocols, and published benchmarks | Its protocol is defined in code and its results are written in the `cleanjepa.result/v1` format |
+| Evaluation and environments | The toy square world, probes, surprise scores, planning protocols, and published benchmarks | Its protocol is defined in code and its results are written in the `cleanjepa.result/v1` format |
 | Tooling | Paper presets, a light configuration layer, launch and sweep helpers, a results table | Recipes keep their explicit training loops, and every reported result re-runs from one command |
 
 Serving or inference-engine infrastructure, in the style of vLLM or SGLang, is out of scope.

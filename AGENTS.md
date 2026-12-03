@@ -14,7 +14,6 @@ cleanjepa/            # Library: depends only on torch
   regularizers/       # SIGReg, RDMReg, VICReg, EMA target encoder
   planners/           # CEM, MPPI, gradient planner, build_planner
   data/               # HDF5 trajectory dataset, toy square world (the synthetic data), episode splits
-  envs/               # Small games for world-model evaluation (Slingshot Courier)
   accel.py            # Fast math, determinism, compile, fused AdamW, GPU pixel normalization
   checkpoint.py       # cleanjepa.wm/v1 checkpoints: build_world_model, load_world_model
   distributed.py      # DDP setup and the differentiable all-gather
@@ -26,7 +25,6 @@ cleanjepa/            # Library: depends only on torch
 recipes/              # One script per task, each with an explicit training loop; recipes import
                       # only public library names, never another recipe
 tests/                # One test file per area; shared fixtures in tests/helpers.py
-web/slingshot/        # Playable browser version of Slingshot Courier (same physics as envs/)
 ```
 
 ## Setup
@@ -142,7 +140,7 @@ PyTorch 2.1 (`test-min-versions`). CI is CPU-only.
 - Add or update tests for every change, in the file for its area:
   - `test_models.py`, `test_regularizers.py`, `test_planners.py`, `test_data.py`
   - `test_evaluation.py`, `test_train_wm.py`, `test_eval_wm.py`, `test_masked_recipes.py`, `test_infra.py`
-  - `test_training.py`, `test_toy.py`, `test_slingshot.py`
+  - `test_training.py`, `test_toy.py`
 - Prefer known-answer tests (closed forms, exact dynamics, hand-computed values) over shape and
   finiteness checks. Bugs here have passed shape-only tests before.
 - Recipe changes need an end-to-end test, and exact resume where the recipe supports resume.
@@ -165,8 +163,7 @@ PyTorch 2.1 (`test-min-versions`). CI is CPU-only.
 ## Branches, commits, and pushes
 
 - `main` holds the library. Work that is not ready to merge (e.g. a new environment still being
-  designed, such as `feat/slingshot-courier`) stays on its own branch until the maintainer decides
-  to merge it.
+  designed) stays on its own branch until the maintainer decides to merge it.
 - **Conventional Commits** (imperative English, subject ≤ 72 chars):
   - `feat(<scope>)` for a new module, regularizer, planner, or recipe
   - `fix(<scope>)` for a bug or numerical fix
