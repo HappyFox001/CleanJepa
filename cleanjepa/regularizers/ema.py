@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import math
 
 import torch
 from torch import nn
@@ -40,6 +41,23 @@ class EMAEncoder(nn.Module):
         """Linear schedule used by the official I-JEPA (base 0.996) and V-JEPA (base 0.998) code."""
         progress = min(max(step / max(total_steps, 1), 0.0), 1.0)
         return base + (final - base) * progress
+
+    @staticmethod
+    def cosine_momentum(step: int, total_steps: float, base: float = 0.996, final: float = 1.0) -> float:
+        """Cosine schedule from `base` to `final`, as the official I-JEPA / V-JEPA runs anneal it."""
+        progress = min(max(step / max(total_steps, 1), 0.0), 1.0)
+        return final - 0.5 * (final - base) * (1.0 + math.cos(math.pi * progress))
+
+    @staticmethod
+    def momentum_schedule(kind: str, step: int, total_steps: float, base: float = 0.996, final: float = 1.0) -> float:
+        """Momentum for `step` under the named schedule: "constant", "linear", or "cosine"."""
+        if kind == "constant":
+            return base
+        if kind == "linear":
+            return EMAEncoder.linear_momentum(step, total_steps, base, final)
+        if kind == "cosine":
+            return EMAEncoder.cosine_momentum(step, total_steps, base, final)
+        raise ValueError(f"Unsupported momentum schedule {kind!r}; expected 'constant', 'linear', or 'cosine'.")
 
     @torch.no_grad()
     def forward(self, *args, **kwargs):
