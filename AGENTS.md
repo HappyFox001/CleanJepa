@@ -174,6 +174,9 @@ PyTorch 2.1 (`test-min-versions`). CI is CPU-only.
   each PR lands on `main` as one commit. Set the PR title to a Conventional Commits subject before
   merging; it becomes the commit subject. Maintainer fixes to a contributor's PR are pushed to the
   PR branch, not opened as a new PR, so the squash commit keeps the contributor's credit.
+- **Branch cleanup**: GitHub deletes a PR's branch when it merges. Delete the local branch and any
+  worktree for it too, and delete branches whose work was dropped, so `git branch -a` lists only
+  `main` and work in progress.
 - **Auto-push**: after every meaningful, verified update (tests pass, `git diff --check` is clean, no
   scratch files staged), commit and `git push origin main`. The `main` branch requires the `test` CI
   check, so check the CI result after pushing.
