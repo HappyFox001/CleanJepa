@@ -237,6 +237,48 @@ def test_toy_benchmark_resumes_from_the_largest_epoch_number(tmp_path):
     assert train[train.index("--resume") + 1] == str(run_dir / "epoch_100.pt")
 
 
+def _bench_with_fake_stages(monkeypatch, bench):
+    """Run toy_benchmark.main without subprocesses: a stage that would run writes its output file."""
+    ran = []
+
+    def fake_execute(output, cmd, log, env=None):
+        if not output.exists():
+            ran.append(output.name)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_bytes(b"new")
+
+    monkeypatch.setattr(bench, "execute", fake_execute)
+    monkeypatch.setattr(bench, "summary_commands", lambda *a, **k: [])
+    return ran
+
+
+@pytest.mark.parametrize(
+    "existing, epochs, trained, kept",
+    [
+        # A rerun asking for fewer epochs trains nothing and must not delete the later checkpoint.
+        ((10, 30), 10, [], ["epoch_10.pt", "epoch_30.pt"]),
+        # A run that finishes training keeps only its final checkpoint.
+        ((1, 2), 3, ["epoch_03.pt"], ["epoch_03.pt"]),
+    ],
+)
+def test_toy_benchmark_prunes_only_checkpoints_before_the_final_one(
+    monkeypatch, tmp_path, existing, epochs, trained, kept
+):
+    bench = _load_recipe("toy_benchmark")
+    ran = _bench_with_fake_stages(monkeypatch, bench)
+    out = tmp_path / "bench"
+    run_dir = out / "runs" / "lewm_s0"
+    run_dir.mkdir(parents=True)
+    for epoch in existing:
+        (run_dir / f"epoch_{epoch:02d}.pt").write_bytes(f"state {epoch}".encode())
+    bench.main(["--out", str(out), "--methods", "lewm", "--seeds", "0", "--epochs", str(epochs)])
+    assert [name for name in ran if name.endswith(".pt")] == trained
+    assert sorted(p.name for p in run_dir.glob("*.pt")) == kept
+    for epoch in existing:
+        if f"epoch_{epoch:02d}.pt" in kept:
+            assert (run_dir / f"epoch_{epoch:02d}.pt").read_bytes() == f"state {epoch}".encode()
+
+
 def test_toy_benchmark_end_to_end(tmp_path, capsys):
     pytest.importorskip("h5py")
     pytest.importorskip("hdf5plugin")

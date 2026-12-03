@@ -12,8 +12,8 @@ confidence interval across seeds.
 Every stage is an ordinary command (`--dry-run` prints them all), so any cell of the table can be
 re-run alone. A stage whose output already exists is skipped, so an interrupted benchmark resumes
 where it stopped; a training run resumes from its newest checkpoint. Once a run finishes training,
-only its final checkpoint is kept (`--keep-checkpoints` keeps all). Runs execute in parallel,
-`--jobs-per-gpu` at a time on each GPU in `--gpus`.
+its checkpoints before the final one are deleted (`--keep-checkpoints` keeps all). Runs execute in
+parallel, `--jobs-per-gpu` at a time on each GPU in `--gpus`.
 
 The dataset seed is fixed (`--data-seed`) so all methods and training seeds see the same data; the
 training seed also sets the probe and planning seeds. This protocol is CleanJepa's own: the toy world
@@ -77,8 +77,7 @@ def run_commands(args: argparse.Namespace, data: Path, method: str, seed: int) -
     plan = out / "results" / f"plan_{method}_s{seed}.json"
     py = sys.executable
     # An interrupted training run continues from its newest checkpoint (exact resume in train_wm.py).
-    # Order by the epoch number: `epoch_100.pt` sorts before `epoch_99.pt` by name.
-    partial = sorted(run_dir.glob("epoch_*.pt"), key=lambda path: int(path.stem.rpartition("_")[2]))
+    partial = sorted(run_dir.glob("epoch_*.pt"), key=checkpoint_epoch)
     resume = ["--resume", str(partial[-1])] if partial and not ckpt.exists() else []
     return [
         (ckpt, [py, str(RECIPES / "train_wm.py"), "--data", str(data), "--preset", f"toy,{method}",
@@ -102,10 +101,19 @@ def summary_commands(args: argparse.Namespace) -> list[tuple[Path, list[str]]]:
     ]  # fmt: skip
 
 
+def checkpoint_epoch(path: Path) -> int:
+    """The epoch of an `epoch_<n>.pt` checkpoint; by name, `epoch_100.pt` would sort before `epoch_99.pt`."""
+    return int(path.stem.rpartition("_")[2])
+
+
 def prune_checkpoints(final: Path) -> None:
-    """Delete a finished run's per-epoch checkpoints except `final`; train_wm.py saves one per epoch."""
+    """Delete the per-epoch checkpoints before `final`; train_wm.py saves one per epoch.
+
+    Later checkpoints are kept: a rerun with a smaller --epochs finds `final` already there and trains
+    nothing, so deleting a later checkpoint would throw away training this command did not repeat.
+    """
     for ckpt in final.parent.glob("epoch_*.pt"):
-        if ckpt != final:
+        if checkpoint_epoch(ckpt) < checkpoint_epoch(final):
             ckpt.unlink()
 
 
