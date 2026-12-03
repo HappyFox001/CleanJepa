@@ -200,11 +200,24 @@ PyTorch 2.1 (`test-min-versions`). CI is CPU-only.
 - **Contributor PRs**: a first-time contributor's CI waits for approval. Read the whole diff,
   especially changes under `.github/`, before approving the run. Merge after CI passes and the
   review is done, then thank the contributor on the PR.
-- **Releases**: pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`, which reruns the CI
-  tests, builds and checks the distributions, and publishes to PyPI with Trusted Publishing after
-  the maintainer approves the `pypi` environment.
-  - Bump `version` in `pyproject.toml` and `__version__` in `cleanjepa/__init__.py` in a PR, then
-    tag the merged commit on `main`.
-  - A published version cannot be replaced, and `README.md` becomes its PyPI page, so fix the README
-    first (links and images use absolute GitHub URLs).
-  - A release needs the maintainer's go-ahead.
+- **Releases**: the agent carries out the whole release once the maintainer asks for one. The
+  maintainer's request is the go-ahead for every step below, including approving the `pypi`
+  environment. A release is finished only when both PyPI and the GitHub Release are published.
+  1. **Version**: follow SemVer. While the version is `0.x`, bump the minor version for new
+     features or breaking changes and the patch version for fixes only.
+  2. **Release PR**: bump `version` in `pyproject.toml` and `__version__` in
+     `cleanjepa/__init__.py` in a `chore(repo): release vX.Y.Z` PR. `README.md` becomes the PyPI
+     page, so check it first: links and images use absolute GitHub URLs.
+  3. **Tag**: after the PR merges, tag the merge commit on `main`
+     (`git tag -a vX.Y.Z -m "CleanJepa X.Y.Z"`) and push the tag. `.github/workflows/release.yml`
+     reruns the CI tests, builds the wheel and sdist, runs `twine check`, and waits for the `pypi`
+     environment.
+  4. **PyPI**: approve the `pypi` deployment and wait for the publish job to succeed. PyPI uploads
+     with Trusted Publishing; the repository holds no token.
+  5. **GitHub Release**: `gh release create vX.Y.Z --verify-tag --generate-notes`. The notes are
+     built from the PR titles. They are the project's changelog, since the repository keeps no
+     changelog file.
+  6. **Check**: in a fresh environment (on Colab or in CI, not locally), `pip install
+     cleanjepa==X.Y.Z` must import and run the README library example.
+  - A published version cannot be replaced or reused. If a release is broken, yank it on PyPI and
+    publish a patch release.
