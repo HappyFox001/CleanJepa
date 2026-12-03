@@ -225,6 +225,18 @@ def test_toy_benchmark_commands_and_resume(tmp_path, capsys):
     assert train[train.index("--resume") + 1] == str(run_dir / "epoch_02.pt")
 
 
+def test_toy_benchmark_resumes_from_the_largest_epoch_number(tmp_path):
+    bench = _load_recipe("toy_benchmark")
+    out = tmp_path / "bench"
+    args = bench.parse_args(["--out", str(out), "--epochs", "120"])
+    run_dir = out / "runs" / "lewm_s0"
+    run_dir.mkdir(parents=True)
+    for epoch in (9, 99, 100):
+        (run_dir / f"epoch_{epoch:02d}.pt").touch()
+    train = bench.run_commands(args, out / "data" / "toy.h5", "lewm", 0)[0][1]
+    assert train[train.index("--resume") + 1] == str(run_dir / "epoch_100.pt")
+
+
 def test_toy_benchmark_end_to_end(tmp_path, capsys):
     pytest.importorskip("h5py")
     pytest.importorskip("hdf5plugin")

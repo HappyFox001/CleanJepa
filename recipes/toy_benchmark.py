@@ -77,7 +77,8 @@ def run_commands(args: argparse.Namespace, data: Path, method: str, seed: int) -
     plan = out / "results" / f"plan_{method}_s{seed}.json"
     py = sys.executable
     # An interrupted training run continues from its newest checkpoint (exact resume in train_wm.py).
-    partial = sorted(run_dir.glob("epoch_*.pt"))
+    # Order by the epoch number: `epoch_100.pt` sorts before `epoch_99.pt` by name.
+    partial = sorted(run_dir.glob("epoch_*.pt"), key=lambda path: int(path.stem.rpartition("_")[2]))
     resume = ["--resume", str(partial[-1])] if partial and not ckpt.exists() else []
     return [
         (ckpt, [py, str(RECIPES / "train_wm.py"), "--data", str(data), "--preset", f"toy,{method}",
