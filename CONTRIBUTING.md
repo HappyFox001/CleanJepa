@@ -34,6 +34,6 @@ pip install -e ".[dev,wm]"
 Numbers in the README or a PR must be reproducible from the repository:
 
 - Use the `cleanjepa.result/v1` format (`cleanjepa.results.make_result`), which records the config, the dataset fingerprint, and the commit.
-- Evaluate on held-out episodes and include a baseline (for example the untrained-model probe in `probe_wm.py`). How many seeds to run is up to you; `recipes/summarize_results.py` reports mean ± 95% CI when there are several.
+- Evaluate on held-out episodes and include a baseline (for example the random-action success rate `random/success_rate` that `eval_toy.py` reports on the same tasks). How many seeds to run is up to you; `recipes/summarize_results.py` reports mean ± 95% CI when there are several.
 - State the dataset, epochs, seeds used, and evaluation protocol next to the number. Never commit placeholder results.
 - Time speed with `recipes/bench_speed.py` and report the GPU and software versions it records.
