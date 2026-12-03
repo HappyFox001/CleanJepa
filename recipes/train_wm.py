@@ -64,7 +64,7 @@ from cleanjepa import (
     rollout_mse,
     run_metadata,
 )
-from cleanjepa.checkpoint import CHECKPOINT_FORMAT, check_format
+from cleanjepa.checkpoint import check_format, save_world_model
 from cleanjepa.data import HDF5TrajectoryDataset, ToyTrajectoryDataset, split_episodes
 from cleanjepa.training import (
     append_jsonl,
@@ -554,24 +554,14 @@ def main() -> None:
         if args.save_dir and main_rank:
             out = Path(args.save_dir)
             out.mkdir(parents=True, exist_ok=True)
-            ckpt_payload = {
-                "format": CHECKPOINT_FORMAT,  # Read by cleanjepa.checkpoint.load_world_model.
-                "model": {k.replace("._orig_mod.", "."): v for k, v in model.state_dict().items()},
-                "optimizer": optimizer.state_dict(),
-                "scheduler": scheduler.state_dict(),
-                "args": vars(args),
-                "action_stats": action_stats,
-                "data_fingerprint": data_fingerprint,
-                "provenance": provenance,
-                "steps_per_epoch": len(loader),
-                "args_resolved": True,  # Older checkpoints stored unresolved --synthetic image sizes.
-                "pixel_norm": "imagenet",  # Older --synthetic checkpoints trained on unnormalized pixels.
-                "epoch": epoch,
-                "global_step": global_step,
-            }
+            extra = {"scheduler": scheduler.state_dict(), "steps_per_epoch": len(loader)}
             if scaler is not None:
-                ckpt_payload["scaler"] = scaler.state_dict()
-            torch.save(ckpt_payload, out / f"epoch_{epoch:02d}.pt")
+                extra["scaler"] = scaler.state_dict()
+            # Writes the cleanjepa.wm/v1 payload atomically, so a crash cannot truncate a resume point.
+            save_world_model(
+                out / f"epoch_{epoch:02d}.pt", model, vars(args), action_stats, optimizer=optimizer, epoch=epoch,
+                global_step=global_step, provenance=provenance, data_fingerprint=data_fingerprint, extra=extra,
+            )  # fmt: skip
         if world_size > 1:
             dist.barrier()  # Other ranks wait for validation and the checkpoint before continuing.
 

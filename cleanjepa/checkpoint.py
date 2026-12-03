@@ -22,7 +22,6 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
 
 import torch
 
@@ -133,9 +132,10 @@ def save_world_model(
     optimizer: torch.optim.Optimizer | None = None,
     epoch: int = 0,
     global_step: int = 0,
-    provenance: Any = None,
-    data_fingerprint: Any = None,
+    provenance: dict[str, object] | None = None,
+    data_fingerprint: dict[str, object] | None = None,
     pixel_norm: str = "imagenet",
+    extra: Mapping[str, object] | None = None,
 ) -> None:
     """Write a `cleanjepa.wm/v1` checkpoint that `load_world_model` can rebuild.
 
@@ -143,7 +143,10 @@ def save_world_model(
     `FrozenDINOv2Encoder` expose them), so the saved config records the sizes the run actually
     trained at even when `args` still holds unresolved defaults; `args_resolved` is set so
     `resolve_config` keeps them. The write is atomic (sibling temp file plus `os.replace`), so an
-    interrupted save cannot truncate a previous `epoch_*.pt` resume point.
+    interrupted save cannot truncate a previous `epoch_*.pt` resume point. Parameter names of
+    `torch.compile`d submodules lose their `_orig_mod.` prefix, so the checkpoint loads into an
+    uncompiled model. `extra` adds recipe state to the payload (e.g. `scheduler`, `scaler`,
+    `steps_per_epoch`) and may not replace the keys above.
 
     Raises:
         ValueError: `args` lacks a key `build_world_model` indexes, or the state_dict has no
@@ -161,7 +164,8 @@ def save_world_model(
     missing = [key for key in required if key not in cfg]
     if missing:
         raise ValueError(f"args is missing the keys build_world_model indexes: {missing}.")
-    state = model.state_dict()
+    # torch.compile wraps a submodule as `<name>._orig_mod`; load_world_model builds plain modules.
+    state = {k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v for k, v in model.state_dict().items()}
     if "action_encoder.net.0.weight" not in state:
         raise ValueError(
             "model state_dict has no 'action_encoder.net.0.weight'; load_world_model reads the "
@@ -181,6 +185,10 @@ def save_world_model(
     }
     if optimizer is not None:
         payload["optimizer"] = optimizer.state_dict()
+    clash = sorted(set(extra or {}) & set(payload))
+    if clash:
+        raise ValueError(f"extra may not replace checkpoint keys {clash}.")
+    payload.update(extra or {})
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     # The temp name ends in ".tmp", so it never matches the `epoch_*.pt` glob prepare_save_dir uses.
