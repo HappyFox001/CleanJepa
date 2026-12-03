@@ -399,10 +399,16 @@ def main() -> None:
             check_format(ckpt)
         except ValueError as exc:
             raise SystemExit(f"--resume: {exc}") from exc
+        if "optimizer" not in ckpt:
+            # An export_world_model file keeps epoch and global_step but not the optimizer state;
+            # continuing from it would restart AdamW's moments mid-schedule while claiming to resume.
+            raise SystemExit(
+                f"--resume: {args.resume} has no optimizer state (an inference-only export); "
+                "resume from a training checkpoint."
+            )
         check_resume(ckpt, args, action_stats, len(loader), data_fingerprint)
         model.load_state_dict(ckpt["model"])
-        if "optimizer" in ckpt:
-            optimizer.load_state_dict(ckpt["optimizer"])
+        optimizer.load_state_dict(ckpt["optimizer"])
         if "scheduler" in ckpt:
             scheduler.load_state_dict(ckpt["scheduler"])
         if "scaler" in ckpt and scaler is not None:

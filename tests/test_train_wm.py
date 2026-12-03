@@ -22,7 +22,7 @@ from helpers import (
 )
 
 from cleanjepa import SIGReg, VICReg, gpu_normalize_pixels, make_adamw
-from cleanjepa.checkpoint import CHECKPOINT_FORMAT, load_world_model
+from cleanjepa.checkpoint import CHECKPOINT_FORMAT, export_world_model, load_world_model
 from cleanjepa.data import ToyTrajectoryDataset, render
 
 
@@ -62,6 +62,31 @@ def test_resume_matches_uninterrupted_run(monkeypatch, tmp_path, num_workers):
 
     full, resumed = (torch.load(tmp_path / d / "epoch_03.pt", map_location="cpu")["model"] for d in ("full", "resumed"))
     assert all(torch.equal(full[k], resumed[k]) for k in full)
+
+
+def test_resume_refuses_an_inference_only_export(monkeypatch, tmp_path):
+    train_wm = _load_recipe("train_wm")
+    monkeypatch.setattr(train_wm, "HDF5TrajectoryDataset", _NormalizedDataset)
+    common = ["--data", _placeholder_data(tmp_path), "--epochs", "3"]
+    _train(monkeypatch, train_wm, *common, "--save-dir", str(tmp_path / "full"))
+    middle, export = tmp_path / "full" / "epoch_02.pt", tmp_path / "export.pt"
+    export_world_model(middle, export)
+
+    # The export still serves inference with the training weights.
+    model, _, _ = load_world_model(str(export), torch.device("cpu"))
+    trained = torch.load(middle, map_location="cpu")["model"]
+    assert all(torch.equal(v, trained[k]) for k, v in model.state_dict().items())
+
+    # It keeps epoch and global_step but no optimizer state, so --resume refuses it before any output.
+    resumed = tmp_path / "resumed"
+    with pytest.raises(SystemExit, match="no optimizer state"):
+        _train(monkeypatch, train_wm, *common, "--resume", str(export), "--save-dir", str(resumed))
+    assert not resumed.exists()
+
+    # The training checkpoint it came from still resumes exactly.
+    _train(monkeypatch, train_wm, *common, "--resume", str(middle), "--save-dir", str(resumed))
+    full, again = (torch.load(d / "epoch_03.pt", map_location="cpu")["model"] for d in (tmp_path / "full", resumed))
+    assert all(torch.equal(full[k], again[k]) for k in full)
 
 
 @pytest.mark.parametrize(

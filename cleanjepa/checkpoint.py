@@ -205,7 +205,8 @@ def export_world_model(src: str | Path, dst: str | Path) -> None:
 
     Keeps the weights, training args, action statistics, provenance, and dataset fingerprint, and
     drops the optimizer, scheduler, and scaler state, which is most of a training checkpoint's size.
-    The copy loads with `load_world_model` on any device and cannot be used to resume training.
+    The copy loads with `load_world_model` on any device; it cannot resume training, and
+    `train_wm.py --resume` refuses it.
     Tensors are moved to CPU and `_orig_mod.` prefixes from `torch.compile` are stripped, as in
     `save_world_model`.
 
