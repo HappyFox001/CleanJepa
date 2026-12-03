@@ -259,13 +259,15 @@ def validate(
 ) -> dict[str, float]:
     """Mean one-step prediction loss and open-loop rollout MSE on held-out episodes.
 
+    Metrics are means over the windows in the first `max_batches` batches. Each batch mean is
+    weighted by its window count, so a short last batch counts as few windows, not as a full batch.
     `raw_float` marks float pixels in [0, 1] (the toy world) that still need ImageNet normalization.
     """
     totals: dict[str, float] = {}
-    n = 0
+    batches = windows = 0
     with eval_mode(model):
         for batch in loader:
-            if n >= max_batches:
+            if batches >= max_batches:
                 break
             pixels = batch["pixels"].to(device, non_blocking=True)
             if pixels.dtype == torch.uint8 or raw_float:
@@ -277,9 +279,10 @@ def validate(
                 values = {"val_pred_loss": (pred.float() - emb[:, 1:].float()).pow(2).mean().item()}
                 values.update({f"val_{k}": v.item() for k, v in rollout_mse(model, pixels, actions).items()})
             for k, v in values.items():
-                totals[k] = totals.get(k, 0.0) + v
-            n += 1
-    return {k: v / max(n, 1) for k, v in totals.items()}
+                totals[k] = totals.get(k, 0.0) + v * pixels.size(0)
+            batches += 1
+            windows += pixels.size(0)
+    return {k: v / max(windows, 1) for k, v in totals.items()}
 
 
 def check_resume(

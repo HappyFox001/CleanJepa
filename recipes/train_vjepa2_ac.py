@@ -235,12 +235,15 @@ def prepare_pixels(pixels: torch.Tensor, args: argparse.Namespace) -> torch.Tens
 
 @torch.no_grad()
 def validate(model: VJEPA2ACWorldModel, loader: DataLoader, args: argparse.Namespace, device: torch.device, amp) -> dict[str, float]:
-    """Held-out teacher-forcing and rollout losses, and the loss of copying the last frame."""
+    """Held-out teacher-forcing and rollout losses, and the loss of copying the last frame.
+
+    Means over the clips in the first `args.val_batches` batches, each batch weighted by its clip count.
+    """
     totals: dict[str, float] = {}
-    n = 0
+    batches = clips = 0
     with eval_mode(model):
         for batch in loader:
-            if n >= args.val_batches:
+            if batches >= args.val_batches:
                 break
             pixels = prepare_pixels(batch["pixels"].to(device), args)
             actions = batch["action"].to(device)
@@ -249,9 +252,10 @@ def validate(model: VJEPA2ACWorldModel, loader: DataLoader, args: argparse.Names
                 tf, ar = ac_losses(model, h, actions, args.auto_steps, args.loss_exp)
             copy = (h[:, :-1].float() - h[:, 1:].float()).abs().pow(args.loss_exp).mean() / args.loss_exp
             for k, v in (("val_tf_loss", tf), ("val_rollout_loss", ar), ("val_copy_loss", copy)):
-                totals[k] = totals.get(k, 0.0) + v.item()
-            n += 1
-    return {k: v / max(n, 1) for k, v in totals.items()}
+                totals[k] = totals.get(k, 0.0) + v.item() * pixels.size(0)
+            batches += 1
+            clips += pixels.size(0)
+    return {k: v / max(clips, 1) for k, v in totals.items()}
 
 
 @torch.no_grad()

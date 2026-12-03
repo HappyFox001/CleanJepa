@@ -363,6 +363,55 @@ def test_train_loader_refuses_fewer_windows_than_ranks():
         _rank_batches(train_wm, 1, 128, 2)
 
 
+class _MarkerCopyModel(torch.nn.Module):
+    """Latent of frame t is m * t, with the window's marker m read from its pixels; predicts no motion.
+
+    So a window's one-step error is m^2 and its open-loop rollout error after k steps is (m k)^2.
+    """
+
+    history_size = 3
+
+    def __init__(self):
+        super().__init__()
+        self.anchor = torch.nn.Parameter(torch.zeros(()))
+
+    def encode_pixels(self, pixels):
+        """(B, T, 1, 1, 1) marker frames -> (B, T, 1) latents m * t."""
+        T = pixels.size(1)
+        return pixels.reshape(pixels.size(0), T, 1) * torch.arange(T, dtype=pixels.dtype).reshape(1, T, 1)
+
+    def encode_actions(self, actions):
+        return actions
+
+    def predict(self, emb, act_emb):
+        return emb
+
+    def rollout(self, init_emb, action_seq):
+        from cleanjepa.models.jepa import autoregressive_rollout
+
+        return autoregressive_rollout(self, init_emb, action_seq)
+
+
+def _marker_windows(n=65, frames=4):
+    """n windows of `frames` frames; only the last has marker 1, so every loss averages to (value of one) / n."""
+    return [{"pixels": torch.full((frames, 1, 1, 1), float(i == n - 1)), "action": torch.zeros(frames, 2)} for i in range(n)]
+
+
+@pytest.mark.parametrize("batch_size", [65, 64])
+def test_validate_averages_over_windows_not_batches(batch_size):
+    train_wm = _load_recipe("train_wm")
+    loader = torch.utils.data.DataLoader(_marker_windows(), batch_size=batch_size)
+    amp = (False, torch.bfloat16)
+    val = train_wm.validate(_MarkerCopyModel(), loader, 10, 3, 1, torch.device("cpu"), amp)
+    # One window of 65 has error 1 per step (k^2 after k rollout steps); batches of 64 + 1 used to give 0.5.
+    expected = {"val_pred_loss": 1 / 65, **{f"val_rollout_mse_{k}": k * k / 65 for k in (1, 2, 3)}}
+    expected["val_rollout_mse_mean"] = (1 + 4 + 9) / 3 / 65
+    assert val.keys() == expected.keys()
+    assert all(math.isclose(val[k], expected[k], rel_tol=1e-6) for k in expected)
+    if batch_size == 64:  # --val-batches still limits the batches: the first 64 windows are all zero.
+        assert train_wm.validate(_MarkerCopyModel(), loader, 1, 3, 1, torch.device("cpu"), amp)["val_pred_loss"] == 0
+
+
 # Training-logic checks: a few optimizer steps of the real train_wm.py loop on the toy world, read
 # back from metrics.jsonl. Batch 32, so batch-statistic regularizers see enough samples to act.
 LOGIC_ARGS = ["--synthetic", "--batch-size", "32", "--lr", "1e-3", "--log-every", "1"]

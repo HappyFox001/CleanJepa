@@ -1,6 +1,7 @@
 """recipes/train_ijepa.py, recipes/train_vjepa.py, and recipes/train_vjepa2_ac.py."""
 
 import json
+import math
 import sys
 import types
 
@@ -258,3 +259,33 @@ def test_vjepa2_ac_recipe_loads_a_train_vjepa_encoder(monkeypatch, tmp_path):
     assert torch.equal(saved["model"]["encoder.blocks.0.qkv.weight"], target["blocks.0.qkv.weight"])
     # One frame fills one tubelet slot, so the first 16 of the 2 * 16 positional embeddings are kept.
     assert torch.equal(saved["model"]["encoder.pos_embed"], target["pos_embed"][:, :16])
+
+
+class _MarkerCopyTokens(torch.nn.Module):
+    """Tokens of frame t are m * t, with the clip's marker m read from its pixels; predicts no motion."""
+
+    def __init__(self):
+        super().__init__()
+        self.anchor = torch.nn.Parameter(torch.zeros(()))
+
+    def encode_pixels(self, pixels):
+        """(B, T, 1, 1, 1) marker frames -> (B, T, N=1, D=1) tokens m * t."""
+        T = pixels.size(1)
+        return pixels.reshape(pixels.size(0), T, 1, 1) * torch.arange(T, dtype=pixels.dtype).reshape(1, T, 1, 1)
+
+    def predict(self, z, actions):
+        return z
+
+
+@pytest.mark.parametrize("batch_size", [65, 64])
+def test_vjepa2_ac_validate_averages_over_clips_not_batches(batch_size):
+    ac = _load_recipe("train_vjepa2_ac")
+    clips = [{"pixels": torch.full((4, 1, 1, 1), float(i == 64)), "action": torch.zeros(4, 2)} for i in range(65)]
+    loader = torch.utils.data.DataLoader(clips, batch_size=batch_size)
+    args = types.SimpleNamespace(val_batches=10, synthetic=False, encoder="vjepa", auto_steps=2, loss_exp=1.0)
+    val = ac.validate(_MarkerCopyTokens(), loader, args, torch.device("cpu"), (False, torch.bfloat16))
+    # One clip of 65 has |error| m = 1 per teacher-forced or copied frame, and 1 and 2 over a
+    # two-step rollout from frame 0; batches of 64 + 1 used to average to 0.5.
+    expected = {"val_tf_loss": 1 / 65, "val_rollout_loss": 1.5 / 65, "val_copy_loss": 1 / 65}
+    assert val.keys() == expected.keys()
+    assert all(math.isclose(val[k], expected[k], rel_tol=1e-6) for k in expected)
