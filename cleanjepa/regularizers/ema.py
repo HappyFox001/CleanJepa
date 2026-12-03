@@ -1,4 +1,8 @@
-"""Exponential Moving Average (EMA) target encoder for I-JEPA / V-JEPA."""
+"""Exponential Moving Average (EMA) target encoder for I-JEPA / V-JEPA.
+
+Momentum schedules: linear from `base` to `final`, as in the official I-JEPA and V-JEPA code, and
+cosine, as in BYOL (Grill et al., 2020) and DINO (Caron et al., 2021).
+"""
 
 from __future__ import annotations
 
@@ -44,7 +48,7 @@ class EMAEncoder(nn.Module):
 
     @staticmethod
     def cosine_momentum(step: int, total_steps: float, base: float = 0.996, final: float = 1.0) -> float:
-        """Cosine schedule from `base` to `final`, as the official I-JEPA / V-JEPA runs anneal it."""
+        """Cosine schedule from `base` to `final`, as in BYOL and DINO (I-JEPA / V-JEPA use linear)."""
         progress = min(max(step / max(total_steps, 1), 0.0), 1.0)
         return final - 0.5 * (final - base) * (1.0 + math.cos(math.pi * progress))
 

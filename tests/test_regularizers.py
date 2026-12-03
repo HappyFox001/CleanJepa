@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 import torch
 from helpers import _exact_epps_pulley, _tiny_encoder
+from torch import nn
 
 from cleanjepa import EMAEncoder, RDMReg, SIGReg, VICReg
 
@@ -162,6 +163,60 @@ def test_rdmreg_target_and_loss():
 def test_ema_momentum_is_linear():
     values = [EMAEncoder.linear_momentum(step, 10, base=0.998) for step in (0, 5, 10)]
     assert values == pytest.approx([0.998, 0.999, 1.0])
+
+
+EMA_BASE, EMA_FINAL, EMA_TOTAL = 0.996, 1.0, 100
+
+
+def test_cosine_momentum_endpoints_and_clamping():
+    assert EMAEncoder.cosine_momentum(0, EMA_TOTAL) == EMA_BASE
+    assert EMAEncoder.cosine_momentum(EMA_TOTAL, EMA_TOTAL) == EMA_FINAL
+    assert EMAEncoder.cosine_momentum(EMA_TOTAL // 2, EMA_TOTAL) == pytest.approx((EMA_BASE + EMA_FINAL) / 2)
+    # Progress is clamped to [0, 1] exactly as in linear_momentum.
+    assert EMAEncoder.cosine_momentum(-5, EMA_TOTAL) == EMA_BASE
+    assert EMAEncoder.cosine_momentum(EMA_TOTAL + 5, EMA_TOTAL) == EMA_FINAL
+    assert EMAEncoder.cosine_momentum(3, 0) == EMA_FINAL  # max(total_steps, 1) clamps progress to 1
+
+
+def test_cosine_momentum_shape():
+    values = [EMAEncoder.cosine_momentum(s, EMA_TOTAL) for s in range(EMA_TOTAL + 1)]
+    assert all(a <= b for a, b in zip(values[:-1], values[1:], strict=True))  # monotonically non-decreasing
+    assert all(EMA_BASE <= v <= EMA_FINAL for v in values)
+    # At intermediate steps the cosine matches the BYOL closed form and sits below the linear ramp.
+    for step in (EMA_TOTAL // 4, EMA_TOTAL // 3):
+        progress = step / EMA_TOTAL
+        byol = EMA_FINAL + 0.5 * (EMA_BASE - EMA_FINAL) * (1.0 + math.cos(math.pi * progress))
+        assert EMAEncoder.cosine_momentum(step, EMA_TOTAL) == pytest.approx(byol)
+        assert EMAEncoder.cosine_momentum(step, EMA_TOTAL) < EMAEncoder.linear_momentum(step, EMA_TOTAL)
+    # Both schedules agree at the start, midpoint, and end.
+    for step in (0, EMA_TOTAL // 2, EMA_TOTAL):
+        assert EMAEncoder.cosine_momentum(step, EMA_TOTAL) == pytest.approx(EMAEncoder.linear_momentum(step, EMA_TOTAL))
+
+
+def test_momentum_schedule_dispatch():
+    step = EMA_TOTAL // 4
+    assert EMAEncoder.momentum_schedule("constant", step, EMA_TOTAL) == EMA_BASE
+    assert EMAEncoder.momentum_schedule("linear", step, EMA_TOTAL) == EMAEncoder.linear_momentum(step, EMA_TOTAL)
+    assert EMAEncoder.momentum_schedule("cosine", step, EMA_TOTAL) == EMAEncoder.cosine_momentum(step, EMA_TOTAL)
+    with pytest.raises(ValueError):
+        EMAEncoder.momentum_schedule("sine", step, EMA_TOTAL)
+
+
+def test_update_with_cosine_schedule_matches_closed_form():
+    """`update` with schedule-derived momenta reproduces m * target + (1 - m) * online exactly."""
+    torch.manual_seed(0)
+    online = nn.Linear(4, 4)
+    ema = EMAEncoder(online)
+    target_weight = next(ema.target.parameters())
+    online_weight = next(online.parameters())
+    for step in range(5):
+        with torch.no_grad():
+            for p in online.parameters():
+                p.add_(torch.randn_like(p) * 0.1)
+        momentum = EMAEncoder.momentum_schedule("cosine", step, 10)
+        expected = momentum * target_weight + (1.0 - momentum) * online_weight
+        ema.update(online, momentum)
+        assert torch.allclose(next(ema.target.parameters()), expected, atol=1e-6)
 
 
 
