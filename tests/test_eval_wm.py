@@ -411,8 +411,17 @@ def test_save_world_model_strips_compile_prefixes(tmp_path):
     cfg = _small_cfg()
     model = build_world_model(cfg, action_dim=2)
     reference = {k: v.clone() for k, v in model.state_dict().items()}
-    model.encoder = torch.compile(model.encoder)
-    model.action_encoder = torch.compile(model.action_encoder)
+
+    class Compiled(torch.nn.Module):
+        """Names parameters as torch.compile's wrapper does. A real torch.compile would import
+        dynamo, which on PyTorch 2.1 patches Optimizer.step and silences step hooks in later tests."""
+
+        def __init__(self, module):
+            super().__init__()
+            self._orig_mod = module
+
+    model.encoder = Compiled(model.encoder)
+    model.action_encoder = Compiled(model.action_encoder)
     assert any("._orig_mod." in k for k in model.state_dict())
     save_world_model(tmp_path / "epoch_0.pt", model, cfg)
     loaded, _, _ = load_world_model(tmp_path / "epoch_0.pt")
