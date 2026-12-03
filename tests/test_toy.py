@@ -8,6 +8,7 @@ import pytest
 import torch
 from helpers import _load_recipe, _train
 
+from cleanjepa.checkpoint import export_world_model
 from cleanjepa.data import ToyTrajectoryDataset, generate_episodes, oracle_action, render, step
 
 TOY_MODEL_ARGS = ["--img-size", "16", "--patch-size", "4", "--frameskip", "1"]
@@ -147,17 +148,23 @@ def test_toy_pipeline_train_probe_plan(monkeypatch, tmp_path):
     assert set(probe) == {"probe_r2_mean", "pred_probe_r2_mean", "surprise_auc"}
     assert all(math.isfinite(v) for v in probe.values())
 
+    # Planning runs from the inference-only export, as a downloaded checkpoint would.
+    exported = tmp_path / "toy_wm.pt"
+    export_world_model(ckpt, exported)
+    assert {"optimizer", "scheduler"} & set(saved) and not {"optimizer", "scheduler"} & set(torch.load(exported))
+
     eval_toy = _load_recipe("eval_toy")
     for planner in ("cem", "mppi", "grad"):
         out = tmp_path / f"plan_{planner}.json"
-        argv = ["eval_toy.py", "--ckpt", str(ckpt), "--planner", planner, "--num-eval", "4", "--num-samples", "8",
-                "--n-steps", "2", "--budget", "3", "--out", str(out)]  # fmt: skip
+        argv = ["eval_toy.py", "--ckpt", str(exported), "--planner", planner, "--num-eval", "4", "--num-samples", "8",
+                "--n-steps", "2", "--budget", "3", "--device", "cpu", "--out", str(out)]  # fmt: skip
         monkeypatch.setattr(sys, "argv", argv)
         eval_toy.main()
         result = json.loads(out.read_text())
         metrics = result["metrics"]
         assert result["schema"] == "cleanjepa.result/v1" and result["kind"] == "plan_toy"
         assert result["config"]["planner"] == planner and result["config"]["model"]["img_size"] == 16
+        assert result["config"]["device"] == "cpu"
         assert set(metrics) == {"success_rate", "random/success_rate", "plan_ms"}
         assert metrics["success_rate"] in {0.0, 0.25, 0.5, 0.75, 1.0} and metrics["plan_ms"] > 0
         assert all(math.isfinite(v) for v in metrics.values())

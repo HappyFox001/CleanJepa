@@ -50,7 +50,7 @@ from collections.abc import Callable
 
 import torch
 
-from cleanjepa import gpu_normalize_pixels
+from cleanjepa import gpu_normalize_pixels, pick_device, synchronize
 from cleanjepa.checkpoint import load_world_model
 from cleanjepa.data.toy import IMG_SIZE, STEP_SIZE, render, step
 from cleanjepa.planners import build_planner
@@ -74,6 +74,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--size", type=int, default=IMG_SIZE, help="Rendered frame size (resized to the model's).")
     p.add_argument("--step-size", type=float, default=STEP_SIZE)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--device", type=str, default="auto", help="auto (CUDA, then MPS, then CPU), cpu, mps, or cuda.")
     p.add_argument("--out", type=str, default=None)
     args = p.parse_args()
     args.horizon = args.reach_steps if args.horizon is None else args.horizon
@@ -170,12 +171,10 @@ class PlannerPolicy:
             self.frames = torch.cat([self.frames[:, 1:], frame], dim=1)
             if H > 1:
                 self.past = torch.cat([self.past[:, 1:], self.last[:, None]], dim=1)
-        if self.device.type == "cuda":
-            torch.cuda.synchronize(self.device)
+        synchronize(self.device)
         t0 = time.perf_counter()
         plan = self.planner.plan(self.frames, self.goal_px, action_dim=2, past_actions=self.past)  # (B, horizon, 2)
-        if self.device.type == "cuda":
-            torch.cuda.synchronize(self.device)
+        synchronize(self.device)
         self.plan_seconds.append(time.perf_counter() - t0)
         raw = (plan[:, 0] * self.std + self.mean).clamp(-1.0, 1.0)
         # The history records the action that was actually executed, i.e. after clipping.
@@ -202,7 +201,7 @@ def main() -> None:
     if args.ckpt is None:
         config["planner"] = None
     else:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        device = pick_device(args.device)
         torch.manual_seed(args.seed)
         model, cfg, action_stats = load_world_model(args.ckpt, device)
         action_dim = model.action_encoder.net[0].in_features
@@ -220,6 +219,7 @@ def main() -> None:
             "seed",
         )}  # fmt: skip
         config["train_data"] = cfg.get("data")
+        config["device"] = device.type  # plan_ms depends on it.
 
     result = make_result(
         "plan_toy", metrics, config, data={"world": "cleanjepa.toy", "size": args.size, "step_size": args.step_size}

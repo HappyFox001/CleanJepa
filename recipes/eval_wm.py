@@ -59,7 +59,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from cleanjepa import file_fingerprint, gpu_normalize_pixels
+from cleanjepa import file_fingerprint, gpu_normalize_pixels, pick_device, synchronize
 from cleanjepa.checkpoint import load_world_model
 from cleanjepa.planners import CEMSolver, build_planner
 from cleanjepa.results import make_result, write_result
@@ -269,16 +269,14 @@ class PlanningPolicy:
         need = [i for i in range(n) if not done[i] and not self.buffers[i]]
         if need:
             raw_dim = self.mean.numel()
-            if self.device.type == "cuda":
-                torch.cuda.synchronize(self.device)
+            synchronize(self.device)
             t0 = time.perf_counter()
             plan = self.planner.plan(
                 self._frames(info_dict["pixels"], need),
                 self._frames(info_dict["goal"], need),
                 action_dim=self.action_block * raw_dim,
             )  # (B, horizon, action_block * A_raw), normalized
-            if self.device.type == "cuda":
-                torch.cuda.synchronize(self.device)
+            synchronize(self.device)
             self.plan_seconds.append(time.perf_counter() - t0)
             keep = plan[:, : self.receding_horizon].detach().float().cpu()
             # Row-major split, as in training: block t holds raw steps t * action_block .. (t + 1) * action_block - 1.
@@ -342,6 +340,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--topk", type=int, default=30, help="CEM elites.")
     p.add_argument("--var-scale", type=float, default=1.0, help="CEM initial std (normalized action units).")
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--device", type=str, default="auto", help="auto (CUDA, then MPS, then CPU), cpu, mps, or cuda.")
     p.add_argument("--dry-run", action="store_true", help="Run the checks and start selection only (no swm needed).")
     p.add_argument("--out", type=str, default=None, help="Optional cleanjepa.result/v1 JSON output path.")
     args = p.parse_args(argv)
@@ -364,7 +363,7 @@ def main() -> None:
     except ImportError as exc:
         raise SystemExit(f"Install the HDF5 extras (`pip install -e '.[wm]'`) to run eval_wm.py ({exc}).") from exc
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = pick_device(args.device)
     model, cfg, action_stats = load_world_model(args.ckpt, device)
 
     with h5py.File(args.data, "r") as f:
@@ -380,7 +379,8 @@ def main() -> None:
     )}  # fmt: skip
     protocol.update(history_len=1, max_episode_steps=2 * args.eval_budget)
     config = {
-        "ckpt": args.ckpt, "protocol": protocol,
+        # plan_ms depends on the device, so it is part of the config the result reports.
+        "ckpt": args.ckpt, "protocol": protocol, "device": device.type,
         "model": {k: cfg.get(k) for k in ("encoder", "rep", "head", "reg", "embed_dim", "history_size", "img_size",
                                           "frameskip", "epochs", "seed")},
         "train_data": cfg.get("data"),

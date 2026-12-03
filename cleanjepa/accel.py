@@ -19,6 +19,45 @@ IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
 
 
+def pick_device(name: str = "auto") -> torch.device:
+    """Resolve a `--device` choice to a torch.device.
+
+    Args:
+        name: "auto" (CUDA if available, then Apple-silicon MPS, then CPU) or any device string
+            torch accepts, such as "cpu", "mps", or "cuda:1".
+
+    Returns:
+        The device. An explicit "mps" or "cuda" that this machine lacks raises instead of quietly
+        running elsewhere, so a reported latency always names the device that produced it.
+
+    Raises:
+        RuntimeError: The requested backend is not available.
+    """
+    if name == "auto":
+        if torch.cuda.is_available():
+            return torch.device("cuda")
+        if torch.backends.mps.is_available():
+            return torch.device("mps")
+        return torch.device("cpu")
+    device = torch.device(name)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError(f"--device {name} requested, but CUDA is not available.")
+    if device.type == "mps" and not torch.backends.mps.is_available():
+        raise RuntimeError(f"--device {name} requested, but MPS is not available.")
+    return device
+
+
+def synchronize(device: torch.device) -> None:
+    """Wait for queued kernels on `device` (CUDA or MPS) to finish; a no-op on CPU.
+
+    GPU kernels run asynchronously, so wall-clock timing without this measures only the launch.
+    """
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    elif device.type == "mps":
+        torch.mps.synchronize()
+
+
 def enable_fast_math() -> None:
     """Enable TF32 matmul/cuDNN and cuDNN autotuner on CUDA (no-op on CPU)."""
     if not torch.cuda.is_available():

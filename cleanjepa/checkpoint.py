@@ -189,7 +189,45 @@ def save_world_model(
     if clash:
         raise ValueError(f"extra may not replace checkpoint keys {clash}.")
     payload.update(extra or {})
-    path = Path(path)
+    _atomic_save(payload, Path(path))
+
+
+# Everything load_world_model and the result provenance need; optimizer, scheduler, and scaler
+# state exist only to resume training.
+_INFERENCE_KEYS = (
+    "format", "model", "args", "action_stats", "data_fingerprint", "provenance", "args_resolved",
+    "pixel_norm", "epoch", "global_step",
+)  # fmt: skip
+
+
+def export_world_model(src: str | Path, dst: str | Path) -> None:
+    """Write an inference-only copy of a `cleanjepa.wm/v1` checkpoint.
+
+    Keeps the weights, training args, action statistics, provenance, and dataset fingerprint, and
+    drops the optimizer, scheduler, and scaler state, which is most of a training checkpoint's size.
+    The copy loads with `load_world_model` on any device and cannot be used to resume training.
+    Tensors are moved to CPU and `_orig_mod.` prefixes from `torch.compile` are stripped, as in
+    `save_world_model`.
+
+    Args:
+        src: Training checkpoint.
+        dst: Output path; written atomically.
+
+    Raises:
+        ValueError: `src` is in an unknown checkpoint format.
+    """
+    payload = torch.load(src, map_location="cpu")
+    check_format(payload)
+    out = {k: payload[k] for k in _INFERENCE_KEYS if k in payload}
+    out["format"] = CHECKPOINT_FORMAT
+    out["model"] = {k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v for k, v in payload["model"].items()}
+    # Older checkpoints stored the unresolved synthetic image sizes; record the resolved ones.
+    out["args"], out["args_resolved"] = resolve_config(payload), True
+    _atomic_save(out, Path(dst))
+
+
+def _atomic_save(payload: dict, path: Path) -> None:
+    """torch.save to a sibling temp file, then rename, so a crash never leaves a truncated file."""
     path.parent.mkdir(parents=True, exist_ok=True)
     # The temp name ends in ".tmp", so it never matches the `epoch_*.pt` glob prepare_save_dir uses.
     tmp = path.with_name(path.name + ".tmp")

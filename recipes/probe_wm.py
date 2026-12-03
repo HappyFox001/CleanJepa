@@ -27,7 +27,7 @@ import argparse
 
 import torch
 
-from cleanjepa import eval_mode, file_fingerprint, gpu_normalize_pixels
+from cleanjepa import eval_mode, file_fingerprint, gpu_normalize_pixels, pick_device
 from cleanjepa.checkpoint import load_world_model
 from cleanjepa.data import HDF5TrajectoryDataset, split_episodes
 from cleanjepa.evaluation import ridge_probe, roc_auc, surprise_scores
@@ -47,6 +47,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--l2", type=float, default=1e-3)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--device", type=str, default="auto", help="auto (CUDA, then MPS, then CPU), cpu, mps, or cuda.")
     p.add_argument("--out", type=str, default=None)
     return p.parse_args()
 
@@ -71,7 +72,7 @@ def main() -> None:
         import numpy as np
     except ImportError as exc:
         raise SystemExit("Install the HDF5 extras (`pip install -e '.[wm]'`) to run probe_wm.py.") from exc
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = pick_device(args.device)
     model, cfg, _ = load_world_model(args.ckpt, device)
     gen = torch.Generator().manual_seed(args.seed)
     targets = [t.strip() for t in args.targets.split(",") if t.strip()]

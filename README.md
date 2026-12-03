@@ -53,6 +53,15 @@ pip install -e .
 python recipes/train_wm.py --synthetic --epochs 2
 ```
 
+Or skip training: download a pretrained toy world model and watch it plan. `--device auto` uses
+CUDA, then Apple-silicon MPS, then the CPU.
+
+```bash
+pip install -e ".[wm]"
+hf download CleanJepa/toy-square-wm lpwm/seed0.pt --local-dir models
+python recipes/eval_toy.py --ckpt models/lpwm/seed0.pt --num-eval 10 --device auto
+```
+
 See what it learns: this trains a model with and without SIGReg and plots their latent spaces side
 by side.
 

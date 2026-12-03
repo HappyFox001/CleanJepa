@@ -6,6 +6,7 @@ import os
 import sys
 from pathlib import Path
 
+import pytest
 import torch
 from helpers import _load_recipe, _tiny_encoder
 
@@ -20,6 +21,8 @@ from cleanjepa import (
     init_distributed,
     make_adamw,
     maybe_compile,
+    pick_device,
+    synchronize,
 )
 
 
@@ -133,3 +136,31 @@ def test_recipes_import_only_public_library_names():
                 if parts[0] == "cleanjepa":
                     assert not any(p.startswith("_") for p in parts), f"{path.name} imports {module}"
                     assert not any(n.startswith("_") for n in imported), f"{path.name} imports {imported} from {module}"
+
+
+def test_pick_device_prefers_cuda_then_mps_then_cpu(monkeypatch):
+    for cuda, mps, expected in ((True, True, "cuda"), (False, True, "mps"), (False, False, "cpu")):
+        monkeypatch.setattr(torch.cuda, "is_available", lambda cuda=cuda: cuda)
+        monkeypatch.setattr(torch.backends.mps, "is_available", lambda mps=mps: mps)
+        assert pick_device("auto").type == expected
+    assert pick_device("cpu") == torch.device("cpu")
+
+
+def test_pick_device_refuses_an_unavailable_backend(monkeypatch):
+    # A latency measured on the CPU must not be reported as an MPS or CUDA number.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False)
+    with pytest.raises(RuntimeError, match="MPS is not available"):
+        pick_device("mps")
+    with pytest.raises(RuntimeError, match="CUDA is not available"):
+        pick_device("cuda:1")
+
+
+def test_synchronize_waits_on_the_device_backend(monkeypatch):
+    calls = []
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: calls.append(("cuda", device)))
+    monkeypatch.setattr(torch.mps, "synchronize", lambda: calls.append(("mps", None)))
+    synchronize(torch.device("cpu"))
+    synchronize(torch.device("mps"))
+    synchronize(torch.device("cuda", 0))
+    assert calls == [("mps", None), ("cuda", torch.device("cuda", 0))]

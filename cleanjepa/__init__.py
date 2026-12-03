@@ -9,10 +9,17 @@ from cleanjepa.accel import (
     gpu_normalize_pixels,
     make_adamw,
     maybe_compile,
+    pick_device,
+    synchronize,
 )
 
 # Checkpoints
-from cleanjepa.checkpoint import CHECKPOINT_FORMAT, build_world_model, load_world_model
+from cleanjepa.checkpoint import (
+    CHECKPOINT_FORMAT,
+    build_world_model,
+    export_world_model,
+    load_world_model,
+)
 
 # Data
 from cleanjepa.data import HDF5TrajectoryDataset, ToyTrajectoryDataset, split_episodes
@@ -69,9 +76,12 @@ __all__ = [
     "gpu_normalize_pixels",
     "make_adamw",
     "maybe_compile",
+    "pick_device",
+    "synchronize",
     # Checkpoints
     "CHECKPOINT_FORMAT",
     "build_world_model",
+    "export_world_model",
     "load_world_model",
     # Data
     "HDF5TrajectoryDataset",

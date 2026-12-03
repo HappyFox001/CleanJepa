@@ -13,6 +13,7 @@ from cleanjepa.checkpoint import (
     CHECKPOINT_FORMAT,
     build_world_model,
     check_format,
+    export_world_model,
     load_world_model,
     resolve_config,
     save_world_model,
@@ -436,3 +437,58 @@ def test_save_world_model_adds_recipe_state_without_replacing_keys(tmp_path):
     assert torch.load(tmp_path / "epoch_0.pt")["steps_per_epoch"] == 7
     with pytest.raises(ValueError, match="model"):
         save_world_model(tmp_path / "epoch_1.pt", model, cfg, extra={"model": {}})
+
+
+def test_export_world_model_keeps_inference_state_only(tmp_path):
+    cfg = _small_cfg()
+    model = build_world_model(cfg, action_dim=2).eval()
+    stats = {"mean": torch.randn(1), "std": torch.rand(1) + 0.5}
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    model.encode_pixels(torch.rand(1, 1, 3, 56, 56)).sum().backward()
+    optimizer.step()  # Non-empty optimizer state, as in a real training checkpoint.
+    src, dst = tmp_path / "epoch_5.pt", tmp_path / "export" / "wm.pt"
+    save_world_model(src, model, cfg, stats, optimizer=optimizer, epoch=5, global_step=50,
+                     provenance={"git_commit": "abc"}, extra={"scheduler": {"last_epoch": 50}, "steps_per_epoch": 10})
+    export_world_model(src, dst)
+
+    payload = torch.load(dst)
+    assert set(payload) == {
+        "format", "model", "args", "action_stats", "data_fingerprint", "provenance", "args_resolved",
+        "pixel_norm", "epoch", "global_step",
+    }
+    assert payload["provenance"] == {"git_commit": "abc"} and payload["epoch"] == 5
+    assert dst.stat().st_size < src.stat().st_size
+
+    # Same weights and the same latent predictions as the training checkpoint.
+    a, _, _ = load_world_model(src)
+    b, out_cfg, out_stats = load_world_model(dst)
+    assert out_cfg == load_world_model(src)[1]
+    assert torch.equal(out_stats["mean"], stats["mean"])
+    pixels = torch.rand(2, 2, 3, 56, 56)
+    assert torch.equal(a.encode_pixels(pixels), b.encode_pixels(pixels))
+
+
+def test_export_world_model_strips_compile_prefixes_and_resolves_legacy_sizes(tmp_path):
+    # A pre-versioning synthetic checkpoint: compiled-module key names, no format key, and the
+    # unresolved 224/14 defaults for a run that trained at 56/7.
+    cfg = _small_cfg()
+    model = build_world_model(cfg, action_dim=2)
+    state = {f"encoder._orig_mod.{k[len('encoder.'):]}" if k.startswith("encoder.") else k: v
+             for k, v in model.state_dict().items()}  # fmt: skip
+    legacy = {"model": state, "args": {**cfg, "img_size": 224, "patch_size": 14, "synthetic": True}}
+    torch.save(legacy, tmp_path / "old.pt")
+
+    export_world_model(tmp_path / "old.pt", tmp_path / "new.pt")
+    payload = torch.load(tmp_path / "new.pt")
+    assert payload["format"] == CHECKPOINT_FORMAT and payload["args_resolved"] is True
+    assert (payload["args"]["img_size"], payload["args"]["patch_size"]) == (56, 7)
+    loaded, _, _ = load_world_model(tmp_path / "new.pt")
+    for key, value in model.state_dict().items():
+        assert torch.equal(loaded.state_dict()[key], value)
+
+
+def test_export_world_model_refuses_unknown_format(tmp_path):
+    torch.save({"format": "cleanjepa.wm/v99", "model": {}, "args": {}}, tmp_path / "future.pt")
+    with pytest.raises(ValueError, match="Unsupported checkpoint format"):
+        export_world_model(tmp_path / "future.pt", tmp_path / "out.pt")
+    assert not (tmp_path / "out.pt").exists()
