@@ -66,6 +66,23 @@ def test_provenance_records_the_commit_the_process_imported(monkeypatch):
     assert (after["git_commit"], after["git_dirty"]) == (before["git_commit"], before["git_dirty"])
 
 
+def test_run_metadata_records_the_device_the_run_used(monkeypatch):
+    from cleanjepa import provenance
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device=None: "Fake GPU")
+    monkeypatch.setattr(provenance.platform, "processor", lambda: "Fake CPU")
+    assert provenance.run_metadata()["device"] == "Fake GPU"  # No device given: the current behavior.
+    assert provenance.run_metadata(torch.device("cuda"))["device"] == "Fake GPU"
+    assert provenance.run_metadata(torch.device("cpu"))["device"] == "Fake CPU"  # CPU forced on a CUDA machine.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert provenance.run_metadata(torch.device("mps"))["device"] == "mps"
+    assert provenance.run_metadata()["device"] == "Fake CPU"
+    from cleanjepa.results import make_result
+
+    assert make_result("k", {}, {}, device=torch.device("mps"))["provenance"]["device"] == "mps"
+
+
 def test_provenance_and_dataset_fingerprint(tmp_path):
     from cleanjepa import file_fingerprint, run_metadata
 

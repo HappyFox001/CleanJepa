@@ -15,6 +15,8 @@ import math
 from collections.abc import Sequence
 from pathlib import Path
 
+import torch
+
 from cleanjepa.provenance import run_metadata
 
 SCHEMA = "cleanjepa.result/v1"
@@ -25,14 +27,21 @@ _T95 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8
 
 
 def make_result(
-    kind: str, metrics: dict[str, float], config: dict[str, object], data: dict[str, object] | None = None
+    kind: str,
+    metrics: dict[str, float],
+    config: dict[str, object],
+    data: dict[str, object] | None = None,
+    device: torch.device | None = None,
 ) -> dict[str, object]:
-    """Wrap metrics with their configuration, dataset description, and run provenance."""
+    """Wrap metrics with their configuration, dataset description, and run provenance.
+
+    `device` is the device the run used; it is recorded in the provenance (see `run_metadata`).
+    """
     bad = [k for k, v in metrics.items() if not isinstance(v, (int, float)) or isinstance(v, bool)]
     if bad:
         raise TypeError(f"Metrics must be plain numbers; convert these first: {bad}")
     return {"schema": SCHEMA, "kind": kind, "metrics": metrics, "config": config, "data": data or {},
-            "provenance": run_metadata()}  # fmt: skip
+            "provenance": run_metadata(device)}  # fmt: skip
 
 
 def write_result(path: str | Path, result: dict[str, object]) -> None:

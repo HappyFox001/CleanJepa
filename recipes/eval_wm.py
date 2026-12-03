@@ -391,7 +391,7 @@ def main() -> None:
     print(f"[CleanJepa Eval] model rep={cfg['rep']} head={cfg['head']} reg={cfg['reg']} on {device}")
 
     if args.dry_run:
-        result = make_result("plan_swm_preflight", {}, config, data)
+        result = make_result("plan_swm_preflight", {}, config, data, device=device)
         result.update(status="preflight_only", has_action_stats=action_stats is not None)
         if action_stats is None:
             print("[CleanJepa Eval] WARNING: checkpoint has no action_stats; a full evaluation will refuse it.")
@@ -414,7 +414,7 @@ def main() -> None:
         "success_rate": sum(successes) / len(successes),
         "plan_ms": 1000 * sum(policy.plan_seconds) / max(len(policy.plan_seconds), 1),  # Control-loop latency.
     }
-    result = make_result("plan_swm", metrics, config, data)
+    result = make_result("plan_swm", metrics, config, data, device=device)
     result["episode_successes"] = successes
     result["planner_calls"] = len(policy.plan_seconds)
     if out.get("seeds") is not None:

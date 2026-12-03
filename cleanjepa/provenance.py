@@ -33,8 +33,24 @@ _GIT_COMMIT = _git("rev-parse", "HEAD")
 _GIT_STATUS = _git("status", "--porcelain", "--untracked-files=no")
 
 
-def run_metadata() -> dict[str, object]:
+def _device_name(device: torch.device | None) -> str:
+    """The hardware a run used: the CUDA device name, "mps", or the CPU name.
+
+    With `device=None` the default device is assumed: CUDA when it is available, otherwise the CPU.
+    """
+    cpu = platform.processor() or platform.machine()
+    if device is None:
+        return torch.cuda.get_device_name() if torch.cuda.is_available() else cpu
+    if device.type == "cuda":
+        return torch.cuda.get_device_name(device)
+    return "mps" if device.type == "mps" else cpu
+
+
+def run_metadata(device: torch.device | None = None) -> dict[str, object]:
     """Describe the code and environment of the current process (JSON-serializable).
+
+    `device` is the device the run used. Pass it when the run can use a device other than the default
+    (`--device cpu` on a CUDA machine, or MPS), so `device` in the result names the hardware that ran it.
 
     The git fields describe the checkout when `cleanjepa` was imported, so a checkout that changes
     while the process runs does not relabel it. `git_dirty` is True when tracked files differed from
@@ -52,7 +68,7 @@ def run_metadata() -> dict[str, object]:
         "torch": str(torch.__version__),
         "cuda": str(torch.version.cuda) if cuda else None,
         "cudnn": torch.backends.cudnn.version() if cuda else None,
-        "device": torch.cuda.get_device_name() if cuda else platform.processor() or platform.machine(),
+        "device": _device_name(device),
         "deterministic": torch.are_deterministic_algorithms_enabled(),
         "hostname_hash": hashlib.sha256(platform.node().encode()).hexdigest()[:12],
     }

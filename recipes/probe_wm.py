@@ -148,6 +148,7 @@ def main() -> None:
                 "pred_steps": args.pred_steps, "skip": args.skip,
                 "model": {k: cfg.get(k) for k in ("preset", "encoder", "rep", "head", "reg", "embed_dim", "history_size", "seed")}},
         data={"path": args.data, "fingerprint": file_fingerprint(args.data)},
+        device=device,
     )  # fmt: skip
     for k, v in metrics.items():
         print(f"{k:32s} {v:.4f}")

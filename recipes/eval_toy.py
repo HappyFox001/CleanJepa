@@ -198,6 +198,7 @@ def main() -> None:
         "ckpt", "planner", "num_eval", "reach_steps", "horizon", "budget", "threshold", "num_samples", "n_steps",
         "seed",
     )}  # fmt: skip
+    device = None  # Without --ckpt only the random baseline runs, on the default device.
     if args.ckpt is None:
         config["planner"] = None
     else:
@@ -222,7 +223,8 @@ def main() -> None:
         config["device"] = device.type  # plan_ms depends on it.
 
     result = make_result(
-        "plan_toy", metrics, config, data={"world": "cleanjepa.toy", "size": args.size, "step_size": args.step_size}
+        "plan_toy", metrics, config, data={"world": "cleanjepa.toy", "size": args.size, "step_size": args.step_size},
+        device=device,
     )
     for k, v in metrics.items():
         print(f"{k:28s} {v:.4f}")
