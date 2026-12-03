@@ -27,19 +27,26 @@ def _git(*args: str) -> str | None:
     return out.stdout.strip() if out.returncode == 0 else None
 
 
+# Read once, when the library is imported: that is the code this process runs. Reading git at call
+# time would report whatever the checkout holds when a long run finishes, e.g. after a branch switch.
+_GIT_COMMIT = _git("rev-parse", "HEAD")
+_GIT_STATUS = _git("status", "--porcelain", "--untracked-files=no")
+
+
 def run_metadata() -> dict[str, object]:
     """Describe the code and environment of the current process (JSON-serializable).
 
-    `git_dirty` is True when tracked files differ from the commit, so the commit alone does not
-    reproduce the run. Both git fields are None outside a git checkout (e.g. a pip install).
+    The git fields describe the checkout when `cleanjepa` was imported, so a checkout that changes
+    while the process runs does not relabel it. `git_dirty` is True when tracked files differed from
+    the commit, so the commit alone does not reproduce the run. Both git fields are None outside a
+    git checkout (e.g. a pip install).
     """
-    status = _git("status", "--porcelain", "--untracked-files=no")
     cuda = torch.cuda.is_available()
     return {
         "time_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "argv": list(sys.argv),
-        "git_commit": _git("rev-parse", "HEAD"),
-        "git_dirty": None if status is None else bool(status),
+        "git_commit": _GIT_COMMIT,
+        "git_dirty": None if _GIT_STATUS is None else bool(_GIT_STATUS),
         "python": platform.python_version(),
         # torch.__version__ is a str subclass that weights_only checkpoint loading refuses to unpickle.
         "torch": str(torch.__version__),

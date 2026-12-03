@@ -52,6 +52,17 @@ def test_accel_primitives_and_cem_clip():
     assert plan.abs().max() <= 0.5 + 1e-5
 
 
+def test_provenance_records_the_commit_the_process_imported(monkeypatch):
+    # A long run whose checkout switches branches before it writes its result must still record the
+    # commit of the code it loaded; reading git when the result is written relabels it.
+    from cleanjepa import provenance
+
+    before = provenance.run_metadata()
+    monkeypatch.setattr(provenance, "_git", lambda *args: "f" * 40)  # The checkout moved on.
+    after = provenance.run_metadata()
+    assert (after["git_commit"], after["git_dirty"]) == (before["git_commit"], before["git_dirty"])
+
+
 def test_provenance_and_dataset_fingerprint(tmp_path):
     from cleanjepa import file_fingerprint, run_metadata
 
