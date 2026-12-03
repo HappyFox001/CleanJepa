@@ -19,7 +19,10 @@ trained at (56, 7).
 
 from __future__ import annotations
 
+import os
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 import torch
 
@@ -119,3 +122,73 @@ def load_world_model(
     model.load_state_dict(payload["model"])
     model.eval()
     return model, cfg, payload.get("action_stats")
+
+
+def save_world_model(
+    path: str | Path,
+    model: torch.nn.Module,
+    args: Mapping[str, object],
+    action_stats: Mapping[str, torch.Tensor] | None = None,
+    *,
+    optimizer: torch.optim.Optimizer | None = None,
+    epoch: int = 0,
+    global_step: int = 0,
+    provenance: Any = None,
+    data_fingerprint: Any = None,
+    pixel_norm: str = "imagenet",
+) -> None:
+    """Write a `cleanjepa.wm/v1` checkpoint that `load_world_model` can rebuild.
+
+    `img_size`/`patch_size` are copied from the model's encoder (both `ViTEncoder` and
+    `FrozenDINOv2Encoder` expose them), so the saved config records the sizes the run actually
+    trained at even when `args` still holds unresolved defaults; `args_resolved` is set so
+    `resolve_config` keeps them. The write is atomic (sibling temp file plus `os.replace`), so an
+    interrupted save cannot truncate a previous `epoch_*.pt` resume point.
+
+    Raises:
+        ValueError: `args` lacks a key `build_world_model` indexes, or the state_dict has no
+            `action_encoder.net.0.weight` (where `load_world_model` reads the action dim from).
+    """
+    cfg = dict(args)
+    encoder = getattr(model, "encoder", None)
+    if hasattr(encoder, "img_size"):
+        cfg["img_size"] = encoder.img_size
+    if hasattr(encoder, "patch_size"):
+        cfg["patch_size"] = encoder.patch_size
+    required = ("embed_dim", "history_size", "rep", "head", "pred_depth", "pred_heads")
+    if cfg.get("encoder", "vit") != "dinov2":
+        required += ("enc_depth", "enc_heads")
+    missing = [key for key in required if key not in cfg]
+    if missing:
+        raise ValueError(f"args is missing the keys build_world_model indexes: {missing}.")
+    state = model.state_dict()
+    if "action_encoder.net.0.weight" not in state:
+        raise ValueError(
+            "model state_dict has no 'action_encoder.net.0.weight'; load_world_model reads the "
+            "action dimension from that key."
+        )
+    payload = {
+        "format": CHECKPOINT_FORMAT,
+        "model": state,
+        "args": cfg,
+        "action_stats": action_stats,
+        "data_fingerprint": data_fingerprint,
+        "provenance": provenance,
+        "args_resolved": True,
+        "pixel_norm": pixel_norm,
+        "epoch": epoch,
+        "global_step": global_step,
+    }
+    if optimizer is not None:
+        payload["optimizer"] = optimizer.state_dict()
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # The temp name ends in ".tmp", so it never matches the `epoch_*.pt` glob prepare_save_dir uses.
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        with tmp.open("wb") as f:
+            torch.save(payload, f)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
