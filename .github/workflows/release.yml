@@ -1,0 +1,169 @@
+name: Publish to PyPI
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build distributions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Validate version tag
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          project = tomllib.loads(Path("pyproject.toml").read_text())
+          project_version = project["project"]["version"]
+          init_text = Path("cleanjepa/__init__.py").read_text()
+          match = re.search(
+              r"""^__version__\s*=\s*["']([^"']+)["']\s*$""",
+              init_text,
+              re.MULTILINE,
+          )
+          if match is None:
+              raise SystemExit("Could not find __version__ in cleanjepa/__init__.py")
+          if match.group(1) != project_version:
+              raise SystemExit(
+                  f"Version mismatch: pyproject.toml has {project_version}, "
+                  f"cleanjepa/__init__.py has {match.group(1)}"
+              )
+
+          expected_tag = f"v{project_version}"
+          actual_tag = os.environ["GITHUB_REF_NAME"]
+          if actual_tag != expected_tag:
+              raise SystemExit(f"Expected tag {expected_tag}, got {actual_tag}")
+          PY
+
+      - name: Install build tools
+        run: python -m pip install --upgrade build twine
+
+      - name: Build wheel and sdist
+        run: python -m build
+
+      - name: Verify wheel contents
+        run: |
+          python - <<'PY'
+          import glob
+          import zipfile
+
+          (wheel,) = glob.glob("dist/*.whl")
+          with zipfile.ZipFile(wheel) as archive:
+              files = archive.namelist()
+          unexpected = [
+              name
+              for name in files
+              if not name.startswith("cleanjepa/") and ".dist-info/" not in name
+          ]
+          if unexpected:
+              raise SystemExit(f"Unexpected files in wheel: {unexpected}")
+          if not any(name.startswith("cleanjepa/") for name in files):
+              raise SystemExit("Wheel does not contain the cleanjepa package")
+          PY
+
+      - name: Verify source distribution contents
+        run: |
+          python - <<'PY'
+          import glob
+          import tarfile
+          from pathlib import PurePosixPath
+
+          (sdist,) = glob.glob("dist/*.tar.gz")
+          with tarfile.open(sdist, "r:gz") as archive:
+              paths = [PurePosixPath(member.name) for member in archive.getmembers()]
+          files = {path.name for path in paths}
+          if "README.md" not in files or "LICENSE" not in files:
+              raise SystemExit("Source distribution must include README.md and LICENSE")
+          unexpected = [
+              str(path)
+              for path in paths
+              if "recipes" in path.parts
+          ]
+          if unexpected:
+              raise SystemExit(f"Unexpected recipe files in sdist: {unexpected}")
+          if not any(
+              path.name == "__init__.py" and "cleanjepa" in path.parts for path in paths
+          ):
+              raise SystemExit("Source distribution does not contain the cleanjepa package")
+          PY
+
+      - name: Verify wheel metadata
+        run: |
+          python - <<'PY'
+          import glob
+          import tomllib
+          import zipfile
+          from email.parser import BytesParser
+          from pathlib import Path
+
+          (wheel,) = glob.glob("dist/*.whl")
+          with zipfile.ZipFile(wheel) as archive:
+              (metadata_path,) = [
+                  name for name in archive.namelist() if name.endswith(".dist-info/METADATA")
+              ]
+              metadata = BytesParser().parsebytes(archive.read(metadata_path))
+
+          if metadata["Requires-Python"] != ">=3.10":
+              raise SystemExit(f"Unexpected Requires-Python: {metadata['Requires-Python']}")
+          requirements = metadata.get_all("Requires-Dist", [])
+          base_requirements = [
+              requirement for requirement in requirements if ";" not in requirement
+          ]
+          if base_requirements != ["torch>=2.1"]:
+              raise SystemExit(f"Unexpected core dependencies: {base_requirements}")
+
+          project = tomllib.loads(Path("pyproject.toml").read_text())
+          expected_extras = {
+              extra.lower() for extra in project["project"]["optional-dependencies"]
+          }
+          actual_extras = {
+              extra.lower() for extra in metadata.get_all("Provides-Extra", [])
+          }
+          if actual_extras != expected_extras:
+              raise SystemExit(f"Optional dependency extras differ: {actual_extras}")
+          PY
+
+      - name: Check distributions
+        run: python -m twine check --strict dist/*
+
+      - name: Upload distributions
+        uses: actions/upload-artifact@v5
+        with:
+          name: python-package-distributions
+          path: dist/
+
+  publish:
+    name: Publish to PyPI
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/cleanjepa
+    permissions:
+      id-token: write
+    steps:
+      - name: Download distributions
+        uses: actions/download-artifact@v6
+        with:
+          name: python-package-distributions
+          path: dist/
+
+      - name: Publish distributions
+        uses: pypa/gh-action-pypi-publish@release/v1
