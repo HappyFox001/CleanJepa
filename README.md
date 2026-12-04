@@ -51,8 +51,9 @@ good one is: a low score can come from the data, the environment, or the model, 
 not say which. So we made **Grid9**, a first exam for world models: six 9x9 grid worlds, each adding
 one difficulty to the same small world. The dynamics are known exactly and every model is scored by
 planning in the real environment, so a failure points to one cause. Each level has 1000 episodes of
-60 frames on the Hugging Face Hub, and you can train your own world model on one in minutes on a
-single GPU.
+60 frames on the Hugging Face Hub.
+
+You can train your own world model on one GPU in just a few minutes.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/HappyFox001/CleanJepa/main/assets/grid9_results.svg" width="100%" alt="Grid9 planning success rate per level: LeWM, LpWM, and random actions" />
