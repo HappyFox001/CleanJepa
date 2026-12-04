@@ -16,8 +16,8 @@
 </p>
 
 <p align="center">
-  <a href="#quick-start">Quick start</a> ·
   <a href="#world-models-first-exam">First exam</a> ·
+  <a href="#quick-start">Quick start</a> ·
   <a href="#methods">Methods</a> ·
   <a href="#use-it-as-a-library">Library</a> ·
   <a href="https://github.com/HappyFox001/CleanJepa/blob/main/ROADMAP.md">Roadmap</a> ·
@@ -44,22 +44,51 @@ a single file you can read top to bottom.
 - **Fast without magic.** Flash attention through SDPA, `torch.compile`, mixed precision, fused
   AdamW, and multi-GPU training with `torchrun`.
 
+## World model's first exam
+
+Training a world model takes a long time, and on existing datasets it is hard to judge fairly how
+good one is: a low score can come from the data, the environment, or the model, and the number does
+not say which. So we made **Grid9**, a first exam for world models: six 9x9 grid worlds, each adding
+one difficulty to the same small world. The dynamics are known exactly and every model is scored by
+planning in the real environment, so a failure points to one cause. Each level has 1000 episodes of
+60 frames on the Hugging Face Hub, and you can train your own world model on one in minutes on a
+single GPU.
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/HappyFox001/CleanJepa/main/assets/grid9_results.svg" width="100%" alt="Grid9 planning success rate per level: LeWM, LpWM, and random actions" />
+</p>
+
+| Level | Dataset | World | What it tests |
+|---|---|---|---|
+| L0 | [grid9-l0-empty](https://huggingface.co/datasets/CleanJepa/grid9-l0-empty) | Empty board | Plain movement |
+| L1 | [grid9-l1-maze](https://huggingface.co/datasets/CleanJepa/grid9-l1-maze) | S-maze | Walls that force detours |
+| L2 | [grid9-l2-distractor](https://huggingface.co/datasets/CleanJepa/grid9-l2-distractor) | Maze with flicker and a drifting square | Ignoring motion the actions do not cause |
+| L3 | [grid9-l3-push](https://huggingface.co/datasets/CleanJepa/grid9-l3-push) | One pushable block | Sparse contact, irreversible corners |
+| L4 | [grid9-l4-stochastic](https://huggingface.co/datasets/CleanJepa/grid9-l4-stochastic) | Moves slip half the time | Two-outcome dynamics |
+| L5 | [grid9-l5-wind](https://huggingface.co/datasets/CleanJepa/grid9-l5-wind) | Hidden per-episode wind | Partial observability |
+
+Each model trains with `train_wm.py --preset <method> --frameskip 1` (10 epochs) and plans with
+`eval_grid9.py` (CEM MPC on 50 start/goal tasks per level). Raw results, training logs, and the
+exact commands: [CleanJepa/results](https://huggingface.co/datasets/CleanJepa/results/tree/main/grid9/2026-12-04).
+
 ## Quick start
+
+Train LeWM on Grid9 L1 (the maze), then plan with it. `--data` downloads the dataset from the
+Hugging Face Hub on first use and reads it from the local cache afterwards.
 
 ```bash
 git clone https://github.com/HappyFox001/CleanJepa.git && cd CleanJepa
 pip install -e ".[wm]"
 
-# Train a LeWM world model on one Grid9 level (downloaded from the Hugging Face Hub), then plan with it
 python recipes/train_wm.py --preset lewm --data CleanJepa/grid9-l1-maze/grid_l1.h5 --frameskip 1 \
     --amp bf16 --save-dir runs/grid9_l1
 python recipes/eval_grid9.py --ckpt runs/grid9_l1/epoch_10.pt --level l1
 ```
 
-`--data` takes a local HDF5 file or `<owner>/<repo>/<file>` of a Hugging Face dataset, downloaded
-once to the Hugging Face cache. `eval_grid9.py` plans towards goal frames in the exact Grid9 world
-and reports the success rate next to random actions on the same tasks. `--device auto` (the
-default) uses CUDA, then Apple-silicon MPS, then the CPU.
+`eval_grid9.py` plans towards goal frames in the exact Grid9 world and reports the success rate
+next to random actions on the same tasks. `--data` also takes a local HDF5 file or any
+`<owner>/<repo>/<file>` of a Hugging Face dataset. `--device auto` (the default) uses CUDA, then
+Apple-silicon MPS, then the CPU.
 
 ### Toy square world
 
@@ -102,29 +131,6 @@ zstd-compressed (`pusht_expert_train.h5.zst`; decompress it with `zstd -d` first
 ```bash
 python recipes/train_wm.py --data pusht_expert_train.h5 --amp bf16 --save-dir runs/pusht
 ```
-
-## World model's first exam
-
-Grid9 is a first exam for world models: six 9x9 grid worlds, each adding one difficulty to the same
-small world, so a model trains in minutes and a failure points to one cause. The dynamics are known
-exactly, and every level has 1000 episodes of 60 frames on the Hugging Face Hub.
-
-<p align="center">
-  <img src="https://raw.githubusercontent.com/HappyFox001/CleanJepa/main/assets/grid9_results.svg" width="100%" alt="Grid9 planning success rate per level: LeWM and random actions" />
-</p>
-
-| Level | Dataset | World | What it tests |
-|---|---|---|---|
-| L0 | [grid9-l0-empty](https://huggingface.co/datasets/CleanJepa/grid9-l0-empty) | Empty board | Plain movement |
-| L1 | [grid9-l1-maze](https://huggingface.co/datasets/CleanJepa/grid9-l1-maze) | S-maze | Walls that force detours |
-| L2 | [grid9-l2-distractor](https://huggingface.co/datasets/CleanJepa/grid9-l2-distractor) | Maze with flicker and a drifting square | Ignoring motion the actions do not cause |
-| L3 | [grid9-l3-push](https://huggingface.co/datasets/CleanJepa/grid9-l3-push) | One pushable block | Sparse contact, irreversible corners |
-| L4 | [grid9-l4-stochastic](https://huggingface.co/datasets/CleanJepa/grid9-l4-stochastic) | Moves slip half the time | Two-outcome dynamics |
-| L5 | [grid9-l5-wind](https://huggingface.co/datasets/CleanJepa/grid9-l5-wind) | Hidden per-episode wind | Partial observability |
-
-Each model trains with `train_wm.py --preset <method> --frameskip 1` (10 epochs) and plans with
-`eval_grid9.py` (CEM MPC on 50 start/goal tasks per level). Raw results, training logs, and the
-exact commands: [CleanJepa/results](https://huggingface.co/datasets/CleanJepa/results/tree/main/grid9/2026-12-04).
 
 ## Methods
 
