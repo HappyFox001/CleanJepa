@@ -31,6 +31,13 @@ goal frame, execute, replan) on worlds whose dynamics are known exactly. Planner
 `build_planner` (CEM keeps the best tenth of `--num-samples` for `--n-steps` iterations). Only
 `--frameskip 1` checkpoints with 2-D actions are supported: one model step is one move. Results use
 the `cleanjepa.result/v1` format.
+
+LeWAM checkpoints (`recipes/train_lewam.py`) plan with `--planner lewam` (`LeWAMPlanner`, LeWAM's
+default: `--num-proposals` samples of its own goal-conditioned policy, refined by `--n-steps` Adam
+steps through its dynamics), or with `cem` / `mppi` through `LeWAM.rollout`. For `lewam`, the
+history frames repeated before the first move are masked as padding, as in LeWAM training, and the
+goal horizon is the walk length minus the moves executed (at least 1), the analogue of the official
+evaluation's known goal offset; `cem` and `mppi` see the repeated frames as observed.
 """
 
 from __future__ import annotations
@@ -43,7 +50,8 @@ import torch
 
 from cleanjepa import gpu_normalize_pixels, pick_device, synchronize
 from cleanjepa.checkpoint import load_world_model
-from cleanjepa.planners import build_planner
+from cleanjepa.models import LeWAM
+from cleanjepa.planners import LeWAMPlanner, build_planner
 from cleanjepa.results import make_result, write_result
 from cleanjepa.worlds.grid9 import ACTIONS, LEVELS, Grid9World, to_discrete
 
@@ -54,7 +62,8 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Closed-loop planning in the Grid9 worlds.")
     p.add_argument("--level", choices=LEVELS, required=True)
     p.add_argument("--ckpt", type=str, default=None, help="train_wm.py checkpoint; omit to run only the baseline.")
-    p.add_argument("--planner", choices=["cem", "mppi", "grad"], default="cem")
+    p.add_argument("--planner", choices=["cem", "mppi", "grad", "lewam"], default="cem",
+                   help="lewam: LeWAM's policy-proposal gradient planner (LeWAM checkpoints only).")
     p.add_argument("--num-eval", type=int, default=50, help="Number of start/goal tasks.")
     p.add_argument("--walk", type=int, default=12, help="Random moves from the start to the goal.")
     p.add_argument("--min-dist", type=int, default=None, help="Least goal distance in cells (default: 4, L3: 2).")
@@ -63,6 +72,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--num-samples", type=int, default=200, help="CEM/MPPI candidates per iteration.")
     p.add_argument("--n-steps", type=int, default=5, help="Planner iterations per replanning step.")
     p.add_argument("--max-batch", type=int, default=None, help="Candidate rollouts at once (bounds memory).")
+    p.add_argument("--num-proposals", type=int, default=32, help="lewam: policy samples per replanning step.")
+    p.add_argument("--grad-tr", type=float, default=0.0, help="lewam: trust-region weight to the policy sample.")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--device", type=str, default="auto", help="auto (CUDA, then MPS, then CPU), cpu, mps, or cuda.")
     p.add_argument("--out", type=str, default=None)
@@ -125,6 +136,8 @@ class PlannerPolicy:
         goal_frames: (B, 3, 72, 72) uint8 goal frames.
         act_mean, act_std: (2,) training action statistics (planners work in normalized actions).
         img_size: The model's input size; frames are resized to it.
+        goal_steps: Moves from the start to the goal; a `LeWAMPlanner` gets the steps left and the
+            history padding (None: neither).
     """
 
     def __init__(
@@ -135,8 +148,11 @@ class PlannerPolicy:
         act_mean: torch.Tensor,
         act_std: torch.Tensor,
         img_size: int,
+        goal_steps: int | None = None,
     ):
         self.model, self.planner = model, planner
+        self.goal_steps = goal_steps
+        self.moves = 0  # Moves executed so far.
         self.device = next(model.parameters()).device
         self.mean, self.std = act_mean.to(self.device), act_std.to(self.device)
         self.img_size = img_size
@@ -165,13 +181,21 @@ class PlannerPolicy:
             self.frames = torch.cat([self.frames[:, 1:], frame], dim=1)
             if H > 1:
                 self.past = torch.cat([self.past[:, 1:], self.last[:, None]], dim=1)
+        extra = {}
+        if isinstance(self.planner, LeWAMPlanner):
+            # Frames before the first move are copies of the start frame: padding, as in LeWAM training.
+            real = min(self.moves + 1, H)
+            extra["history_pad"] = (torch.arange(H, device=self.device) < H - real).expand(B, H)
+            if self.goal_steps is not None:
+                extra["steps_to_goal"] = torch.full((B,), float(max(self.goal_steps - self.moves, 1)), device=self.device)
         synchronize(self.device)
         t0 = time.perf_counter()
-        plan = self.planner.plan(self.frames, self.goal_px, action_dim=2, past_actions=self.past)  # (B, horizon, 2)
+        plan = self.planner.plan(self.frames, self.goal_px, action_dim=2, past_actions=self.past, **extra)  # (B, T, 2)
         synchronize(self.device)
         self.plan_seconds.append(time.perf_counter() - t0)
         moves = to_discrete((plan[:, 0] * self.std + self.mean).clamp(-1.0, 1.0)).cpu()
         self.last = self._normalize(moves)  # The history records the move that was executed.
+        self.moves += 1
         return moves
 
 
@@ -194,6 +218,8 @@ def main() -> None:
         "level", "ckpt", "planner", "num_eval", "walk", "min_dist", "horizon", "budget", "num_samples", "n_steps",
         "seed",
     )}  # fmt: skip
+    if args.planner == "lewam":
+        config.update(num_proposals=args.num_proposals, grad_tr=args.grad_tr)
     device = None  # Without --ckpt only the random baseline runs, on the default device.
     if args.ckpt is None:
         config["planner"] = None
@@ -201,21 +227,32 @@ def main() -> None:
         device = pick_device(args.device)
         torch.manual_seed(args.seed)
         model, cfg, action_stats = load_world_model(args.ckpt, device)
-        action_dim = model.action_encoder.net[0].in_features
+        lewam = isinstance(model, LeWAM)
+        action_dim = model.frameskip * model.action_raw_dim if lewam else model.action_encoder.net[0].in_features
         if action_stats is None:
             raise SystemExit("The checkpoint has no action_stats; train it on a Grid9 HDF5 dataset.")
         if cfg.get("frameskip") != 1 or action_dim != 2:
             raise SystemExit(f"Need a --frameskip 1 checkpoint with 2-D actions, got frameskip={cfg.get('frameskip')} "
                              f"and action_dim={action_dim}.")  # fmt: skip
-        planner = build_planner(args.planner, model, args.horizon, args.num_samples, args.n_steps, args.max_batch)
-        policy = PlannerPolicy(model, planner, goal_frames, action_stats["mean"], action_stats["std"], cfg["img_size"])
+        if args.planner == "lewam" and not lewam:
+            raise SystemExit("--planner lewam needs a train_lewam.py checkpoint.")
+        if args.planner == "grad" and lewam:
+            raise SystemExit("--planner grad differentiates JEPAWorldModel.predict; use lewam, cem, or mppi for LeWAM.")
+        if args.planner == "lewam":
+            flow_rng = torch.Generator(device=device).manual_seed(args.seed)
+            planner = LeWAMPlanner(model, horizon=args.horizon, num_proposals=args.num_proposals, grad_steps=args.n_steps,
+                                   trust_region=args.grad_tr, h_max=cfg["h_max"], generator=flow_rng)  # fmt: skip
+        else:
+            planner = build_planner(args.planner, model, args.horizon, args.num_samples, args.n_steps, args.max_batch)
+        policy = PlannerPolicy(model, planner, goal_frames, action_stats["mean"], action_stats["std"], cfg["img_size"],
+                               goal_steps=args.walk)  # fmt: skip
         out = run(policy, args.seed + 1)
         metrics["success_rate"] = out["success"].float().mean().item()
         metrics["final_l1"] = out["final_l1"].mean().item()
         metrics["plan_ms"] = 1000 * sum(policy.plan_seconds) / len(policy.plan_seconds)
         config["model"] = {k: cfg.get(k) for k in (
-            "preset", "encoder", "rep", "head", "reg", "embed_dim", "history_size", "img_size", "patch_size", "epochs",
-            "seed",
+            "arch", "preset", "encoder", "rep", "head", "reg", "embed_dim", "history_size", "img_size", "patch_size",
+            "epochs", "seed",
         )}  # fmt: skip
         config["train_data"] = cfg.get("data")
         config["device"] = device.type  # plan_ms depends on it.

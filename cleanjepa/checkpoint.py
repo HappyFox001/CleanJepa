@@ -1,11 +1,14 @@
-"""Rebuild JEPA world models (LeWM, DINO-WM, LpWM, token world models) from training checkpoints.
+"""Rebuild world models (LeWM, DINO-WM, LpWM, token world models, LeWAM) from training checkpoints.
 
-A `recipes/train_wm.py` checkpoint is a dict saved with `torch.save`:
+A `recipes/train_wm.py` or `recipes/train_lewam.py` checkpoint is a dict saved with `torch.save`:
 
     {"format": "cleanjepa.wm/v1", "model": state_dict, "args": {flag: value},
      "action_stats": {"mean": (A_raw,), "std": (A_raw,)} or None, "data_fingerprint": ...,
      "provenance": ..., "args_resolved": True, "pixel_norm": "imagenet", "epoch": ...,
      "global_step": ..., optimizer state}
+
+`args["arch"]` names the model: "jepa" (`JEPAWorldModel`, train_wm.py) or "lewam" (`LeWAM`,
+train_lewam.py). Checkpoints written before the key existed are "jepa".
 
 Checkpoints written before the format version existed have no "format" key and load as v1. A
 checkpoint from a newer, unknown format is refused instead of being misread.
@@ -25,10 +28,29 @@ from pathlib import Path
 
 import torch
 
-from cleanjepa.models import FrozenDINOv2Encoder, JEPAWorldModel, ViTEncoder
+from cleanjepa.models import FrozenDINOv2Encoder, JEPAWorldModel, LeWAM, ViTEncoder
 
 CHECKPOINT_FORMAT = "cleanjepa.wm/v1"
 _KNOWN_FORMATS = {CHECKPOINT_FORMAT}
+# The state_dict key whose input width is the action dimension, per architecture.
+_ACTION_KEY = {"jepa": "action_encoder.net.0.weight", "lewam": "action_proj.weight"}
+# Arguments build_world_model indexes, per architecture.
+_REQUIRED_ARGS = {
+    "jepa": ("embed_dim", "history_size", "rep", "head", "pred_depth", "pred_heads"),
+    "lewam": (
+        "embed_dim", "enc_depth", "enc_heads", "frameskip", "z_dim", "proj_hidden", "d_model", "n_heads", "depth",
+        "dropout", "n_flow_steps", "num_actions_pred", "num_states_pred", "history_size", "goal_type",
+        "action_head", "state_head", "flow_alpha_act", "flow_alpha_state",
+    ),
+}  # fmt: skip
+
+
+def arch_of(cfg: Mapping[str, object]) -> str:
+    """The architecture a checkpoint's args describe; checkpoints from before `arch` existed are "jepa"."""
+    arch = str(cfg.get("arch", "jepa"))
+    if arch not in _ACTION_KEY:
+        raise ValueError(f"Unknown arch={arch!r}; this version of CleanJepa builds {sorted(_ACTION_KEY)}.")
+    return arch
 
 
 def check_format(payload: dict) -> None:
@@ -44,18 +66,34 @@ def check_format(payload: dict) -> None:
         )
 
 
-def build_world_model(cfg: dict, action_dim: int, device: torch.device | str = "cpu") -> JEPAWorldModel:
-    """Build an untrained world model with the architecture that a train_wm.py config describes.
+def build_world_model(
+    cfg: dict, action_dim: int, device: torch.device | str = "cpu"
+) -> JEPAWorldModel | LeWAM:
+    """Build an untrained world model with the architecture that a training config describes.
 
     Args:
         cfg: Training arguments (`payload["args"]`), with resolved `img_size` and `patch_size`.
-        action_dim: Model action dimension A (raw action dim times frameskip).
+        action_dim: For "jepa", the model action dimension (raw action dim times frameskip); for
+            "lewam", the raw action dimension of one environment step.
         device: Device for the parameters.
 
     Returns:
-        JEPAWorldModel in train mode.
+        JEPAWorldModel or LeWAM (per `cfg["arch"]`) in train mode.
     """
     img_size, patch_size = cfg.get("img_size", 224), cfg.get("patch_size", 14)
+    if arch_of(cfg) == "lewam":
+        encoder = ViTEncoder(
+            img_size=img_size, patch_size=patch_size, embed_dim=cfg["embed_dim"], depth=cfg["enc_depth"],
+            heads=cfg["enc_heads"],
+        )  # fmt: skip
+        return LeWAM(
+            encoder, action_dim, frameskip=cfg["frameskip"], z_dim=cfg["z_dim"], proj_hidden=cfg["proj_hidden"],
+            d_model=cfg["d_model"], n_heads=cfg["n_heads"], depth=cfg["depth"], dropout=cfg["dropout"],
+            n_flow_steps=cfg["n_flow_steps"], num_actions_pred=cfg["num_actions_pred"],
+            num_states_pred=cfg["num_states_pred"], history_len=cfg["history_size"], goal_type=cfg["goal_type"],
+            action_head=cfg["action_head"], state_head=cfg["state_head"], flow_alpha_act=cfg["flow_alpha_act"],
+            flow_alpha_state=cfg["flow_alpha_state"],
+        ).to(device)  # fmt: skip
     if cfg.get("encoder", "vit") == "dinov2":
         encoder = FrozenDINOv2Encoder(model_name=cfg.get("dinov2_model", "dinov2_vits14"), img_size=img_size)
     else:
@@ -100,8 +138,8 @@ def resolve_config(payload: dict) -> dict:
 
 def load_world_model(
     path: str | Path, device: torch.device | str = "cpu"
-) -> tuple[JEPAWorldModel, dict, dict[str, torch.Tensor] | None]:
-    """Rebuild a trained model from a `recipes/train_wm.py` checkpoint.
+) -> tuple[JEPAWorldModel | LeWAM, dict, dict[str, torch.Tensor] | None]:
+    """Rebuild a trained model from a `recipes/train_wm.py` or `recipes/train_lewam.py` checkpoint.
 
     Args:
         path: Checkpoint file.
@@ -116,7 +154,7 @@ def load_world_model(
     check_format(payload)
     cfg = resolve_config(payload)
     # The action encoder's first layer maps (A,) actions, so its input width is the action dim.
-    action_dim = int(payload["model"]["action_encoder.net.0.weight"].shape[1])
+    action_dim = int(payload["model"][_ACTION_KEY[arch_of(cfg)]].shape[1])
     model = build_world_model(cfg, action_dim, device)
     model.load_state_dict(payload["model"])
     model.eval()
@@ -150,7 +188,8 @@ def save_world_model(
 
     Raises:
         ValueError: `args` lacks a key `build_world_model` indexes, or the state_dict has no
-            `action_encoder.net.0.weight` (where `load_world_model` reads the action dim from).
+            `action_encoder.net.0.weight` ("lewam": `action_proj.weight`), where `load_world_model`
+            reads the action dim from.
     """
     cfg = dict(args)
     encoder = getattr(model, "encoder", None)
@@ -158,18 +197,18 @@ def save_world_model(
         cfg["img_size"] = encoder.img_size
     if hasattr(encoder, "patch_size"):
         cfg["patch_size"] = encoder.patch_size
-    required = ("embed_dim", "history_size", "rep", "head", "pred_depth", "pred_heads")
-    if cfg.get("encoder", "vit") != "dinov2":
+    arch = arch_of(cfg)
+    required = _REQUIRED_ARGS[arch]
+    if arch == "jepa" and cfg.get("encoder", "vit") != "dinov2":
         required += ("enc_depth", "enc_heads")
     missing = [key for key in required if key not in cfg]
     if missing:
         raise ValueError(f"args is missing the keys build_world_model indexes: {missing}.")
     # torch.compile wraps a submodule as `<name>._orig_mod`; load_world_model builds plain modules.
     state = {k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v for k, v in model.state_dict().items()}
-    if "action_encoder.net.0.weight" not in state:
+    if _ACTION_KEY[arch] not in state:
         raise ValueError(
-            "model state_dict has no 'action_encoder.net.0.weight'; load_world_model reads the "
-            "action dimension from that key."
+            f"model state_dict has no {_ACTION_KEY[arch]!r}; load_world_model reads the action dimension from that key."
         )
     payload = {
         "format": CHECKPOINT_FORMAT,

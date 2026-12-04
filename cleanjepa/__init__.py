@@ -41,6 +41,7 @@ from cleanjepa.models import (
     ARPredictor,
     FrozenDINOv2Encoder,
     JEPAWorldModel,
+    LeWAM,
     MLPProjector,
     TokenPredictor,
     VideoViTEncoder,
@@ -49,7 +50,7 @@ from cleanjepa.models import (
 )
 
 # Planners
-from cleanjepa.planners import CEMSolver, GradientPlanner, MPPISolver, build_planner
+from cleanjepa.planners import CEMSolver, GradientPlanner, LeWAMPlanner, MPPISolver, build_planner
 
 # Provenance
 from cleanjepa.provenance import file_fingerprint, run_metadata
@@ -100,6 +101,7 @@ __all__ = [
     "ARPredictor",
     "FrozenDINOv2Encoder",
     "JEPAWorldModel",
+    "LeWAM",
     "MLPProjector",
     "TokenPredictor",
     "VideoViTEncoder",
@@ -108,6 +110,7 @@ __all__ = [
     # Planners
     "CEMSolver",
     "GradientPlanner",
+    "LeWAMPlanner",
     "MPPISolver",
     "build_planner",
     # Provenance

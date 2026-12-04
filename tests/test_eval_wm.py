@@ -608,3 +608,60 @@ def test_eval_grid9_default_planner_budget(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["eval_grid9.py", "--level", "l1"])
     args = eval_grid9.parse_args()
     assert (args.num_samples, args.n_steps) == (200, 5)
+
+
+def test_grid9_policy_gives_lewam_the_history_padding_and_goal_steps():
+    """Before the first move the repeated start frames are padding; the goal horizon counts down per move."""
+    from cleanjepa.planners import LeWAMPlanner
+    from cleanjepa.worlds.grid9 import Grid9World
+
+    eval_grid9 = _load_recipe("eval_grid9")
+
+    class Model(torch.nn.Module):
+        history_size = 3
+
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.zeros(()))
+
+    class Recorder(LeWAMPlanner):
+        def __init__(self):
+            self.calls = []
+
+        def plan(self, init_pixels, goal_pixels, action_dim=None, past_actions=None, history_pad=None, steps_to_goal=None):
+            self.calls.append((history_pad.tolist(), steps_to_goal.tolist()))
+            return torch.zeros(init_pixels.size(0), 1, 2)
+
+    world = Grid9World("l0", 2)
+    planner = Recorder()
+    policy = eval_grid9.PlannerPolicy(Model(), planner, world.render(), torch.zeros(2), torch.ones(2), img_size=72,
+                                      goal_steps=2)  # fmt: skip
+    eval_grid9.run_tasks(policy, world, torch.full((2, 2), -1), budget=3)
+    assert planner.calls == [
+        ([[True, True, False]] * 2, [2.0, 2.0]),
+        ([[True, False, False]] * 2, [1.0, 1.0]),
+        ([[False, False, False]] * 2, [1.0, 1.0]),  # never below one step
+    ]
+
+
+def test_lewam_checkpoint_round_trip(tmp_path):
+    """A LeWAM checkpoint rebuilds the same model; train_wm checkpoints without `arch` stay JEPAWorldModels."""
+    from cleanjepa import LeWAM
+
+    args = {
+        "arch": "lewam", "embed_dim": 32, "enc_depth": 1, "enc_heads": 4, "img_size": 28, "patch_size": 7,
+        "frameskip": 2, "z_dim": 16, "proj_hidden": 32, "d_model": 16, "n_heads": 2, "depth": 1, "dropout": 0.0,
+        "n_flow_steps": 2, "num_actions_pred": 4, "num_states_pred": 1, "history_size": 2, "goal_type": "sampled",
+        "action_head": "flow", "state_head": "mse", "flow_alpha_act": 1.0, "flow_alpha_state": 1.0, "h_max": 10,
+    }  # fmt: skip
+    model = build_world_model(args, 3)
+    path = tmp_path / "lewam.pt"
+    save_world_model(path, model, args, {"mean": torch.zeros(3), "std": torch.ones(3)})
+    loaded, cfg, _ = load_world_model(path)
+    assert isinstance(loaded, LeWAM) and loaded.action_raw_dim == 3 and loaded.frameskip == 2
+    assert all(torch.equal(v, loaded.state_dict()[k]) for k, v in model.state_dict().items())
+    with pytest.raises(ValueError, match="z_dim"):
+        save_world_model(path, model, {k: v for k, v in args.items() if k != "z_dim"})
+    with pytest.raises(ValueError, match="arch"):
+        build_world_model({**args, "arch": "other"}, 3)
+    assert not isinstance(build_world_model(TINY_CFG, 2), LeWAM)

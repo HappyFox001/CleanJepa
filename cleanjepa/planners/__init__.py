@@ -3,9 +3,10 @@ from __future__ import annotations
 from cleanjepa.models.jepa import JEPAWorldModel
 from cleanjepa.planners.cem import CEMSolver
 from cleanjepa.planners.grad import GradientPlanner
+from cleanjepa.planners.lewam import LeWAMPlanner
 from cleanjepa.planners.mppi import MPPISolver
 
-__all__ = ["CEMSolver", "GradientPlanner", "MPPISolver", "build_planner"]
+__all__ = ["CEMSolver", "GradientPlanner", "LeWAMPlanner", "MPPISolver", "build_planner"]
 
 
 def build_planner(

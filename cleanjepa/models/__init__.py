@@ -3,6 +3,7 @@ from __future__ import annotations
 from cleanjepa.models.ac_predictor import ACPredictor, VJEPA2ACWorldModel
 from cleanjepa.models.dinov2 import FrozenDINOv2Encoder
 from cleanjepa.models.jepa import JEPAWorldModel
+from cleanjepa.models.lewam import LeWAM
 from cleanjepa.models.masked_predictor import MaskedPredictor
 from cleanjepa.models.predictor import ActionEmbedder, ARPredictor, MLPProjector, TokenPredictor
 from cleanjepa.models.video_vit import VideoViTEncoder
@@ -14,6 +15,7 @@ __all__ = [
     "ARPredictor",
     "FrozenDINOv2Encoder",
     "JEPAWorldModel",
+    "LeWAM",
     "MaskedPredictor",
     "MLPProjector",
     "TokenPredictor",

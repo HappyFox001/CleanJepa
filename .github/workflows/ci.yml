@@ -40,6 +40,7 @@ jobs:
           python recipes/train_ijepa.py --data $TOY --img-size 16 --patch-size 4 --epochs 1 --batch-size 256 --embed-dim 32 --heads 4
           python recipes/train_vjepa.py --data $TOY --frameskip 1 --epochs 1 --batch-size 64 --num-frames 4 --img-size 16 --patch-size 4 --embed-dim 32 --heads 4 --depth 2
           python recipes/train_vjepa2_ac.py --data $TOY --frameskip 1 --img-size 16 --patch-size 4 --epochs 1 --batch-size 64 --enc-dim 32 --enc-depth 1 --enc-heads 4 --pred-dim 48 --pred-depth 2 --pred-heads 4 --log-every 100
+          python recipes/train_lewam.py --data $TOY --frameskip 1 --img-size 16 --patch-size 4 --embed-dim 32 --enc-depth 1 --enc-heads 4 --z-dim 32 --proj-hidden 64 --d-model 32 --depth 2 --epochs 1 --batch-size 64 --steps-per-epoch 20 --log-every 100
 
   # The oldest versions pyproject.toml promises (python >= 3.10, torch >= 2.1). A separate job keeps
   # the required "test" check name unchanged.

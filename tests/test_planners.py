@@ -158,3 +158,91 @@ def test_chunked_rollouts_give_the_same_plan(representation):
             torch.manual_seed(0)
             plans.append(make(chunk).plan(init_px, goal_px, action_dim=2))
         torch.testing.assert_close(plans[1], plans[0], rtol=1e-5, atol=1e-6)
+
+
+class _AdditiveLeWAM(torch.nn.Module):
+    """LeWAM stand-in with exact dynamics z' = z + a (frameskip 1, A = z_dim = 2) and a policy that
+    returns its flow noise, so the proposals are the generator's draws."""
+
+    frameskip, action_raw_dim, z_dim, num_actions_pred, num_states_pred = 1, 2, 2, 3, 1
+    goal_type, goal_cond, state_head = "sampled", True, "mse"
+
+    def __init__(self):
+        super().__init__()
+        self.policy_inputs = []
+
+    def encode_pixels(self, pixels):
+        return pixels.flatten(2)  # (B, T, 1, 1, 2) -> (B, T, 2)
+
+    def sample_action_noise(self, batch_size, device, generator=None):
+        return torch.randn(batch_size, self.num_actions_pred, 2, generator=generator)
+
+    def sample_state_noise(self, batch_size, device, generator=None):
+        return torch.randn(batch_size, 1, 2, generator=generator)
+
+    def predict_actions(self, history, pad, z_goal=None, h_norm=None, action_noise=None, generator=None):
+        self.policy_inputs.append((pad.clone(), h_norm.clone()))
+        return action_noise
+
+    def predict_states(self, history, pad, actions, state_noise=None, generator=None):
+        return history[:, -1:] + actions[:, :1]
+
+
+def _pixels(points):
+    """(B, T, 2) latents -> (B, T, 1, 1, 2) 'frames' the stand-in encodes back to them."""
+    return points[:, :, None, None, :]
+
+
+def test_lewam_planner_best_of_k_picks_the_cheapest_policy_sample():
+    from cleanjepa import LeWAMPlanner
+
+    model = _AdditiveLeWAM()
+    start, goal = torch.tensor([[[0.0, 0.0]]]), torch.tensor([[[0.4, -0.3]]])
+    planner = LeWAMPlanner(model, horizon=1, num_proposals=6, grad_steps=0, generator=torch.Generator().manual_seed(0))
+    plan = planner.plan(_pixels(start), _pixels(goal))
+    proposals = torch.randn(6, 3, 2, generator=torch.Generator().manual_seed(0))[:, 0]  # first action of each sample
+    best = ((proposals - goal[0, 0]).pow(2).mean(-1)).argmin()
+    assert plan.shape == (1, 1, 2) and torch.equal(plan[0, 0], proposals[best])
+
+
+def test_lewam_planner_gradient_steps_reach_the_exact_action():
+    from cleanjepa import LeWAMPlanner
+
+    model = _AdditiveLeWAM()
+    start, goal = torch.tensor([[[0.1, 0.2]], [[0.0, 0.0]]]), torch.tensor([[[0.6, -0.3]], [[-0.2, 0.25]]])
+    planner = LeWAMPlanner(model, horizon=1, num_proposals=4, grad_steps=300, lr=0.02, grad_clip=0.0,
+                           generator=torch.Generator().manual_seed(1))  # fmt: skip
+    plan = planner.plan(_pixels(start), _pixels(goal))
+    assert torch.allclose(plan[:, 0], (goal - start)[:, 0], atol=5e-3)  # z + a = goal
+
+
+def test_lewam_planner_scores_the_goal_step_and_conditions_on_the_horizon_left():
+    """steps_to_goal=2 of horizon 4 imagines 2 steps and scores the second; the policy sees horizons 2 and 1."""
+    from cleanjepa import LeWAMPlanner
+
+    model = _AdditiveLeWAM()
+    planner = LeWAMPlanner(model, horizon=4, num_proposals=3, grad_steps=0, h_max=4, generator=torch.Generator().manual_seed(2))
+    pad = torch.tensor([[True, False]])
+    plan = planner.plan(_pixels(torch.zeros(1, 2, 2)), _pixels(torch.ones(1, 1, 2)), history_pad=pad,
+                        steps_to_goal=torch.tensor([2.0]))  # fmt: skip
+    assert plan.shape == (1, 2, 2)
+    (pad0, h0), (pad1, h1) = model.policy_inputs
+    assert pad0.tolist() == [[True, False]] * 3 and pad1.tolist() == [[False, False]] * 3  # imagined frames are real
+    assert torch.allclose(h0, torch.full((3,), 2 / 4)) and torch.allclose(h1, torch.full((3,), 1 / 4))
+    # All four steps' noise was drawn up front: 4 x (action noise), then nothing else for an MSE state head.
+    gen = torch.Generator().manual_seed(2)
+    draws = [torch.randn(3, 3, 2, generator=gen) for _ in range(4)]
+    cost = (draws[0][:, 0] + draws[1][:, 0] - 1).pow(2).mean(-1)
+    assert torch.equal(plan[0], torch.stack([draws[0][cost.argmin(), 0], draws[1][cost.argmin(), 0]]))
+
+
+def test_lewam_planner_refuses_terminal_goals_and_models_without_dynamics():
+    from cleanjepa import LeWAMPlanner
+
+    model = _AdditiveLeWAM()
+    model.goal_type = "terminal"
+    with pytest.raises(ValueError, match="terminal"):
+        LeWAMPlanner(model)
+    model.goal_type, model.num_states_pred = "sampled", 0
+    with pytest.raises(ValueError, match="dynamics"):
+        LeWAMPlanner(model)

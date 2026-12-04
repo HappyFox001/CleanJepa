@@ -88,11 +88,12 @@ python recipes/eval_grid9.py --ckpt runs/grid9_l1/epoch_10.pt --level l1
 <tr>
 <td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2301.08243">I-JEPA</a></b><br><code>train_ijepa.py</code><br><sub><code>ViTEncoder</code> · <code>EMAEncoder</code></sub></td>
 <td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2404.08471">V-JEPA</a></b><br><code>train_vjepa.py</code><br><sub><code>VideoViTEncoder</code> · <code>EMAEncoder</code></sub></td>
-<td width="33%"></td>
+<td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2610.12818">LeWAM</a></b><br><code>train_lewam.py --preset gr</code><br><sub><code>LeWAM</code> (world model and policy) · <code>LeWAMPlanner</code></sub></td>
 </tr>
 </table>
 
-World models plan with `CEMSolver`, `MPPISolver`, or `GradientPlanner`. Each recipe lists its
+World models plan with `CEMSolver`, `MPPISolver`, or `GradientPlanner`; LeWAM also with
+`LeWAMPlanner`, which refines samples of its own policy. Each recipe lists its
 differences from the official code in its docstring.
 
 ## Use it as a library
@@ -151,7 +152,7 @@ tests/         Fast CPU tests, one file per area
 ## Acknowledgements
 
 CleanJepa builds on the papers and official code of LeWM, LeJEPA, DINO-WM, LpWM, Rectified LpJEPA,
-I-JEPA, V-JEPA, and VICReg, and on the design of nanoGPT and CleanRL.
+LeWAM, I-JEPA, V-JEPA, and VICReg, and on the design of nanoGPT and CleanRL.
 
 ## License
 

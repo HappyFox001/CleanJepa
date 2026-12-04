@@ -443,3 +443,176 @@ def test_vjepa2_ac_world_model_freezes_encoder_and_plans(video):
         plan = build_planner(name, model, horizon=2, num_samples=8, n_steps=2).plan(pixels[:, :2], pixels[:, 2:], action_dim=2)
         assert plan.shape == (2, 2, 2)
     assert model.training and not encoder.training  # Planning restores the modes.
+
+
+# -- LeWAM --
+
+
+class _IdentityEncoder(torch.nn.Module):
+    """Stands in for the image encoder: the tests feed latents-sized inputs straight to the MoT."""
+
+    embed_dim = 8
+
+    def forward(self, x):
+        return x
+
+
+def _lewam(fs=2, K=4, Q=1, H=2, goal="sampled", action_head="flow", state_head="mse", **kwargs):
+    from cleanjepa import LeWAM
+
+    cfg = {"z_dim": 8, "proj_hidden": 16, "d_model": 16, "n_heads": 2, "depth": 2, "dropout": 0.0, "n_flow_steps": 4,
+           "flow_alpha_state": 1.5, **kwargs}  # fmt: skip
+    return LeWAM(_IdentityEncoder(), 3, frameskip=fs, num_actions_pred=K, num_states_pred=Q, history_len=H,
+                 goal_type=goal, action_head=action_head, state_head=state_head, **cfg).eval()  # fmt: skip
+
+
+def _fill_by_name(model):
+    """Deterministic MoT parameters from each parameter's name (encoder and projector untouched)."""
+    import zlib
+
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if name.startswith(("encoder.", "projector.")):
+                continue
+            phase = zlib.crc32(name.encode()) % 1000
+            p.copy_((0.1 * torch.sin(torch.arange(p.numel(), dtype=torch.float64) * 0.7 + phase)).reshape(p.shape))
+
+
+def _lewam_inputs(B=4, H=2, K=4, z=8, A=3):
+    def wave(*shape):
+        return torch.sin(torch.arange(math.prod(shape), dtype=torch.float32) * 0.31).reshape(shape)
+
+    pad = torch.zeros(B, H, dtype=torch.bool)
+    pad[0, 0] = True
+    return wave(B, H, z), pad, wave(B, K, A) * 2, wave(B, z) * 1.5 + 0.1, torch.linspace(0.1, 1.0, B)
+
+
+def test_lewam_attention_map_is_the_papers():
+    """Hand-written mask for H=2, Q=1, frameskip=2, K=3 with a goal token (tokens 0-1 history, 2 state slot,
+    3 goal, 4-5 clean actions, 6-8 action slots), and the state slots' causal order for Q=2."""
+    rows = {
+        0: [0, 1], 1: [0, 1],
+        2: [0, 1, 2, 4, 5],  # state slot: history, itself, both clean actions of its chunk
+        3: [0, 1, 3],  # goal: history and itself
+        4: [0, 1, 4], 5: [0, 1, 4, 5],  # clean actions: history and causal
+        6: [0, 1, 3, 6], 7: [0, 1, 3, 6, 7], 8: [0, 1, 3, 6, 7, 8],  # action slots: history, goal, causal
+    }  # fmt: skip
+    expected = torch.zeros(9, 9, dtype=torch.bool)
+    for row, cols in rows.items():
+        expected[row, cols] = True
+    assert torch.equal(_lewam(fs=2, K=3, Q=1).attends, expected)
+
+    attends = _lewam(fs=1, K=2, Q=2, goal="none").attends  # 0-1 history, 2-3 slots, 4-5 clean, 6-7 action slots
+    assert attends[2].nonzero().flatten().tolist() == [0, 1, 2, 4]
+    assert attends[3].nonzero().flatten().tolist() == [0, 1, 2, 3, 4, 5]
+
+
+def test_lewam_matches_official_outputs():
+    """Outputs of the official LeWAM (github.com/MinghaoFu/lewam @ 85f014f) on the same parameters and inputs.
+
+    The official module loads this module's state_dict unchanged (only the encoder differs); its
+    forward_mot, predict_actions, and predict_states then match these values.
+    """
+    model = _lewam()
+    _fill_by_name(model)
+    z_hist, pad, actions, z_goal, h_norm = _lewam_inputs()
+    keep = torch.tensor([True, False, True, False])
+    with torch.no_grad():
+        a, s = model.forward_mot(z_hist, pad, actions[:, :2], actions + 0.3, None, torch.linspace(0, 0.9, 4), None,
+                                 z_goal, h_norm, keep)  # fmt: skip
+        pa = model.predict_actions(z_hist, pad, z_goal=z_goal, h_norm=h_norm, action_noise=torch.cos(actions))
+        ps = model.predict_states(z_hist, pad, actions)
+    ref_action = [[-0.023584, 0.059740, 0.158008], [-0.012982, 0.060019, 0.147519],
+                  [-0.023551, 0.059235, 0.157769], [-0.011985, 0.061707, 0.147207]]  # fmt: skip
+    ref_state = [[0.147687, 0.034721, -0.062119, -0.061136], [0.149364, 0.042197, -0.060760, -0.068061],
+                 [0.167091, 0.039798, -0.079461, -0.073254], [0.145300, 0.037735, -0.058508, -0.062684]]  # fmt: skip
+    ref_policy = [[0.745450, 1.059799, 1.025027], [0.874239, 0.583640, 0.234312],
+                  [0.106519, -0.159123, -0.238634], [-0.404154, -0.336658, -0.085454]]  # fmt: skip
+    assert torch.allclose(a[:, 0], torch.tensor(ref_action), atol=2e-6)
+    assert torch.allclose(s[:, 0, :4], torch.tensor(ref_state), atol=2e-6)
+    assert torch.allclose(pa[:, -1], torch.tensor(ref_policy), atol=2e-6)
+    assert torch.allclose(ps[:, 0, :4], torch.tensor(ref_state), atol=2e-6)  # the dynamics ignore the policy slots
+
+
+def test_lewam_masks_padding_and_dropped_goals():
+    """A padded history frame, a dropped goal, and the policy's inputs cannot change what they are masked from."""
+    model = _lewam(state_head="flow")
+    _fill_by_name(model)
+    z_hist, pad, actions, z_goal, h_norm = _lewam_inputs()
+    keep = torch.tensor([True, False, True, False])
+    other_hist = z_hist.clone()
+    other_hist[0, 0] += 5.0  # row 0's first frame is padding
+    tau = torch.full((4,), 0.5)
+
+    def run(hist, goal, h, slots, noisy_state):
+        with torch.no_grad():
+            return model.forward_mot(hist, pad, actions[:, :2], slots, noisy_state, tau, tau, goal, h, keep)
+
+    zeros = actions.new_zeros(4, 1, 8)
+    base_a, base_s = run(z_hist, z_goal, h_norm, actions, zeros)
+    a, s = run(other_hist, z_goal, h_norm, actions, zeros)
+    assert torch.allclose(a, base_a, atol=1e-6) and torch.allclose(s, base_s, atol=1e-6)  # padded frame: no effect
+    a, s = run(z_hist, z_goal + 3.0, h_norm.flip(0), actions, zeros)
+    assert torch.allclose(a[1::2], base_a[1::2], atol=1e-6)  # dropped goals and their horizons: no effect
+    assert not torch.allclose(a[0::2], base_a[0::2])  # kept goals do matter
+    assert torch.equal(s, base_s)  # the dynamics never see the goal
+    a, s = run(z_hist, z_goal, h_norm, actions + 1.0, torch.ones_like(zeros))
+    assert not torch.allclose(s, base_s) and not torch.allclose(a, base_a)  # each head reads its own slots
+    assert torch.allclose(run(z_hist, z_goal, h_norm, actions + 1.0, zeros)[0], a, atol=1e-6)  # policy ignores state slots
+    assert torch.allclose(run(z_hist, z_goal, h_norm, actions, torch.ones_like(zeros))[1], s, atol=1e-6)  # and vice versa
+
+
+def test_lewam_flow_loss_known_answer(monkeypatch):
+    """With a zero velocity field the flow loss is the masked mean of (target - noise)^2 over the same draws."""
+    model = _lewam(state_head="flow", goal="none")
+    B, K, A, z = 3, 4, 3, 8
+    target = torch.randn(B, K, A, generator=torch.Generator().manual_seed(0))
+    valid = torch.tensor([[1.0, 1, 1, 1], [1, 1, 0, 0], [0, 0, 0, 0]])
+    state_target = torch.randn(B, 1, z, generator=torch.Generator().manual_seed(1))
+    monkeypatch.setattr(model, "forward_mot", lambda *a, **k: (torch.zeros(B, K, A), torch.zeros(B, 1, z)))
+
+    torch.manual_seed(5)
+    loss_a, loss_s = model.loss(torch.zeros(B, 2, z), torch.zeros(B, 2, dtype=torch.bool), target, valid,
+                                state_target, torch.ones(B, 1))  # fmt: skip
+    torch.manual_seed(5)
+    torch.rand(B)  # tau_a
+    action_noise = torch.randn(B, K, A)
+    torch.rand(B)  # tau_s
+    state_noise = torch.randn(B, 1, z)
+    per_token = (target - action_noise).pow(2).mean(-1)
+    # Rows average their valid actions; a row without any contributes 0.
+    expected_a = (per_token[0].mean() + per_token[1, :2].mean() + 0.0) / 3
+    assert torch.allclose(loss_a, expected_a)
+    assert torch.allclose(loss_s, (state_target - state_noise).pow(2).mean())
+
+
+def test_lewam_flow_sampler_integrates_the_velocity(monkeypatch):
+    """Euler integration of a constant velocity v over n steps from noise x0 ends at x0 + v."""
+    model = _lewam(state_head="flow")
+    v = torch.tensor([0.5, -1.0, 2.0])
+    monkeypatch.setattr(model, "forward_mot", lambda *a, **k: (v.expand(2, 4, 3), torch.ones(2, 1, 8)))
+    noise = torch.randn(2, 4, 3)
+    hist, pad = torch.zeros(2, 2, 8), torch.zeros(2, 2, dtype=torch.bool)
+    assert torch.allclose(model.predict_actions(hist, pad, action_noise=noise), noise + v)
+    state_noise = torch.randn(2, 1, 8)
+    assert torch.allclose(model.predict_states(hist, pad, torch.zeros(2, 2, 3), state_noise=state_noise), state_noise + 1)
+
+
+def test_lewam_rollout_slides_predicted_latents_into_the_history():
+    """rollout() equals predicting one latent per model step and sliding it in; the past actions are ignored."""
+    model = _lewam(fs=2, K=4, H=2)
+    _fill_by_name(model)
+    init = torch.randn(2, 2, 8)
+    plan = torch.randn(2, 3, 6)  # 1 past transition + 2 model steps of frameskip * A
+    out = model.rollout(init, plan)
+    assert out.shape == (2, 4, 8) and torch.equal(out[:, :2], init)
+    pad = torch.zeros(2, 2, dtype=torch.bool)
+    with torch.no_grad():
+        first = model.predict_states(init, pad, plan[:, 1].reshape(2, 2, 3))
+        second = model.predict_states(torch.cat([init[:, 1:], first], 1), pad, plan[:, 2].reshape(2, 2, 3))
+    assert torch.allclose(out[:, 2:], torch.cat([first, second], 1))
+    other = plan.clone()
+    other[:, 0] += 7.0
+    assert torch.equal(model.rollout(init, other), out)
+    goal = torch.zeros(2, 1, 8)
+    assert torch.allclose(model.goal_cost(out[:, None], goal), out[:, None, -1].pow(2).mean(-1))

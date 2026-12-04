@@ -10,9 +10,9 @@ CleanJepa is a small PyTorch library of JEPA building blocks plus single-file tr
 
 ```text
 cleanjepa/            # Library: depends only on torch
-  models/             # Encoders (ViT, VideoViT, frozen DINOv2), predictors, JEPAWorldModel
+  models/             # Encoders (ViT, VideoViT, frozen DINOv2), predictors, JEPAWorldModel, LeWAM
   regularizers/       # SIGReg, RDMReg, VICReg, EMA target encoder
-  planners/           # CEM, MPPI, gradient planner, build_planner
+  planners/           # CEM, MPPI, gradient planner, LeWAM planner, build_planner
   data/               # HDF5 trajectory dataset, episode splits, --data resolution (local or Hub)
   worlds/             # Runtime environments with exact dynamics for planning (toy square, Grid9)
   accel.py            # Fast math, determinism, compile, fused AdamW, GPU pixel normalization
@@ -146,6 +146,7 @@ PyTorch 2.1 (`test-min-versions`). CI is CPU-only.
 - Add or update tests for every change, in the file for its area:
   - `test_models.py`, `test_regularizers.py`, `test_planners.py`, `test_data.py`
   - `test_evaluation.py`, `test_train_wm.py`, `test_eval_wm.py`, `test_masked_recipes.py`, `test_infra.py`
+  - `test_train_lewam.py`
   - `test_training.py`, `test_toy.py`
 - Prefer known-answer tests (closed forms, exact dynamics, hand-computed values) over shape and
   finiteness checks. Bugs here have passed shape-only tests before.
