@@ -367,7 +367,7 @@ class _ExactToyModel(torch.nn.Module):
         """Normalized (B, T, 3, S, S) frames -> (B, T, 2) positions read from the square's left/top edge."""
         bright = (pixels[:, :, 0] > 0).float()  # White is positive after ImageNet normalization.
         size = bright.size(-1)
-        cols = torch.arange(size, dtype=torch.float32)
+        cols = torch.arange(size, dtype=torch.float32, device=pixels.device)
         x = (bright.sum(dim=-2) * cols).sum(-1) / bright.sum(dim=(-2, -1)) - (self.square - 1) / 2
         y = (bright.sum(dim=-1) * cols).sum(-1) / bright.sum(dim=(-2, -1)) - (self.square - 1) / 2
         return torch.stack([x, y], dim=-1) / (size - self.square)

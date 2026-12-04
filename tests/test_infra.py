@@ -163,6 +163,12 @@ def test_pick_device_prefers_cuda_then_mps_then_cpu(monkeypatch):
     assert pick_device("cpu") == torch.device("cpu")
 
 
+def test_suite_is_pinned_to_the_cpu():
+    # conftest.py: recipes under test pick "auto" devices, and their known answers assume the CPU.
+    assert pick_device("auto") == torch.device("cpu")
+    assert os.environ["CUDA_VISIBLE_DEVICES"] == ""
+
+
 def test_pick_device_refuses_an_unavailable_backend(monkeypatch):
     # A latency measured on the CPU must not be reported as an MPS or CUDA number.
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
