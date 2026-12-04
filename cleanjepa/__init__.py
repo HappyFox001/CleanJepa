@@ -22,7 +22,7 @@ from cleanjepa.checkpoint import (
 )
 
 # Data
-from cleanjepa.data import HDF5TrajectoryDataset, ToyTrajectoryDataset, split_episodes
+from cleanjepa.data import HDF5TrajectoryDataset, resolve_data, split_episodes
 
 # Distributed training
 from cleanjepa.distributed import all_gather_with_grad, cleanup_distributed, init_distributed
@@ -31,11 +31,7 @@ from cleanjepa.distributed import all_gather_with_grad, cleanup_distributed, ini
 from cleanjepa.evaluation import (
     effective_rank,
     latent_diagnostics,
-    logistic_probe,
-    ridge_probe,
-    roc_auc,
     rollout_mse,
-    surprise_scores,
 )
 
 # Models
@@ -88,7 +84,7 @@ __all__ = [
     "load_world_model",
     # Data
     "HDF5TrajectoryDataset",
-    "ToyTrajectoryDataset",
+    "resolve_data",
     "split_episodes",
     # Distributed training
     "all_gather_with_grad",
@@ -97,11 +93,7 @@ __all__ = [
     # Evaluation
     "effective_rank",
     "latent_diagnostics",
-    "logistic_probe",
-    "ridge_probe",
-    "roc_auc",
     "rollout_mse",
-    "surprise_scores",
     # Models
     "ACPredictor",
     "ActionEmbedder",

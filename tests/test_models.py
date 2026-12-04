@@ -4,7 +4,7 @@ import math
 
 import pytest
 import torch
-from helpers import TINY_MODEL, _load_recipe, _tiny_encoder, _train
+from helpers import TINY_MODEL, _load_recipe, _tiny_encoder, _toy_args, _train
 
 from cleanjepa import (
     ACPredictor,
@@ -244,7 +244,7 @@ def test_vit_without_cls_token():
 def test_projector_activation_and_legacy_checkpoints(monkeypatch, tmp_path):
     model = JEPAWorldModel(_tiny_encoder(), action_dim=2, embed_dim=32, **TINY_MODEL)
     assert isinstance(model.projector.net[2], torch.nn.GELU)
-    _train(monkeypatch, _load_recipe("train_wm"), "--synthetic", "--epochs", "1", "--save-dir", str(tmp_path))
+    _train(monkeypatch, _load_recipe("train_wm"), *_toy_args(tmp_path), "--epochs", "1", "--save-dir", str(tmp_path))
     path = tmp_path / "epoch_01.pt"
     ckpt = torch.load(path, map_location="cpu")
     assert ckpt["args"]["projector_act"] == "gelu"

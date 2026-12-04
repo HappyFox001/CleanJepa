@@ -33,15 +33,17 @@ Differences from the official code:
   - CEM uses `CEMSolver` (fixed elites mean and std, no momentum, Gaussian samples) instead of the
     official momentum CEM with per-axis action limits and a gripper dimension.
   - No extrinsics tokens, data augmentation, activation checkpointing, or multi-GPU training.
-  - Data: toy square world clips (--synthetic) or HDF5 trajectories at a fixed frameskip instead of
-    DROID videos at 4 fps; actions are the dataset's (normalized) actions, not end-effector deltas.
+  - Data: HDF5 trajectories at a fixed frameskip instead of DROID videos at 4 fps; actions are the
+    dataset's (normalized) actions, not end-effector deltas.
 
-Toy-world pixels are passed raw ([0, 1]) to a vjepa encoder, as `train_vjepa.py` trains it, and
-ImageNet-normalized for every other encoder and for HDF5 data.
+--data is a local HDF5 file or <owner>/<repo>/<file> of a Hugging Face dataset (`resolve_data`).
+--plan-episodes plans in the toy square world (`cleanjepa.worlds.toy`) after training, so it needs
+toy-world data (the HDF5 attribute `world` is `cleanjepa.toy`).
 
 Examples:
-  python recipes/train_vjepa.py --img-size 16 --patch-size 4 --save-dir runs/vjepa_toy
-  python recipes/train_vjepa2_ac.py --synthetic --encoder vjepa \
+  python recipes/train_vjepa.py --data CleanJepa/toy-square/toy.h5 --frameskip 1 --img-size 16 \
+      --patch-size 4 --save-dir runs/vjepa_toy
+  python recipes/train_vjepa2_ac.py --data CleanJepa/toy-square/toy.h5 --frameskip 1 --encoder vjepa \
       --encoder-ckpt runs/vjepa_toy/vjepa_epoch_10.pt --save-dir runs/vjepa2_ac --plan-episodes 64
 """
 
@@ -72,8 +74,7 @@ from cleanjepa import (
     maybe_compile,
     run_metadata,
 )
-from cleanjepa.data import HDF5TrajectoryDataset, ToyTrajectoryDataset, split_episodes
-from cleanjepa.data.toy import generate_episodes, render, step
+from cleanjepa.data import HDF5TrajectoryDataset, resolve_data, split_episodes
 from cleanjepa.training import (
     append_jsonl,
     prepare_save_dir,
@@ -81,6 +82,7 @@ from cleanjepa.training import (
     resume_mismatches,
     seed_epoch,
 )
+from cleanjepa.worlds.toy import render, step
 
 CHECKPOINT_FORMAT = "cleanjepa.vjepa2_ac/v1"
 # Settings that may differ on resume because they do not change the experiment. A moved encoder
@@ -93,9 +95,8 @@ RESUME_FREE_ARGS = {
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="V-JEPA 2-AC: action-conditioned predictor on a frozen encoder.")
-    source = p.add_mutually_exclusive_group(required=True)
-    source.add_argument("--data", type=str, default=None, help="HDF5 trajectory file.")
-    source.add_argument("--synthetic", action="store_true", help="Toy square world clips, generated in memory.")
+    p.add_argument("--data", type=str, required=True,
+                   help="HDF5 trajectory file: a local path or <owner>/<repo>/<file> of a Hugging Face dataset.")
     p.add_argument("--num-frames", type=int, default=4, help="Clip length T; the rollout context is T - 1 frames.")
     p.add_argument("--frameskip", type=int, default=5)
     p.add_argument("--val-fraction", type=float, default=0.1, help="Share of episodes held out for validation (0 = none).")
@@ -105,8 +106,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--encoder", choices=["vjepa", "vit", "dinov2"], default="vjepa")
     p.add_argument("--encoder-ckpt", type=str, default=None, help="train_vjepa.py (vjepa) or train_wm.py (vit) checkpoint.")
     p.add_argument("--dinov2-model", type=str, default="dinov2_vits14")
-    p.add_argument("--img-size", type=int, default=None, help="Random or DINOv2 encoders; default 16 (synthetic) or 224.")
-    p.add_argument("--patch-size", type=int, default=None, help="Random encoders; default 4 (synthetic) or 14.")
+    p.add_argument("--img-size", type=int, default=224, help="Random or DINOv2 encoders.")
+    p.add_argument("--patch-size", type=int, default=14, help="Random encoders.")
     p.add_argument("--tubelet-size", type=int, default=2, help="Random vjepa encoder.")
     p.add_argument("--enc-dim", type=int, default=192, help="Random encoder width.")
     p.add_argument("--enc-depth", type=int, default=6, help="Random encoder depth.")
@@ -135,8 +136,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--save-dir", type=str, default=None)
     p.add_argument("--resume", type=str, default=None)
     p.add_argument("--log-every", type=int, default=50)
-    # Planning check on the toy world after training (--synthetic only)
-    p.add_argument("--plan-episodes", type=int, default=0, help="Toy episodes to plan and execute after training.")
+    # Planning check in the toy world after training (toy-world data only)
+    p.add_argument("--plan-episodes", type=int, default=0, help="Toy-world tasks to plan and execute after training.")
     p.add_argument("--plan-horizon", type=int, default=3)
     p.add_argument("--plan-samples", type=int, default=300)
     p.add_argument("--plan-iters", type=int, default=10)
@@ -145,14 +146,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     if args.num_frames < 2 or not 1 <= args.auto_steps <= args.num_frames - 1:
         raise SystemExit(f"Need --num-frames >= 2 and 1 <= --auto-steps <= num_frames - 1, got {args.num_frames}, {args.auto_steps}.")
-    if args.plan_episodes and not args.synthetic:
-        raise SystemExit("--plan-episodes executes plans in the toy world and needs --synthetic.")
+    if args.plan_episodes and args.frameskip != 1:
+        raise SystemExit("--plan-episodes executes one toy-world step per model step and needs --frameskip 1.")
     if args.encoder_ckpt and args.encoder == "dinov2":
         raise SystemExit("--encoder-ckpt loads vjepa or vit encoders; dinov2 comes from torch.hub.")
-    if args.img_size is None:
-        args.img_size = 16 if args.synthetic else 224
-    if args.patch_size is None:
-        args.patch_size = 4 if args.synthetic else 14
     return args
 
 
@@ -226,9 +223,7 @@ def ac_losses(
 
 def prepare_pixels(pixels: torch.Tensor, args: argparse.Namespace) -> torch.Tensor:
     """Normalize a (B, T, C, H, W) batch on its device the way the frozen encoder was trained."""
-    if args.synthetic and args.encoder == "vjepa":
-        return pixels  # train_vjepa.py trains on raw [0, 1] toy pixels.
-    if pixels.dtype == torch.uint8 or args.synthetic:
+    if pixels.dtype == torch.uint8:
         return gpu_normalize_pixels(pixels, img_size=args.img_size)
     return pixels  # HDF5 floats on CPU are already normalized by the dataset.
 
@@ -258,24 +253,55 @@ def validate(model: VJEPA2ACWorldModel, loader: DataLoader, args: argparse.Names
     return {k: v / max(clips, 1) for k, v in totals.items()}
 
 
+def toy_world(path: str) -> dict[str, float]:
+    """The toy square world that wrote `path`: its `step_size` and frame `size` (HDF5 attributes).
+
+    Raises:
+        SystemExit: The file is not toy-world data, so plans cannot run in `cleanjepa.worlds.toy`.
+    """
+    import h5py
+
+    with h5py.File(path, "r") as f:
+        if f.attrs.get("world") != "cleanjepa.toy":
+            raise SystemExit("--plan-episodes plans in the toy square world and needs its data (CleanJepa/toy-square/toy.h5).")
+        return {"step_size": float(f.attrs["step_size"]), "size": int(f.attrs["size"])}
+
+
 @torch.no_grad()
-def plan_toy(model: VJEPA2ACWorldModel, args: argparse.Namespace, device: torch.device) -> dict[str, float]:
-    """Plan open-loop from frame 0 to the last frame of held-out toy episodes, then execute the plan.
+def plan_toy(
+    model: VJEPA2ACWorldModel,
+    args: argparse.Namespace,
+    world: dict[str, float],
+    action_stats: tuple[torch.Tensor, torch.Tensor],
+    device: torch.device,
+) -> dict[str, float]:
+    """Plan open-loop from a start frame to a goal frame in the toy world, then execute the plan.
+
+    Each task starts at a uniform position and walks `plan_horizon` uniform random actions, so its
+    goal is reachable in `plan_horizon` steps. Planned actions are normalized like the training
+    actions and are mapped back with the dataset's `action_stats` (mean, std) before they run.
 
     Returns the mean per-axis distance |pos_final - pos_goal| of the executed plans and of doing
     nothing (zero actions), in units of the [0, 1] world.
     """
-    pos, actions = generate_episodes(args.plan_episodes, args.plan_horizon + 1, seed=args.val_split_seed + 2_000_003)
-    pixels = render(pos, args.img_size).to(device)  # (E, K + 1, 3, H, W)
-    pixels = prepare_pixels(pixels, args)
-    planner = build_planner(args.planner, model, args.plan_horizon, args.plan_samples, args.plan_iters)
+    g = torch.Generator().manual_seed(args.val_split_seed + 2_000_003)
+    E, K, step_size = args.plan_episodes, args.plan_horizon, world["step_size"]
+    pos = [torch.rand(E, 2, generator=g)]
+    walk = torch.rand(E, K, 2, generator=g) * 2 - 1
+    for t in range(K):
+        pos.append(step(pos[-1], walk[:, t], step_size))
+    pos = torch.stack(pos, dim=1)  # (E, K + 1, 2)
+    # Frames as the dataset stores them (uint8 at its size), resized and normalized like a batch.
+    pixels = prepare_pixels(render(pos, world["size"], dtype=torch.uint8).to(device), args)  # (E, K + 1, 3, H, W)
+    planner = build_planner(args.planner, model, K, args.plan_samples, args.plan_iters)
     plans = torch.cat([
         planner.plan(pixels[i : i + 16, :1], pixels[i : i + 16, -1:], action_dim=2).cpu()
-        for i in range(0, args.plan_episodes, 16)
+        for i in range(0, E, 16)
     ])  # fmt: skip
+    mean, std = action_stats
     final = pos[:, 0]
-    for t in range(args.plan_horizon):
-        final = step(final, plans[:, t])
+    for t in range(K):
+        final = step(final, plans[:, t] * std + mean, step_size)
     goal = pos[:, -1]
     return {"plan_error": (final - goal).abs().mean().item(), "noop_error": (pos[:, 0] - goal).abs().mean().item()}
 
@@ -294,35 +320,28 @@ def main(argv: list[str] | None = None) -> None:
     encoder_fingerprint = file_fingerprint(args.encoder_ckpt) if args.encoder_ckpt else None
 
     val_dataset = None
-    if args.synthetic:
-        toy = {"episode_len": args.num_frames, "size": args.img_size}
-        dataset = ToyTrajectoryDataset(num_episodes=256, seed=args.seed, **toy)
-        if args.val_fraction > 0:
-            # Separately seeded episodes stand in for held-out episodes, as in train_wm.py.
-            val_dataset = ToyTrajectoryDataset(num_episodes=64, seed=args.val_split_seed + 1_000_003, **toy)
-        action_dim = 2
-    else:
-        hdf5 = {"num_steps": args.num_frames, "frameskip": args.frameskip, "img_size": args.img_size,
-                "return_uint8": device.type == "cuda"}  # fmt: skip
-        dataset = HDF5TrajectoryDataset(args.data, **hdf5)
-        if args.val_fraction > 0:
-            train_eps, val_eps = split_episodes(dataset.all_episodes, args.val_fraction, args.val_split_seed)
-            dataset = HDF5TrajectoryDataset(args.data, episodes=train_eps, **hdf5)
-            val_dataset = HDF5TrajectoryDataset(args.data, episodes=val_eps, **hdf5)
-        action_dim = dataset.action_dim
-    data_fingerprint = None if args.synthetic else file_fingerprint(args.data)
-    provenance = run_metadata()
+    data_path, data_source = resolve_data(args.data)
+    hdf5 = {"num_steps": args.num_frames, "frameskip": args.frameskip, "img_size": args.img_size,
+            "return_uint8": device.type == "cuda"}  # fmt: skip
+    dataset = HDF5TrajectoryDataset(data_path, **hdf5)
+    if args.val_fraction > 0:
+        train_eps, val_eps = split_episodes(dataset.all_episodes, args.val_fraction, args.val_split_seed)
+        dataset = HDF5TrajectoryDataset(data_path, episodes=train_eps, **hdf5)
+        val_dataset = HDF5TrajectoryDataset(data_path, episodes=val_eps, **hdf5)
+    action_dim = dataset.action_dim
+    toy = toy_world(data_path) if args.plan_episodes else None
+    data_fingerprint = file_fingerprint(data_path)
+    provenance = {**run_metadata(), "data_source": data_source}
 
-    num_workers = 0 if args.synthetic else args.num_workers
     shuffle_rng = torch.Generator()
     loader = DataLoader(dataset, batch_size=args.batch_size, sampler=RandomSampler(dataset, generator=shuffle_rng),
-                        generator=torch.Generator(), drop_last=True, num_workers=num_workers,
-                        pin_memory=device.type == "cuda", persistent_workers=num_workers > 0)  # fmt: skip
+                        generator=torch.Generator(), drop_last=True, num_workers=args.num_workers,
+                        pin_memory=device.type == "cuda", persistent_workers=args.num_workers > 0)  # fmt: skip
     if len(loader) == 0:
         raise SystemExit(f"--batch-size {args.batch_size} is larger than the dataset ({len(dataset)} clips).")
     val_loader = None
     if val_dataset is not None:
-        val_loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False, num_workers=num_workers)
+        val_loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
 
     grid = (encoder.h_grid, encoder.w_grid) if isinstance(encoder, VideoViTEncoder) else encoder.grid_size
     predictor = ACPredictor(encoder.embed_dim, action_dim, grid, pred_dim=args.pred_dim, depth=args.pred_depth,
@@ -431,7 +450,7 @@ def main(argv: list[str] | None = None) -> None:
             torch.save(payload, save_dir / f"epoch_{epoch:02d}.pt")
 
     if args.plan_episodes:
-        result = plan_toy(model, args, device)
+        result = plan_toy(model, args, toy, (dataset.act_mean, dataset.act_std), device)
         print("[CleanJepa] toy planning: " + " ".join(f"{k}={v:.4f}" for k, v in result.items()))
         if metrics_path is not None:
             append_jsonl(metrics_path, {"step": global_step, "planner": args.planner, **result})

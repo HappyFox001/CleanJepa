@@ -1,12 +1,8 @@
+"""Dataset loading: LeWM-layout HDF5 trajectories, episode splits, and Hub downloads (`--data`)."""
+
 from __future__ import annotations
 
-from cleanjepa.data.toy import (
-    ToyTrajectoryDataset,
-    generate_episodes,
-    oracle_action,
-    render,
-    step,
-)
+from cleanjepa.data.hub import resolve_data
 from cleanjepa.data.trajectory import (
     HDF5TrajectoryDataset,
     split_episodes,
@@ -14,10 +10,6 @@ from cleanjepa.data.trajectory import (
 
 __all__ = [
     "HDF5TrajectoryDataset",
-    "ToyTrajectoryDataset",
-    "generate_episodes",
-    "oracle_action",
-    "render",
+    "resolve_data",
     "split_episodes",
-    "step",
 ]

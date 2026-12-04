@@ -7,7 +7,7 @@ import types
 
 import pytest
 import torch
-from helpers import _load_recipe, _NormalizedDataset, _placeholder_data, _train
+from helpers import _load_recipe, _NormalizedDataset, _placeholder_data, _toy_args, _train
 
 from cleanjepa.accel import IMAGENET_MEAN, IMAGENET_STD
 from cleanjepa.checkpoint import (
@@ -28,13 +28,13 @@ TINY_CFG = {
 
 @pytest.mark.parametrize("factorized", [False, True])
 def test_eval_restores_predictor_topology(monkeypatch, tmp_path, factorized):
-    extra = ["--synthetic", "--rep", "patches", "--epochs", "1", "--save-dir", str(tmp_path)]
+    extra = [*_toy_args(tmp_path), "--rep", "patches", "--epochs", "1", "--save-dir", str(tmp_path)]
     _train(monkeypatch, _load_recipe("train_wm"), *extra, *(["--factorized"] if factorized else []))
 
     path = tmp_path / "epoch_01.pt"
     model, _, stats = load_world_model(str(path), torch.device("cpu"))
     assert model.predictor.factorized is factorized
-    assert stats is None
+    assert set(stats) == {"mean", "std"}
 
     # Checkpoints written before these fields (and the format version) existed must still load.
     ckpt = torch.load(path, map_location="cpu")
@@ -252,7 +252,11 @@ def test_eval_wm_dry_run_and_closed_loop(monkeypatch, tmp_path, capsys):
     train_wm = _load_recipe("train_wm")
     monkeypatch.setattr(train_wm, "HDF5TrajectoryDataset", _NormalizedDataset)
     _train(monkeypatch, train_wm, "--data", _placeholder_data(tmp_path), "--epochs", "1", "--save-dir", str(tmp_path / "real"))
-    _train(monkeypatch, train_wm, "--synthetic", "--epochs", "1", "--save-dir", str(tmp_path / "synthetic"))
+    # A checkpoint of the removed --synthetic flag (in-memory toy data, no action statistics).
+    (tmp_path / "synthetic").mkdir()
+    legacy = torch.load(tmp_path / "real" / "epoch_01.pt", map_location="cpu")
+    legacy["args"]["synthetic"], legacy["action_stats"] = True, None
+    torch.save(legacy, tmp_path / "synthetic" / "epoch_01.pt")
 
     # Steps 0..2 of the 28-step episode have a goal 25 steps later, and LeWM's sampler can pick two of
     # them; the 10-step episode is too short.

@@ -13,12 +13,12 @@ cleanjepa/            # Library: depends only on torch
   models/             # Encoders (ViT, VideoViT, frozen DINOv2), predictors, JEPAWorldModel
   regularizers/       # SIGReg, RDMReg, VICReg, EMA target encoder
   planners/           # CEM, MPPI, gradient planner, build_planner
-  data/               # HDF5 trajectory dataset, toy square world (the synthetic data), episode splits
-  worlds/             # Runtime environments with exact dynamics for planning evaluation (Grid9)
+  data/               # HDF5 trajectory dataset, episode splits, --data resolution (local or Hub)
+  worlds/             # Runtime environments with exact dynamics for planning (toy square, Grid9)
   accel.py            # Fast math, determinism, compile, fused AdamW, GPU pixel normalization
   checkpoint.py       # cleanjepa.wm/v1 checkpoints: build_world_model, load_world_model
   distributed.py      # DDP setup and the differentiable all-gather
-  evaluation.py       # Collapse diagnostics, rollout error, probes, surprise scores, ROC AUC
+  evaluation.py       # Collapse diagnostics, rollout error
   provenance.py       # Run metadata, dataset fingerprints
   results.py          # cleanjepa.result/v1 result files
   training.py         # Plain training helpers: resume checks, run dirs, epoch seeds, LR schedule
@@ -31,10 +31,10 @@ tests/                # One test file per area; shared fixtures in tests/helpers
 ## Setup
 
 ```bash
-pip install -e ".[dev,wm]"     # dev: pytest, ruff; wm: h5py, hdf5plugin, numpy
+pip install -e ".[dev,wm]"     # dev: pytest, ruff; wm: h5py, hdf5plugin, huggingface_hub, numpy
 ```
 
-Optional extras: `viz` (matplotlib), `logging` (wandb).
+Optional extras: `logging` (wandb).
 
 ## Commands
 
@@ -43,7 +43,7 @@ ruff check .                   # Lint (also run by CI)
 pytest -v                      # Full CPU test suite
 pytest tests/test_models.py    # One area
 git diff --check               # Whitespace check before committing
-python recipes/train_wm.py --synthetic --epochs 1   # Recipe smoke run
+python recipes/train_wm.py --data CleanJepa/toy-square/toy.h5 --preset toy --epochs 1   # Recipe smoke run
 ```
 
 CI (`.github/workflows/ci.yml`) runs lint, tests, and recipe smoke runs on Python 3.12 with the
@@ -55,6 +55,8 @@ PyTorch 2.1 (`test-min-versions`). CI is CPU-only.
 - **Library (`cleanjepa/`)**:
   - Depends only on `torch`. Optional dependencies are imported inside the function that needs them.
   - Modules are flat and self-contained (no deep inheritance) and never import from `recipes/`.
+  - `worlds/` holds runtime environments (reset, step, render) for closed-loop evaluation; `data/`
+    only loads datasets. Neither generates datasets.
   - Public classes and functions document tensor shapes and keep stable signatures, so they can be
     reused on their own.
 - **Recipes (`recipes/`)**:

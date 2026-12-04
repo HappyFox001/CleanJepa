@@ -9,7 +9,7 @@ import torch
 from torch.utils.data import Dataset
 
 from cleanjepa import CEMSolver, GradientPlanner, MPPISolver, ViTEncoder
-from cleanjepa.data import ToyTrajectoryDataset
+from cleanjepa.worlds.toy import STEP_SIZE, render, step
 
 
 def _tiny_encoder():
@@ -30,6 +30,52 @@ TINY_TRAIN_ARGS = [
 ]  # fmt: skip
 
 
+def _toy_episodes(n, steps, size, seed=0):
+    """Random-action toy-world episodes: pos (n, T, 2), actions (n, T, 2) in [-1, 1], and uint8 frames
+    (n, T, 3, H, W). Row t holds frame t and the action from it; the last action has no result."""
+    g = torch.Generator().manual_seed(seed)
+    pos = [torch.rand(n, 2, generator=g)]
+    action = torch.rand(n, steps, 2, generator=g) * 2 - 1
+    for t in range(steps - 1):
+        pos.append(step(pos[-1], action[:, t]))
+    pos = torch.stack(pos, dim=1)
+    return pos, action, render(pos, size, dtype=torch.uint8)
+
+
+def _toy_h5(path, episodes=284, steps=4, size=28, seed=0):
+    """Write toy-world episodes in the LeWM HDF5 layout, as the CleanJepa/toy-square dataset stores them.
+
+    The tests' local stand-in for data from the Hub. The default 284 episodes leave 256 training
+    episodes after train_wm.py holds out 10% (28) for validation; 4 frames are one window at
+    history_size 3 and frameskip 1.
+    """
+    import h5py
+
+    pos, action, pixels = _toy_episodes(episodes, steps, size, seed)
+    with h5py.File(path, "w") as f:
+        f["pixels"] = pixels.permute(0, 1, 3, 4, 2).reshape(-1, size, size, 3).numpy()  # (N, H, W, 3)
+        f["action"] = action.reshape(-1, 2).numpy()
+        f["pos"] = pos.reshape(-1, 2).numpy()
+        f["episode_idx"] = torch.arange(episodes).repeat_interleave(steps).numpy()
+        f["step_idx"] = torch.arange(steps).repeat(episodes).numpy()
+        f.attrs.update(world="cleanjepa.toy", step_size=STEP_SIZE, size=size)
+    return str(path)
+
+
+def _toy_data(directory, **kwargs):
+    """Path of a toy-world HDF5 file (`_toy_h5`), written into `directory` on first use."""
+    path = Path(directory) / "toy_data.h5"
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _toy_h5(path, **kwargs)
+    return str(path)
+
+
+def _toy_args(directory, **kwargs):
+    """`--data` (a `_toy_data` file) and `--frameskip 1`, so one model step is one toy-world step."""
+    return ["--data", _toy_data(directory, **kwargs), "--frameskip", "1"]
+
+
 class _NormalizedDataset(Dataset):
     """Stands in for HDF5TrajectoryDataset (including its action stats) without h5py."""
 
@@ -42,16 +88,16 @@ class _NormalizedDataset(Dataset):
         # One toy episode per episode id; each step repeats its 2-D action frameskip times, like
         # the (T, frameskip * A) action blocks of the HDF5 dataset.
         n = 16 if episodes is None else len(episodes)
-        self.toy = ToyTrajectoryDataset(num_episodes=n, episode_len=num_steps, size=img_size)
+        _, self.action, pixels = _toy_episodes(n, num_steps, img_size)
+        self.pixels = pixels.float() / 255
         self.frameskip = frameskip
         self.action_dim = 2 * frameskip
 
     def __len__(self):
-        return len(self.toy)
+        return len(self.pixels)
 
     def __getitem__(self, i):
-        item = self.toy[i]
-        return {"pixels": item["pixels"], "action": item["action"].repeat(1, self.frameskip)}
+        return {"pixels": self.pixels[i], "action": self.action[i].repeat(1, self.frameskip)}
 
 
 class _FakeCompiled(torch.nn.Module):

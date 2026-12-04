@@ -19,11 +19,11 @@ Differences from the official code:
   - Masks of different sizes within a batch are trimmed to the smallest by a random subset
     (official: the first k indices).
 
-Data: --data reads clips from an HDF5 trajectory file; without it the recipe trains on clips of
-the toy square world (`cleanjepa.data.toy`).
+Data: --data reads clips from an HDF5 trajectory file: a local file or <owner>/<repo>/<file> of a
+Hugging Face dataset (`resolve_data`).
 
 Example:
-  python recipes/train_vjepa.py --epochs 10 --save-dir runs/vjepa
+  python recipes/train_vjepa.py --data CleanJepa/toy-square/toy.h5 --frameskip 1 --epochs 10 --save-dir runs/vjepa
 """
 
 from __future__ import annotations
@@ -45,7 +45,7 @@ from cleanjepa import (
     maybe_compile,
     run_metadata,
 )
-from cleanjepa.data import HDF5TrajectoryDataset, ToyTrajectoryDataset
+from cleanjepa.data import HDF5TrajectoryDataset, resolve_data
 from cleanjepa.models import MaskedPredictor
 from cleanjepa.training import resume_mismatches, seed_epoch
 
@@ -121,7 +121,8 @@ def schedules(step: int, total: int, args: argparse.Namespace) -> tuple[float, f
 
 def main() -> None:
     p = argparse.ArgumentParser(description="V-JEPA with multi-block spatiotemporal masking.")
-    p.add_argument("--data", type=str, default=None, help="HDF5 trajectory file (default: synthetic square videos).")
+    p.add_argument("--data", type=str, required=True,
+                   help="HDF5 trajectory file: a local path or <owner>/<repo>/<file> of a Hugging Face dataset.")
     p.add_argument("--frameskip", type=int, default=2)
     p.add_argument("--num-frames", type=int, default=8)
     p.add_argument("--tubelet-size", type=int, default=2)
@@ -151,13 +152,11 @@ def main() -> None:
     amp_dtype = torch.bfloat16 if (args.amp == "bf16" or device.type != "cuda") else torch.float16
     use_scaler = args.amp == "fp16" and device.type == "cuda"
 
-    if args.data:
-        dataset = HDF5TrajectoryDataset(args.data, num_steps=args.num_frames, frameskip=args.frameskip, img_size=args.img_size)
-    else:
-        dataset = ToyTrajectoryDataset(num_episodes=512, episode_len=args.num_frames, size=args.img_size, seed=args.seed)
+    data_path, data_source = resolve_data(args.data)
+    dataset = HDF5TrajectoryDataset(data_path, num_steps=args.num_frames, frameskip=args.frameskip, img_size=args.img_size)
     shuffle_rng = torch.Generator()
     loader = DataLoader(dataset, batch_size=args.batch_size, sampler=RandomSampler(dataset, generator=shuffle_rng),
-                        drop_last=True, num_workers=args.num_workers if args.data else 0, generator=torch.Generator())  # fmt: skip
+                        drop_last=True, num_workers=args.num_workers, generator=torch.Generator())  # fmt: skip
     if len(loader) == 0:
         raise SystemExit(f"--batch-size {args.batch_size} is larger than the dataset ({len(dataset)} samples).")
 
@@ -193,7 +192,7 @@ def main() -> None:
         start_epoch, step = ckpt["epoch"] + 1, ckpt["step"]
         mask_gen.set_state(ckpt["mask_rng"].cpu())  # map_location may have moved it to the GPU.
     enc_run, pred_run = maybe_compile(encoder, args.compile), maybe_compile(predictor, args.compile)
-    provenance = run_metadata()
+    provenance = {**run_metadata(), "data_source": data_source}
 
     for epoch in range(start_epoch, args.epochs + 1):
         seed_epoch(args.seed, epoch, shuffle_rng)

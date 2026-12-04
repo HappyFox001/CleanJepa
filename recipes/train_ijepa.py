@@ -23,11 +23,11 @@ Differences from the official code:
   - One predictor pass covers all 4 target blocks at once (official: one pass per block, so mask
     tokens of different blocks do not attend to each other).
 
-Data: --data reads frames from an HDF5 `pixels` column (e.g. a world-model dataset); without it the
-recipe trains on frames of the toy square world (`cleanjepa.data.toy`).
+Data: --data reads frames from an HDF5 `pixels` column (e.g. a world-model dataset): a local file or
+<owner>/<repo>/<file> of a Hugging Face dataset (`resolve_data`).
 
 Example:
-  python recipes/train_ijepa.py --epochs 10 --save-dir runs/ijepa
+  python recipes/train_ijepa.py --data CleanJepa/toy-square/toy.h5 --epochs 10 --save-dir runs/ijepa
   python recipes/train_ijepa.py --data /path/to/pusht_c1.h5 --img-size 224 --patch-size 14 --save-dir runs/ijepa_pusht
 """
 
@@ -51,7 +51,7 @@ from cleanjepa import (
     maybe_compile,
     run_metadata,
 )
-from cleanjepa.data import ToyTrajectoryDataset
+from cleanjepa.data import resolve_data
 from cleanjepa.models import MaskedPredictor
 from cleanjepa.training import resume_mismatches, seed_epoch
 
@@ -138,19 +138,6 @@ class FrameDataset(Dataset):
         return torch.from_numpy(self._file["pixels"][i])
 
 
-class SquareFrames(Dataset):
-    """First frames of toy square-world episodes (`cleanjepa.data.toy`), as uint8 (H, W, 3)."""
-
-    def __init__(self, n: int, img_size: int, seed: int):
-        self.data = ToyTrajectoryDataset(num_episodes=n, episode_len=1, size=img_size, seed=seed)
-
-    def __len__(self) -> int:
-        return len(self.data)
-
-    def __getitem__(self, i: int) -> torch.Tensor:
-        return (self.data[i]["pixels"][0] * 255).byte().permute(1, 2, 0)
-
-
 def schedules(step: int, total: int, args: argparse.Namespace) -> tuple[float, float, float]:
     """(learning rate, weight decay, EMA momentum) for update `step` (0-based) of `total`.
 
@@ -172,7 +159,8 @@ def schedules(step: int, total: int, args: argparse.Namespace) -> tuple[float, f
 
 def main() -> None:
     p = argparse.ArgumentParser(description="I-JEPA with multi-block masking and an EMA target encoder.")
-    p.add_argument("--data", type=str, default=None, help="HDF5 file with a `pixels` column (default: synthetic squares).")
+    p.add_argument("--data", type=str, required=True,
+                   help="HDF5 file with a `pixels` column: a local path or <owner>/<repo>/<file> on the Hugging Face Hub.")
     p.add_argument("--img-size", type=int, default=56)
     p.add_argument("--patch-size", type=int, default=7)
     p.add_argument("--embed-dim", type=int, default=192)
@@ -199,12 +187,12 @@ def main() -> None:
     amp_dtype = torch.bfloat16 if (args.amp == "bf16" or device.type != "cuda") else torch.float16
     use_scaler = args.amp == "fp16" and device.type == "cuda"
 
-    dataset = FrameDataset(args.data) if args.data else SquareFrames(2048, args.img_size, args.seed)
-    workers = args.num_workers if args.data else 0
+    data_path, data_source = resolve_data(args.data)
+    dataset = FrameDataset(data_path)
     # Reseeded every epoch (below), so a resumed run sees the same batches as an uninterrupted one.
     shuffle_rng = torch.Generator()
     loader = DataLoader(dataset, batch_size=args.batch_size, sampler=RandomSampler(dataset, generator=shuffle_rng),
-                        drop_last=True, num_workers=workers, generator=torch.Generator())  # fmt: skip
+                        drop_last=True, num_workers=args.num_workers, generator=torch.Generator())  # fmt: skip
     if len(loader) == 0:
         raise SystemExit(f"--batch-size {args.batch_size} is larger than the dataset ({len(dataset)} samples).")
 
@@ -241,7 +229,7 @@ def main() -> None:
         start_epoch, step = ckpt["epoch"] + 1, ckpt["step"]
         mask_gen.set_state(ckpt["mask_rng"].cpu())  # map_location may have moved it to the GPU.
     enc_run, pred_run = maybe_compile(encoder, args.compile), maybe_compile(predictor, args.compile)
-    provenance = run_metadata()
+    provenance = {**run_metadata(), "data_source": data_source}
 
     for epoch in range(start_epoch, args.epochs + 1):
         seed_epoch(args.seed, epoch, shuffle_rng)

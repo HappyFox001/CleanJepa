@@ -48,25 +48,25 @@ a single file you can read top to bottom.
 
 ```bash
 git clone https://github.com/HappyFox001/CleanJepa.git && cd CleanJepa
-pip install -e ".[wm,hub]"
+pip install -e ".[wm]"
 
-# Download one Grid9 level (14-50 MB), train a LeWM world model on it, and plan with it
-hf download CleanJepa/grid9-l1-maze grid_l1.h5 --repo-type dataset --local-dir data/grid9
-python recipes/train_wm.py --preset lewm --data data/grid9/grid_l1.h5 --frameskip 1 --amp bf16 \
-    --save-dir runs/grid9_l1
+# Train a LeWM world model on one Grid9 level (downloaded from the Hugging Face Hub), then plan with it
+python recipes/train_wm.py --preset lewm --data CleanJepa/grid9-l1-maze/grid_l1.h5 --frameskip 1 \
+    --amp bf16 --save-dir runs/grid9_l1
 python recipes/eval_grid9.py --ckpt runs/grid9_l1/epoch_10.pt --level l1
 ```
 
-`eval_grid9.py` plans towards goal frames in the exact Grid9 world and reports the success rate
-next to random actions on the same tasks. `--device auto` (the default) uses CUDA, then Apple-silicon
-MPS, then the CPU.
+`--data` takes a local HDF5 file or `<owner>/<repo>/<file>` of a Hugging Face dataset, downloaded
+once to the Hugging Face cache. `eval_grid9.py` plans towards goal frames in the exact Grid9 world
+and reports the success rate next to random actions on the same tasks. `--device auto` (the
+default) uses CUDA, then Apple-silicon MPS, then the CPU.
 
 ### Toy square world
 
-No download needed: train a small LeWM-style world model on synthetic moving squares.
+A smaller start: the toy square world (26 MB), with the small model sizes of `--preset toy`.
 
 ```bash
-python recipes/train_wm.py --synthetic --epochs 2
+python recipes/train_wm.py --preset toy,lewm --data CleanJepa/toy-square/toy.h5 --epochs 2
 ```
 
 Or skip training: download a pretrained toy world model and watch it plan.
@@ -76,16 +76,8 @@ hf download CleanJepa/toy-square-wm lpwm/seed0.pt --local-dir models
 python recipes/eval_toy.py --ckpt models/lpwm/seed0.pt --num-eval 10
 ```
 
-See what it learns: this trains a model with and without SIGReg and plots their latent spaces side
-by side.
-
-```bash
-pip install -e ".[viz]"
-python recipes/demo_manifold.py --epochs 40 --out manifold.png
-```
-
-Compare methods on the toy world in one command: train each `--preset`, probe the latents, plan with
-CEM, and print a table across seeds:
+Compare methods on the toy world in one command: train each `--preset`, plan with CEM, and print a
+table across seeds:
 
 ```bash
 python recipes/toy_benchmark.py --out runs/toy_bench --methods lewm,lpwm,vicreg --seeds 0,1,2
@@ -103,13 +95,12 @@ command: [CleanJepa/results](https://huggingface.co/datasets/CleanJepa/results/t
 
 ### Your own data
 
-Train on any data in the LeWM HDF5 format (for example
-[`quentinll/lewm-pusht`](https://huggingface.co/datasets/quentinll/lewm-pusht)), then probe what the
-latents encode:
+Train on any HDF5 file in the LeWM layout, local or on the Hub. For example PushT from
+[`quentinll/lewm-pusht`](https://huggingface.co/datasets/quentinll/lewm-pusht), which is stored
+zstd-compressed (`pusht_expert_train.h5.zst`; decompress it with `zstd -d` first):
 
 ```bash
 python recipes/train_wm.py --data pusht_expert_train.h5 --amp bf16 --save-dir runs/pusht
-python recipes/probe_wm.py --ckpt runs/pusht/epoch_10.pt --data pusht_expert_train.h5 --targets proprio
 ```
 
 ## World model's first exam

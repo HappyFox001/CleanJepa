@@ -129,9 +129,9 @@ def test_public_api_exports_resolve():
     assert len(set(cleanjepa.__all__)) == len(cleanjepa.__all__)
     assert all(hasattr(cleanjepa, name) for name in cleanjepa.__all__)
     expected = {
-        "ridge_probe", "surprise_scores", "roc_auc", "latent_diagnostics", "effective_rank", "rollout_mse",
+        "latent_diagnostics", "effective_rank", "rollout_mse",
         "make_result", "write_result", "load_results", "summarize", "build_world_model", "load_world_model",
-        "HDF5TrajectoryDataset", "ToyTrajectoryDataset", "split_episodes", "eval_mode",
+        "HDF5TrajectoryDataset", "resolve_data", "split_episodes", "Grid9World", "eval_mode",
     }  # fmt: skip
     assert expected <= set(cleanjepa.__all__)
 

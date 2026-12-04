@@ -1,9 +1,8 @@
 """Closed-loop planning in the Grid9 worlds (`cleanjepa.worlds.grid9`, levels L0-L5).
 
-Train on a Grid9 dataset from the Hugging Face Hub, then plan in the matching world:
+Train on a Grid9 dataset from the Hugging Face Hub (downloaded by --data), then plan in the matching world:
 
-  hf download CleanJepa/grid9-l1-maze grid_l1.h5 --repo-type dataset --local-dir data/grid9
-  python recipes/train_wm.py --preset lewm --data data/grid9/grid_l1.h5 --frameskip 1 --amp bf16 \
+  python recipes/train_wm.py --preset lewm --data CleanJepa/grid9-l1-maze/grid_l1.h5 --frameskip 1 --amp bf16 \
       --save-dir runs/grid9_l1
   python recipes/eval_grid9.py --ckpt runs/grid9_l1/epoch_10.pt --level l1 --out runs/grid9_l1/plan.json
 
@@ -203,7 +202,7 @@ def main() -> None:
         torch.manual_seed(args.seed)
         model, cfg, action_stats = load_world_model(args.ckpt, device)
         action_dim = model.action_encoder.net[0].in_features
-        if cfg.get("synthetic") or action_stats is None:
+        if action_stats is None:
             raise SystemExit("The checkpoint has no action_stats; train it on a Grid9 HDF5 dataset.")
         if cfg.get("frameskip") != 1 or action_dim != 2:
             raise SystemExit(f"Need a --frameskip 1 checkpoint with 2-D actions, got frameskip={cfg.get('frameskip')} "

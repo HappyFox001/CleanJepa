@@ -5,7 +5,7 @@ and every metric is reported as mean +/- 95% confidence half-width with the numb
 A single seed is shown without an interval: one run says nothing about the spread.
 
 Example:
-  python recipes/summarize_results.py results/*.json --group config.model.reg --metrics probe_r2_mean,surprise_auc
+  python recipes/summarize_results.py results/*.json --group config.model.reg --metrics success_rate,random/success_rate
 """
 
 from __future__ import annotations

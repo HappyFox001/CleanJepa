@@ -109,7 +109,7 @@ def load_world_model(
 
     Returns:
         (model in eval mode, training args with resolved image sizes, action_stats). `action_stats`
-        holds the `mean` and `std` (A_raw,) used to normalize training actions, or None for synthetic
+        holds the `mean` and `std` (A_raw,) used to normalize training actions, or None for runs of the removed --synthetic flag
         runs and older checkpoints.
     """
     payload = torch.load(path, map_location=device)

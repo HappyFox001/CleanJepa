@@ -22,17 +22,11 @@ Issues = "https://github.com/HappyFox001/CleanJepa/issues"
 wm = [
     "h5py>=3.10",
     "hdf5plugin>=4.4",
+    "huggingface_hub>=0.34",  # `--data <owner>/<repo>/<file>` downloads from the Hugging Face Hub
     "numpy>=1.24",
-]
-hub = [
-    "huggingface_hub>=0.34",  # `hf download` for datasets on the Hugging Face Hub
 ]
 logging = [
     "wandb>=0.16",
-]
-viz = [
-    "matplotlib>=3.8",
-    "numpy>=1.24",
 ]
 dev = [
     "pytest>=8.0",

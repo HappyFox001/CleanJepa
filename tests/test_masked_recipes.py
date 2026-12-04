@@ -7,14 +7,20 @@ import types
 
 import pytest
 import torch
-from helpers import _load_recipe
+from helpers import _load_recipe, _toy_args, _toy_data
 
 from cleanjepa import make_adamw
 
 
+def _masked_data(directory, recipe):
+    """Toy-world data for the I-JEPA (frames) and V-JEPA (clips, one environment step apart) recipes."""
+    data = ["--data", _toy_data(directory, episodes=64, steps=8)]  # 8 frames: V-JEPA's default clip.
+    return data if recipe == "train_ijepa" else [*data, "--frameskip", "1"]
+
+
 @pytest.mark.parametrize("recipe", ["train_ijepa", "train_vjepa"])
-def test_masked_recipes_reject_oversized_batches(monkeypatch, recipe):
-    monkeypatch.setattr(sys, "argv", [f"{recipe}.py", "--batch-size", "5000"])
+def test_masked_recipes_reject_oversized_batches(monkeypatch, tmp_path, recipe):
+    monkeypatch.setattr(sys, "argv", [f"{recipe}.py", *_masked_data(tmp_path, recipe), "--batch-size", "5000"])
     with pytest.raises(SystemExit, match="larger than the dataset"):
         _load_recipe(recipe).main()
 
@@ -106,8 +112,10 @@ def test_masked_recipes_schedules_and_exact_resume(monkeypatch, tmp_path, recipe
         tiny += ["--num-frames", "4", "--img-size", "28", "--patch-size", "7"]
     name = "ijepa" if recipe == "train_ijepa" else "vjepa"
 
+    data = _masked_data(tmp_path, recipe)
+
     def run(*extra):
-        monkeypatch.setattr(sys, "argv", [f"{recipe}.py", *tiny, "--epochs", "2", *extra])
+        monkeypatch.setattr(sys, "argv", [f"{recipe}.py", *data, *tiny, "--epochs", "2", *extra])
         _load_recipe(recipe).main()
 
     run("--save-dir", str(tmp_path / "full"))
@@ -124,7 +132,7 @@ class _StopTraining(Exception):
 
 
 @pytest.mark.parametrize("recipe", ["train_ijepa", "train_vjepa"])
-def test_masked_recipes_train_online_networks_but_not_the_ema_target(monkeypatch, recipe):
+def test_masked_recipes_train_online_networks_but_not_the_ema_target(monkeypatch, tmp_path, recipe):
     module = _load_recipe(recipe)
     made, checked = {}, []
 
@@ -160,7 +168,7 @@ def test_masked_recipes_train_online_networks_but_not_the_ema_target(monkeypatch
     tiny = ["--embed-dim", "32", "--heads", "4", "--depth", "1", "--pred-depth", "1", "--batch-size", "8"]
     if recipe == "train_vjepa":
         tiny += ["--num-frames", "4", "--img-size", "28", "--patch-size", "7"]
-    monkeypatch.setattr(sys, "argv", [f"{recipe}.py", *tiny, "--epochs", "1"])
+    monkeypatch.setattr(sys, "argv", [f"{recipe}.py", *_masked_data(tmp_path, recipe), *tiny, "--epochs", "1"])
     with pytest.raises(_StopTraining):
         module.main()
     (online_has_grad, target_grads), = checked
@@ -175,20 +183,21 @@ def test_masked_recipes_refuse_checkpoints_without_protocol(monkeypatch, tmp_pat
     if recipe == "train_vjepa":
         tiny += ["--num-frames", "4", "--img-size", "28", "--patch-size", "7"]
     name = "ijepa" if recipe == "train_ijepa" else "vjepa"
-    monkeypatch.setattr(sys, "argv", [f"{recipe}.py", *tiny, "--epochs", "1", "--save-dir", str(tmp_path)])
+    data = _masked_data(tmp_path, recipe)
+    monkeypatch.setattr(sys, "argv", [f"{recipe}.py", *data, *tiny, "--epochs", "1", "--save-dir", str(tmp_path)])
     _load_recipe(recipe).main()
     path = tmp_path / f"{name}_epoch_01.pt"
     ckpt = torch.load(path, map_location="cpu")
     assert ckpt["args"]["protocol"] == "official-v1"
     del ckpt["args"]["protocol"]
     torch.save(ckpt, path)
-    monkeypatch.setattr(sys, "argv", [f"{recipe}.py", *tiny, "--epochs", "1", "--resume", str(path)])  # Only the protocol differs.
+    monkeypatch.setattr(sys, "argv", [f"{recipe}.py", *data, *tiny, "--epochs", "1", "--resume", str(path)])  # Only the protocol differs.
     with pytest.raises(SystemExit, match="protocol mismatch"):
         _load_recipe(recipe).main()
 
 
 TINY_AC_ARGS = [
-    "--synthetic", "--enc-dim", "16", "--enc-depth", "1", "--enc-heads", "2", "--pred-dim", "24",
+    "--img-size", "16", "--patch-size", "4", "--enc-dim", "16", "--enc-depth", "1", "--enc-heads", "2", "--pred-dim", "24",
     "--pred-depth", "1", "--pred-heads", "2", "--batch-size", "32", "--val-batches", "1", "--log-every", "4",
 ]  # fmt: skip
 
@@ -221,8 +230,10 @@ def test_vjepa2_ac_losses_and_schedule_known_answers():
 def test_vjepa2_ac_recipe_trains_resumes_exactly_and_plans(tmp_path):
     ac = _load_recipe("train_vjepa2_ac")
 
+    data = _toy_args(tmp_path)
+
     def run(*extra):
-        ac.main([*TINY_AC_ARGS, "--epochs", "2", *extra])
+        ac.main([*data, *TINY_AC_ARGS, "--epochs", "2", *extra])
 
     run("--save-dir", str(tmp_path / "full"), "--plan-episodes", "4", "--plan-samples", "8", "--plan-iters", "2")
     run("--save-dir", str(tmp_path / "resumed"), "--resume", str(tmp_path / "full" / "epoch_01.pt"))
@@ -242,18 +253,19 @@ def test_vjepa2_ac_recipe_trains_resumes_exactly_and_plans(tmp_path):
     with pytest.raises(SystemExit, match="mismatch"):
         run("--lr", "1e-3", "--resume", str(tmp_path / "full" / "epoch_01.pt"))
     with pytest.raises(SystemExit, match="auto-steps"):
-        ac.main([*TINY_AC_ARGS, "--num-frames", "2", "--auto-steps", "2"])
+        ac.main([*data, *TINY_AC_ARGS, "--num-frames", "2", "--auto-steps", "2"])
 
 
 def test_vjepa2_ac_recipe_loads_a_train_vjepa_encoder(monkeypatch, tmp_path):
     vjepa_args = ["--epochs", "1", "--batch-size", "8", "--num-frames", "4", "--img-size", "16", "--patch-size", "4",
                   "--embed-dim", "16", "--heads", "2", "--depth", "1", "--pred-depth", "1", "--save-dir", str(tmp_path / "vjepa")]  # fmt: skip
-    monkeypatch.setattr(sys, "argv", ["train_vjepa.py", *vjepa_args])
+    data = _toy_args(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["train_vjepa.py", *data, *vjepa_args])
     _load_recipe("train_vjepa").main()
     enc_ckpt = tmp_path / "vjepa" / "vjepa_epoch_01.pt"
 
     ac = _load_recipe("train_vjepa2_ac")
-    ac.main([*TINY_AC_ARGS, "--epochs", "1", "--encoder-ckpt", str(enc_ckpt), "--save-dir", str(tmp_path / "ac")])
+    ac.main([*data, *TINY_AC_ARGS, "--epochs", "1", "--encoder-ckpt", str(enc_ckpt), "--save-dir", str(tmp_path / "ac")])
     saved = torch.load(tmp_path / "ac" / "epoch_01.pt", map_location="cpu")
     target = torch.load(enc_ckpt, map_location="cpu")["target"]
     assert torch.equal(saved["model"]["encoder.blocks.0.qkv.weight"], target["blocks.0.qkv.weight"])
@@ -282,7 +294,7 @@ def test_vjepa2_ac_validate_averages_over_clips_not_batches(batch_size):
     ac = _load_recipe("train_vjepa2_ac")
     clips = [{"pixels": torch.full((4, 1, 1, 1), float(i == 64)), "action": torch.zeros(4, 2)} for i in range(65)]
     loader = torch.utils.data.DataLoader(clips, batch_size=batch_size)
-    args = types.SimpleNamespace(val_batches=10, synthetic=False, encoder="vjepa", auto_steps=2, loss_exp=1.0)
+    args = types.SimpleNamespace(val_batches=10, encoder="vjepa", auto_steps=2, loss_exp=1.0)
     val = ac.validate(_MarkerCopyTokens(), loader, args, torch.device("cpu"), (False, torch.bfloat16))
     # One clip of 65 has |error| m = 1 per teacher-forced or copied frame, and 1 and 2 over a
     # two-step rollout from frame 0; batches of 64 + 1 used to average to 0.5.

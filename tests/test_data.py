@@ -205,3 +205,30 @@ def test_grid9_start_states_and_shortest_paths():
 
     action = torch.tensor([[0.1, 0.2], [-0.5, 0.3], [0.5, 0.5], [0.2, -0.9], [0.0, 0.3], [0.0, -0.24]])
     assert to_discrete(action).tolist() == [0, 1, 2, 3, 4, 0]
+
+
+def test_resolve_data_reads_local_files_and_downloads_hub_files(monkeypatch, tmp_path):
+    from cleanjepa.data import resolve_data
+
+    local = tmp_path / "local.h5"
+    local.write_bytes(b"x")
+    assert resolve_data(str(local)) == (str(local), None)  # An existing file never touches the network.
+    for bad in ("missing.h5", "owner/repo", "owner//file.h5"):
+        with pytest.raises(SystemExit, match="neither an existing file"):
+            resolve_data(bad)
+
+    huggingface_hub = pytest.importorskip("huggingface_hub")
+    calls = []
+
+    def fake_download(repo_id, filename, repo_type=None, **kwargs):
+        calls.append((repo_id, filename, repo_type))
+        return f"/cache/datasets--{repo_id.replace('/', '--')}/snapshots/0123abc/{filename}"
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake_download)
+    path, source = resolve_data("CleanJepa/grid9-l1-maze/grid_l1.h5")
+    assert path.endswith("/snapshots/0123abc/grid_l1.h5")
+    assert source == {"repo_id": "CleanJepa/grid9-l1-maze", "filename": "grid_l1.h5", "revision": "0123abc"}
+    # A file in a subfolder of the repository: the commit is still the snapshot directory.
+    _, source = resolve_data("owner/repo/train/part0.h5")
+    assert source == {"repo_id": "owner/repo", "filename": "train/part0.h5", "revision": "0123abc"}
+    assert calls == [("CleanJepa/grid9-l1-maze", "grid_l1.h5", "dataset"), ("owner/repo", "train/part0.h5", "dataset")]

@@ -12,11 +12,14 @@ Multi-GPU example (4 GPUs, global batch 128):
   torchrun --nproc_per_node 4 recipes/train_wm.py --data /path/to/pusht_c1.h5 --batch-size 128 --save-dir runs/pusht_ddp
 
 Presets name paper settings and compose left to right; explicit flags override them:
-  python recipes/train_wm.py --data data/toy/toy.h5 --preset toy,lpwm --epochs 30 --save-dir runs/toy_lpwm
+  python recipes/train_wm.py --data CleanJepa/toy-square/toy.h5 --preset toy,lpwm --epochs 30 --save-dir runs/toy_lpwm
+
+--data is a local HDF5 file or <owner>/<repo>/<file> of a Hugging Face dataset, downloaded on first use
+(`cleanjepa.data.resolve_data`).
 
 Examples:
-  # Instant smoke test on the toy square world (cleanjepa.data.toy), generated in memory
-  python recipes/train_wm.py --synthetic --epochs 2
+  # Quick run on the toy square world (a 26 MB download)
+  python recipes/train_wm.py --data CleanJepa/toy-square/toy.h5 --preset toy --epochs 2
 
   # Original LeWM (CLS + direct + SIGReg) with bf16 AMP and checkpointing
   python recipes/train_wm.py --data /path/to/pusht_c1.h5 --rep cls --head direct --reg sigreg --amp bf16 --save-dir runs/pusht_lewm
@@ -65,7 +68,7 @@ from cleanjepa import (
     run_metadata,
 )
 from cleanjepa.checkpoint import check_format, save_world_model
-from cleanjepa.data import HDF5TrajectoryDataset, ToyTrajectoryDataset, split_episodes
+from cleanjepa.data import HDF5TrajectoryDataset, resolve_data, split_episodes
 from cleanjepa.training import (
     append_jsonl,
     prepare_save_dir,
@@ -125,11 +128,10 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Train a composable JEPA World Model.")
     p.add_argument("--preset", type=str, default=None, help=f"Comma-separated flag presets: {', '.join(PRESETS)}.")
     # Data
-    source = p.add_mutually_exclusive_group(required=True)
-    source.add_argument("--data", type=str, default=None, help="Path to HDF5 trajectory file (e.g. pusht_c1.h5).")
-    source.add_argument("--synthetic", action="store_true", help="Use the toy square world, generated in memory.")
-    p.add_argument("--img-size", type=int, default=None, help="Default: 224, or 16 with --synthetic.")
-    p.add_argument("--patch-size", type=int, default=None, help="Default: 14, or 4 with --synthetic.")
+    p.add_argument("--data", type=str, required=True,
+                   help="HDF5 trajectory file: a local path or <owner>/<repo>/<file> of a Hugging Face dataset.")
+    p.add_argument("--img-size", type=int, default=224)
+    p.add_argument("--patch-size", type=int, default=14)
     p.add_argument("--history-size", type=int, default=3)
     p.add_argument("--frameskip", type=int, default=5)
     p.add_argument("--val-fraction", type=float, default=0.1, help="Share of episodes held out for validation (0 = none).")
@@ -185,10 +187,6 @@ def parse_args() -> argparse.Namespace:
         args = p.parse_args()
 
     # Resolve defaults here so that checkpoints record the values that were actually used.
-    if args.img_size is None:
-        args.img_size = 16 if args.synthetic else 224
-    if args.patch_size is None:
-        args.patch_size = 4 if args.synthetic else 14
     if args.reg_weight is None:
         args.reg_weight = DEFAULT_REG_WEIGHT[args.reg]
     return args
@@ -255,13 +253,11 @@ def validate(
     img_size: int,
     device: torch.device,
     amp: tuple[bool, torch.dtype],
-    raw_float: bool = False,
 ) -> dict[str, float]:
     """Mean one-step prediction loss and open-loop rollout MSE on held-out episodes.
 
     Metrics are means over the windows in the first `max_batches` batches. Each batch mean is
     weighted by its window count, so a short last batch counts as few windows, not as a full batch.
-    `raw_float` marks float pixels in [0, 1] (the toy world) that still need ImageNet normalization.
     """
     totals: dict[str, float] = {}
     batches = windows = 0
@@ -270,7 +266,7 @@ def validate(
             if batches >= max_batches:
                 break
             pixels = batch["pixels"].to(device, non_blocking=True)
-            if pixels.dtype == torch.uint8 or raw_float:
+            if pixels.dtype == torch.uint8:
                 pixels = gpu_normalize_pixels(pixels, img_size=img_size)
             actions = batch["action"].to(device, non_blocking=True)
             with torch.amp.autocast(device_type=device.type, dtype=amp[1], enabled=amp[0]):
@@ -298,11 +294,6 @@ def check_resume(
         key, saved, current = mismatches[0]
         raise SystemExit(f"--resume mismatch: checkpoint has {key}={saved!r}, but this run has {key}={current!r}.")
 
-    if args.synthetic and "format" not in ckpt:
-        # Synthetic runs saved before checkpoints had a format version used another moving-square dataset.
-        raise SystemExit("--resume mismatch: this synthetic checkpoint predates the toy world that --synthetic now uses.")
-    if args.synthetic and ckpt.get("pixel_norm") != "imagenet":
-        raise SystemExit("--resume mismatch: this synthetic checkpoint trained on unnormalized pixels; --synthetic now normalizes them.")
     saved_steps = ckpt.get("steps_per_epoch", steps_per_epoch)
     if saved_steps != steps_per_epoch:
         raise SystemExit(f"--resume mismatch: checkpoint has {saved_steps} steps per epoch, this run has {steps_per_epoch}.")
@@ -331,38 +322,26 @@ def main() -> None:
 
     img_size, patch_size = args.img_size, args.patch_size
     val_dataset = None
-    if args.synthetic:
-        # Toy-world episodes of history_size + 1 frames: float pixels in [0, 1], ImageNet-normalized
-        # in the loop like the HDF5 frames (so --synthetic matches the toy world exported to HDF5),
-        # and raw actions in [-1, 1]. --frameskip is unused.
-        toy = {"episode_len": args.history_size + 1, "size": img_size}
-        dataset = ToyTrajectoryDataset(num_episodes=256, seed=args.seed, **toy)
-        if args.val_fraction > 0:
-            # A separately seeded set of episodes stands in for held-out episodes.
-            val_dataset = ToyTrajectoryDataset(num_episodes=64, seed=args.val_split_seed + 1_000_003, **toy)
-        action_dim = 2
-        action_stats = None  # Synthetic actions are not normalized.
-    else:
-        hdf5 = {
-            "num_steps": args.history_size + 1, "frameskip": args.frameskip, "img_size": img_size,
-            "return_uint8": device.type == "cuda",
-        }  # fmt: skip
-        dataset = HDF5TrajectoryDataset(args.data, **hdf5)
-        if args.val_fraction > 0:
-            train_eps, val_eps = split_episodes(dataset.all_episodes, args.val_fraction, args.val_split_seed)
-            dataset = HDF5TrajectoryDataset(args.data, episodes=train_eps, **hdf5)
-            val_dataset = HDF5TrajectoryDataset(args.data, episodes=val_eps, **hdf5)
-        action_dim = dataset.action_dim
-        # Planners output normalized actions; evaluation needs these (A_raw,) stats to undo that.
-        action_stats = {"mean": dataset.act_mean, "std": dataset.act_std}
-    data_fingerprint = None if args.synthetic else file_fingerprint(args.data)
-    provenance = {**run_metadata(), "world_size": world_size}
+    data_path, data_source = resolve_data(args.data)
+    hdf5 = {
+        "num_steps": args.history_size + 1, "frameskip": args.frameskip, "img_size": img_size,
+        "return_uint8": device.type == "cuda",
+    }  # fmt: skip
+    dataset = HDF5TrajectoryDataset(data_path, **hdf5)
+    if args.val_fraction > 0:
+        train_eps, val_eps = split_episodes(dataset.all_episodes, args.val_fraction, args.val_split_seed)
+        dataset = HDF5TrajectoryDataset(data_path, episodes=train_eps, **hdf5)
+        val_dataset = HDF5TrajectoryDataset(data_path, episodes=val_eps, **hdf5)
+    action_dim = dataset.action_dim
+    # Planners output normalized actions; evaluation needs these (A_raw,) stats to undo that.
+    action_stats = {"mean": dataset.act_mean, "std": dataset.act_std}
+    data_fingerprint = file_fingerprint(data_path)
+    provenance = {**run_metadata(), "world_size": world_size, "data_source": data_source}
 
-    num_workers = 0 if args.synthetic else args.num_workers
     # Shuffling and worker seeding get their own generators so that neither depends on how much
     # global randomness (dropout, SIGReg projections) was used before. See the per-epoch seeding below.
     shuffle_rng = torch.Generator()
-    loader = make_train_loader(dataset, rank_batch, rank, world_size, shuffle_rng, num_workers, device.type == "cuda")
+    loader = make_train_loader(dataset, rank_batch, rank, world_size, shuffle_rng, args.num_workers, device.type == "cuda")
     sampler = loader.sampler
     if main_rank and loader.batch_size < rank_batch:
         print(
@@ -374,7 +353,7 @@ def main() -> None:
     if val_dataset is not None:
         val_loader = DataLoader(
             val_dataset, batch_size=min(args.batch_size, len(val_dataset)), shuffle=False, drop_last=False,
-            num_workers=num_workers, pin_memory=(device.type == "cuda"),
+            num_workers=args.num_workers, pin_memory=(device.type == "cuda"),
         )  # fmt: skip
 
     if args.encoder == "dinov2":
@@ -501,9 +480,8 @@ def main() -> None:
 
         for step, batch in enumerate(loader, start=1):
             pixels = batch["pixels"].to(device, non_blocking=True)
-            if pixels.dtype == torch.uint8 or args.synthetic:
-                # HDF5 frames arrive as uint8 on CUDA (normalized here) or already normalized on CPU;
-                # toy-world frames are floats in [0, 1] and get the same normalization here.
+            if pixels.dtype == torch.uint8:
+                # HDF5 frames arrive as uint8 on CUDA (normalized here) or already normalized on CPU.
                 pixels = gpu_normalize_pixels(pixels, img_size=img_size)
             actions = batch["action"].to(device, non_blocking=True)
             last_pixels, last_actions = pixels, actions
@@ -580,7 +558,7 @@ def main() -> None:
             if wandb_run is not None:
                 wandb_run.log(epoch_record, step=global_step)
         if main_rank and val_loader is not None:
-            val = validate(model, val_loader, args.val_batches, args.history_size, img_size, device, (use_amp, amp_dtype), args.synthetic)
+            val = validate(model, val_loader, args.val_batches, args.history_size, img_size, device, (use_amp, amp_dtype))
             roll_str += " | " + " ".join(f"{k}={v:.4f}" for k, v in val.items())
             val_record = {"epoch": epoch, "step": global_step, **{k: round(v, 6) for k, v in val.items()}}
             if metrics_path is not None:

@@ -17,13 +17,14 @@ from helpers import (
     _load_recipe,
     _NormalizedDataset,
     _placeholder_data,
+    _toy_args,
+    _toy_episodes,
     _train,
     _write_square_h5,
 )
 
-from cleanjepa import SIGReg, VICReg, gpu_normalize_pixels, make_adamw
+from cleanjepa import SIGReg, VICReg, file_fingerprint, gpu_normalize_pixels, make_adamw
 from cleanjepa.checkpoint import CHECKPOINT_FORMAT, export_world_model, load_world_model
-from cleanjepa.data import ToyTrajectoryDataset, render
 
 
 def test_train_resume_compiled_and_save_action_stats(monkeypatch, tmp_path):
@@ -94,7 +95,7 @@ def test_resume_refuses_an_inference_only_export(monkeypatch, tmp_path):
 )
 def test_resume_rejects_changed_experiment(monkeypatch, tmp_path, changed):
     train_wm = _load_recipe("train_wm")
-    args = ["--synthetic", "--rep", "patches", "--epochs", "2"]
+    args = [*_toy_args(tmp_path), "--rep", "patches", "--epochs", "2"]
     _train(monkeypatch, train_wm, *args, "--save-dir", str(tmp_path))
     key = changed[0].removeprefix("--").replace("-", "_")
     with pytest.raises(SystemExit, match=f"mismatch.*{key}"):
@@ -103,7 +104,7 @@ def test_resume_rejects_changed_experiment(monkeypatch, tmp_path, changed):
 
 def test_resume_treats_old_sigreg_checkpoints_as_hermite(monkeypatch, tmp_path):
     train_wm = _load_recipe("train_wm")
-    args = ["--synthetic", "--epochs", "2", "--sigreg-quadrature", "hermite"]
+    args = [*_toy_args(tmp_path), "--epochs", "2", "--sigreg-quadrature", "hermite"]
     _train(monkeypatch, train_wm, *args, "--save-dir", str(tmp_path / "old"))
     path = tmp_path / "old" / "epoch_01.pt"
     ckpt = torch.load(path, map_location="cpu")
@@ -114,24 +115,12 @@ def test_resume_treats_old_sigreg_checkpoints_as_hermite(monkeypatch, tmp_path):
     _train(monkeypatch, train_wm, *args, "--resume", str(path), "--save-dir", str(tmp_path / "new"))
     assert (tmp_path / "new" / "epoch_02.pt").exists()
 
-    # Synthetic checkpoints without a format version trained on the older moving-square dataset.
-    del ckpt["format"]
-    torch.save(ckpt, path)
-    with pytest.raises(SystemExit, match="predates the toy world"):
-        _train(monkeypatch, train_wm, *args, "--resume", str(path), "--save-dir", str(tmp_path / "newer"))
-    # Synthetic checkpoints without pixel_norm trained on unnormalized pixels.
-    ckpt["format"] = CHECKPOINT_FORMAT
-    del ckpt["pixel_norm"]
-    torch.save(ckpt, path)
-    with pytest.raises(SystemExit, match="unnormalized pixels"):
-        _train(monkeypatch, train_wm, *args, "--resume", str(path), "--save-dir", str(tmp_path / "newest"))
-
 
 def test_resume_treats_old_vicreg_checkpoints_as_biased(monkeypatch, tmp_path):
     train_wm = _load_recipe("train_wm")
     made = []
     monkeypatch.setattr(train_wm, "VICReg", lambda **kw: made.append(kw) or VICReg(**kw))
-    args = ["--synthetic", "--epochs", "2", "--reg", "vicreg"]
+    args = [*_toy_args(tmp_path), "--epochs", "2", "--reg", "vicreg"]
     _train(monkeypatch, train_wm, *args, "--save-dir", str(tmp_path / "old"))
     assert made == [{"std_correction": 1}]  # The official unbiased variance by default.
     path = tmp_path / "old" / "epoch_01.pt"
@@ -145,43 +134,33 @@ def test_resume_treats_old_vicreg_checkpoints_as_biased(monkeypatch, tmp_path):
     assert made[-1] == {"std_correction": 0} and (tmp_path / "new" / "epoch_02.pt").exists()
 
 
-def test_synthetic_trains_on_the_toy_world(monkeypatch, tmp_path):
+def test_train_wm_records_where_hub_data_came_from(monkeypatch, tmp_path):
+    # --data <owner>/<repo>/<file> is downloaded (here: faked) and its dataset version is recorded.
     train_wm = _load_recipe("train_wm")
-    made = []
+    local = _toy_args(tmp_path)[1]
+    snapshot = tmp_path / "snapshots" / "abc123"
+    snapshot.mkdir(parents=True)
+    (snapshot / "toy.h5").write_bytes(Path(local).read_bytes())
+    calls = []
 
-    class Recorded(ToyTrajectoryDataset):
-        def __init__(self, **kwargs):
-            super().__init__(**kwargs)
-            made.append((kwargs, self))
+    def fake_download(repo_id, filename, repo_type=None, **kwargs):
+        calls.append((repo_id, filename, repo_type))
+        return str(snapshot / filename)
 
-    normalized = []
-
-    def recorded_normalize(pixels, img_size=None):
-        normalized.append((pixels.clone(), img_size))
-        return gpu_normalize_pixels(pixels, img_size=img_size)
-
-    monkeypatch.setattr(train_wm, "ToyTrajectoryDataset", Recorded)
-    monkeypatch.setattr(train_wm, "gpu_normalize_pixels", recorded_normalize)
-    _train(monkeypatch, train_wm, "--synthetic", "--epochs", "1", "--seed", "5", "--save-dir", str(tmp_path))
-    # history_size 3 -> 4-frame episodes at the TINY_TRAIN_ARGS image size; validation is seeded apart.
-    assert [kwargs for kwargs, _ in made] == [
-        {"num_episodes": 256, "seed": 5, "episode_len": 4, "size": 28},
-        {"num_episodes": 64, "seed": 1_000_003, "episode_len": 4, "size": 28},
-    ]
-    train = made[0][1]
-    assert torch.equal(train[7]["pixels"], render(train.pos[7], 28))  # Float frames in [0, 1].
-    # The model sees them ImageNet-normalized, like the toy world exported to HDF5: every training
-    # batch (256 / 8) and every validation batch (64 / 8) goes through gpu_normalize_pixels.
-    assert len(normalized) == 256 // 8 + 64 // 8
-    assert all(px.dtype == torch.float32 and px.min() >= 0 and px.max() <= 1 and size == 28 for px, size in normalized)
-    ckpt = torch.load(tmp_path / "epoch_01.pt", map_location="cpu")
-    assert ckpt["args"]["synthetic"] and ckpt["action_stats"] is None
-    assert ckpt["model"]["action_encoder.net.0.weight"].shape[1] == 2
+    huggingface_hub = pytest.importorskip("huggingface_hub")
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake_download)
+    _train(monkeypatch, train_wm, "--data", "CleanJepa/toy-square/toy.h5", "--frameskip", "1", "--epochs", "1",
+           "--save-dir", str(tmp_path / "run"))  # fmt: skip
+    assert calls == [("CleanJepa/toy-square", "toy.h5", "dataset")]
+    ckpt = torch.load(tmp_path / "run" / "epoch_01.pt", map_location="cpu")
+    assert ckpt["args"]["data"] == "CleanJepa/toy-square/toy.h5"
+    assert ckpt["provenance"]["data_source"] == {"repo_id": "CleanJepa/toy-square", "filename": "toy.h5", "revision": "abc123"}
+    assert ckpt["data_fingerprint"] == file_fingerprint(local)  # The same bytes as the local copy.
 
 
 def test_save_dir_keeps_runs_separate(monkeypatch, tmp_path):
     train_wm = _load_recipe("train_wm")
-    args = ["--synthetic", "--epochs", "2", "--save-dir", str(tmp_path)]
+    args = [*_toy_args(tmp_path), "--epochs", "2", "--save-dir", str(tmp_path)]
     _train(monkeypatch, train_wm, *args)
     metrics = tmp_path / "metrics.jsonl"
     first = [json.loads(line) for line in metrics.read_text().splitlines()]
@@ -195,7 +174,7 @@ def test_save_dir_keeps_runs_separate(monkeypatch, tmp_path):
     assert any("train_rollout_mse_mean" in row for row in resumed)
 
 
-def test_synthetic_keeps_explicit_sizes_and_data_sources_are_exclusive(monkeypatch):
+def test_train_wm_needs_data_and_resolves_image_sizes(monkeypatch):
     train_wm = _load_recipe("train_wm")
 
     def parse(*argv):
@@ -203,16 +182,14 @@ def test_synthetic_keeps_explicit_sizes_and_data_sources_are_exclusive(monkeypat
         args = train_wm.parse_args()
         return args.img_size, args.patch_size
 
-    assert parse("--synthetic") == (16, 4)  # The toy world: 16 px frames, a 4 px square.
-    assert parse("--synthetic", "--img-size", "224", "--patch-size", "14") == (224, 14)
     assert parse("--data", "x.h5") == (224, 14)
-    for argv in (["--synthetic", "--data", "x.h5"], []):
-        with pytest.raises(SystemExit):
-            parse(*argv)
+    assert parse("--data", "x.h5", "--preset", "toy") == (16, 4)  # The toy world: 16 px frames, a 4 px square.
+    with pytest.raises(SystemExit):
+        parse()  # There is no built-in dataset: --data is required.
 
 
 def test_train_without_projector_or_regularizer_restores_in_eval(monkeypatch, tmp_path):
-    args = ["--synthetic", "--rep", "patches", "--no-projector", "--reg", "none", "--epochs", "1"]
+    args = [*_toy_args(tmp_path), "--rep", "patches", "--no-projector", "--reg", "none", "--epochs", "1"]
     _train(monkeypatch, _load_recipe("train_wm"), *args, "--save-dir", str(tmp_path))
     model, _, _ = load_world_model(str(tmp_path / "epoch_01.pt"), torch.device("cpu"))
     assert isinstance(model.projector, torch.nn.Identity)
@@ -291,7 +268,7 @@ def test_dino_wm_commands_keep_raw_patches(monkeypatch):
     readme = (root / "README.md").read_text(encoding="utf-8")
     row = next(x for x in readme.splitlines() if ">DINO-WM</a>" in x)  # Its cell in the methods grid.
     table = re.search(r"<code>(train_wm\.py[^<]*)</code>", row).group(1)
-    for command in (full.split()[1:], ["train_wm.py", *table.split()[1:], "--synthetic"]):
+    for command in (full.split()[1:], ["train_wm.py", *table.split()[1:], "--data", "x.h5"]):
         monkeypatch.setattr(sys, "argv", command)
         args = _load_recipe("train_wm").parse_args()
         assert (args.encoder, args.pool, args.no_projector, args.reg, args.embed_dim) == ("dinov2", 1, True, "none", 384)
@@ -303,7 +280,7 @@ def test_train_wm_ddp_two_cpu_ranks(tmp_path):
     root = Path(__file__).resolve().parents[1]
     env = {**os.environ, "PYTHONPATH": str(root), "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1"}
     cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc_per_node=2",
-           str(root / "recipes" / "train_wm.py"), "--synthetic", *TINY_TRAIN_ARGS, "--batch-size", "16",
+           str(root / "recipes" / "train_wm.py"), *_toy_args(tmp_path), *TINY_TRAIN_ARGS, "--batch-size", "16",
            "--epochs", "2", "--save-dir", str(tmp_path)]  # fmt: skip
     result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600)
     assert result.returncode == 0, result.stderr[-3000:]
@@ -414,12 +391,13 @@ def test_validate_averages_over_windows_not_batches(batch_size):
 
 # Training-logic checks: a few optimizer steps of the real train_wm.py loop on the toy world, read
 # back from metrics.jsonl. Batch 32, so batch-statistic regularizers see enough samples to act.
-LOGIC_ARGS = ["--synthetic", "--batch-size", "32", "--lr", "1e-3", "--log-every", "1"]
+LOGIC_ARGS = ["--batch-size", "32", "--lr", "1e-3", "--log-every", "1"]
 
 
 def _step_rows(monkeypatch, save_dir, *extra, train_wm=None):
-    """Per-step metric rows of a --synthetic train_wm.py run (256 episodes / 32 = 8 steps per epoch)."""
-    _train(monkeypatch, train_wm or _load_recipe("train_wm"), *LOGIC_ARGS, "--save-dir", str(save_dir), *extra)
+    """Per-step metric rows of a train_wm.py run on toy-world data (256 episodes / 32 = 8 steps per epoch)."""
+    data = _toy_args(save_dir)
+    _train(monkeypatch, train_wm or _load_recipe("train_wm"), *data, *LOGIC_ARGS, "--save-dir", str(save_dir), *extra)
     rows = [json.loads(line) for line in (save_dir / "metrics.jsonl").read_text().splitlines()]
     return [row for row in rows if "pred_loss" in row]
 
@@ -514,7 +492,7 @@ def test_train_wm_every_trainable_parameter_gets_gradient(monkeypatch, tmp_path,
     monkeypatch.setattr(train_wm, "JEPAWorldModel", Recorded)
     monkeypatch.setattr(train_wm, "make_adamw", recorded_adamw)
     with pytest.raises(_StopTraining):
-        _train(monkeypatch, train_wm, "--synthetic", "--rep", rep, "--epochs", "1")
+        _train(monkeypatch, train_wm, *_toy_args(tmp_path), "--rep", rep, "--epochs", "1")
     names = [n for n, p in models[0].named_parameters() if p.requires_grad]
     assert len(names) == sum(1 for _ in models[0].parameters())  # The ViT encoder is fully trainable.
     # AdaLN-zero: every predictor block is gated by a zero-initialized modulation, which is also the
@@ -530,11 +508,12 @@ def test_projector_batchnorm_running_stats_lag_early_in_training(monkeypatch, tm
     # projector's BatchNorm running statistics trail the fast-moving batch statistics, so eval-mode
     # embeddings (validation) are much smaller than train-mode ones and the eval-mode prediction loss
     # is lower than the train-mode loss on the same frames. Refreshing the statistics closes the gap.
-    _train(monkeypatch, _load_recipe("train_wm"), "--synthetic", "--lr", "1e-3", "--epochs", "1", "--save-dir", str(tmp_path))
-    model, _, _ = load_world_model(str(tmp_path / "epoch_01.pt"), torch.device("cpu"))
-    toy = ToyTrajectoryDataset(num_episodes=64, seed=7, episode_len=4, size=28)
-    pixels = gpu_normalize_pixels(torch.stack([toy[i]["pixels"] for i in range(64)]), img_size=28)
-    actions = torch.stack([toy[i]["action"] for i in range(64)])
+    data = _toy_args(tmp_path)
+    _train(monkeypatch, _load_recipe("train_wm"), *data, "--lr", "1e-3", "--epochs", "1", "--save-dir", str(tmp_path))
+    model, _, stats = load_world_model(str(tmp_path / "epoch_01.pt"), torch.device("cpu"))
+    _, raw, frames = _toy_episodes(64, 4, 28, seed=7)
+    pixels = gpu_normalize_pixels(frames, img_size=28)
+    actions = (raw - stats["mean"]) / stats["std"]  # Normalized like the training actions.
 
     def evaluate(batch_stats, refresh=False):
         """(pred loss, embedding std) in eval mode, with BatchNorm on batch or running statistics."""

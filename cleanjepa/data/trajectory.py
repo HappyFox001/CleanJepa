@@ -1,6 +1,6 @@
 """HDF5 trajectory dataset for JEPA world models (LeWM format) and episode splits.
 
-The synthetic counterpart is the toy square world in `cleanjepa.data.toy`.
+Files come from `resolve_data` (`cleanjepa.data.hub`): a local path or a dataset on the Hugging Face Hub.
 """
 
 from __future__ import annotations

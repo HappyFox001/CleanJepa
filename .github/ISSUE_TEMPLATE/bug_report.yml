@@ -17,7 +17,7 @@ body:
       label: Minimal reproduction
       description: Command or short Python snippet that reproduces the issue.
       placeholder: |
-        python recipes/train_wm.py --synthetic --epochs 1
+        python recipes/train_wm.py --data CleanJepa/toy-square/toy.h5 --preset toy --epochs 1
     validations:
       required: true
 

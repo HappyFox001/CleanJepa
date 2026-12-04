@@ -1,24 +1,23 @@
-"""One command for the toy-world reference table: data, training, probes, planning, and a summary.
+"""One command for the toy-world reference table: training, planning, and a summary.
 
-For every method preset and seed this runs three plain recipe commands, each writing its own output:
-  1. `train_wm.py --preset toy,<method> --seed <seed>` on one shared toy dataset (`toy_data.py`).
-  2. `probe_wm.py --targets pos`: state probe, prediction probe, and surprise AUC on the checkpoint's
-     held-out episodes, written as a `cleanjepa.result/v1` file.
-  3. `eval_toy.py`: closed-loop planning success, the random-action chance level, and planning
-     latency in the exact toy dynamics, also `cleanjepa.result/v1`.
-Then `summarize_results.py` prints one table per evaluation over this command's runs, grouped by
-preset (and planner, for planning), with mean and 95% confidence interval across seeds.
+For every method preset and seed this runs two plain recipe commands, each writing its own output:
+  1. `train_wm.py --preset toy,<method> --seed <seed>` on the toy dataset (`--data`, by default
+     CleanJepa/toy-square on the Hugging Face Hub, downloaded once to its cache).
+  2. `eval_toy.py`: closed-loop planning success, the random-action chance level, and planning
+     latency in the exact toy dynamics, as a `cleanjepa.result/v1` file.
+Then `summarize_results.py` prints a table over this command's runs, grouped by preset and planner,
+with mean and 95% confidence interval across seeds.
 
 Every stage is an ordinary command (`--dry-run` prints them all), so any cell of the table can be
 re-run alone. A stage whose output already exists is skipped, so an interrupted benchmark resumes
-where it stopped, and a training run resumes from its newest checkpoint. A probe or planning result
+where it stopped, and a training run resumes from its newest checkpoint. A planning result
 is reused only if the same command wrote it (its provenance records the command line); a changed
 request, such as another --planner or --num-eval, runs the stage again and replaces the result.
 Once a run finishes training, its checkpoints before the final one are deleted (`--keep-checkpoints`
 keeps all). Runs execute in parallel, `--jobs-per-gpu` at a time on each GPU in `--gpus`.
 
-The dataset seed is fixed (`--data-seed`) so all methods and training seeds see the same data; the
-training seed also sets the probe and planning seeds. This protocol is CleanJepa's own: the toy world
+All methods and training seeds use the same dataset; the training seed also sets the
+planning seed. This protocol is CleanJepa's own: the toy world
 has no official counterpart.
 
 Example:
@@ -38,24 +37,22 @@ from pathlib import Path
 from queue import Queue
 
 RECIPES = Path(__file__).resolve().parent
-PROBE_METRICS = "probe_r2_mean,pred_probe_r2_mean,surprise_auc"
 PLAN_METRICS = "success_rate,random/success_rate,plan_ms"
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Train, probe, and plan every method on the toy world.")
-    p.add_argument("--out", type=str, required=True, help="Directory for data, runs, results, and tables.")
+    p = argparse.ArgumentParser(description="Train and plan every method on the toy world.")
+    p.add_argument("--out", type=str, required=True, help="Directory for runs, results, and tables.")
     p.add_argument("--methods", type=str, default="lewm,lpwm,vicreg", help="Comma-separated train_wm.py presets.")
     p.add_argument("--seeds", type=str, default="0", help="Comma-separated training seeds.")
     p.add_argument("--epochs", type=int, default=30)
-    p.add_argument("--episodes", type=int, default=2000, help="Toy episodes generated for the shared dataset.")
-    p.add_argument("--data-seed", type=int, default=0)
+    p.add_argument("--data", type=str, default="CleanJepa/toy-square/toy.h5",
+                   help="Toy-world HDF5 file: a local path or <owner>/<repo>/<file> on the Hugging Face Hub.")
     p.add_argument("--planner", choices=["cem", "mppi", "grad"], default="cem")
     p.add_argument("--num-eval", type=int, default=100, help="Planning tasks per run.")
     p.add_argument("--gpus", type=str, default="", help="Comma-separated GPU ids; empty runs on the default device.")
     p.add_argument("--jobs-per-gpu", type=int, default=1)
     p.add_argument("--train-args", type=str, default="", help="Extra train_wm.py flags, e.g. '--amp bf16'.")
-    p.add_argument("--probe-args", type=str, default="", help="Extra probe_wm.py flags.")
     p.add_argument("--plan-args", type=str, default="", help="Extra eval_toy.py flags.")
     p.add_argument("--keep-checkpoints", action="store_true", help="Keep every epoch's checkpoint, not just the last.")
     p.add_argument("--dry-run", action="store_true", help="Print the commands without running them.")
@@ -66,28 +63,20 @@ def split(names: str) -> list[str]:
     return [n.strip() for n in names.split(",") if n.strip()]
 
 
-def data_command(args: argparse.Namespace, data: Path) -> list[str]:
-    return [sys.executable, str(RECIPES / "toy_data.py"), "--out", str(data), "--episodes", str(args.episodes),
-            "--seed", str(args.data_seed), "--no-card"]  # fmt: skip
-
-
-def run_commands(args: argparse.Namespace, data: Path, method: str, seed: int) -> list[tuple[Path, list[str]]]:
+def run_commands(args: argparse.Namespace, method: str, seed: int) -> list[tuple[Path, list[str]]]:
     """The (output, command) stages of one method and seed, in the order they must run."""
     out = Path(args.out)
     run_dir = out / "runs" / f"{method}_s{seed}"
     ckpt = run_dir / f"epoch_{args.epochs:02d}.pt"
-    probe = out / "results" / f"probe_{method}_s{seed}.json"
     plan = out / "results" / f"plan_{method}_s{seed}.json"
     py = sys.executable
     # An interrupted training run continues from its newest checkpoint (exact resume in train_wm.py).
     partial = sorted(run_dir.glob("epoch_*.pt"), key=checkpoint_epoch)
     resume = ["--resume", str(partial[-1])] if partial and not ckpt.exists() else []
     return [
-        (ckpt, [py, str(RECIPES / "train_wm.py"), "--data", str(data), "--preset", f"toy,{method}",
+        (ckpt, [py, str(RECIPES / "train_wm.py"), "--data", args.data, "--preset", f"toy,{method}",
                 "--seed", str(seed), "--epochs", str(args.epochs), "--save-dir", str(run_dir), *resume,
                 *shlex.split(args.train_args)]),
-        (probe, [py, str(RECIPES / "probe_wm.py"), "--ckpt", str(ckpt), "--data", str(data), "--targets", "pos",
-                 "--seed", str(seed), "--out", str(probe), *shlex.split(args.probe_args)]),
         (plan, [py, str(RECIPES / "eval_toy.py"), "--ckpt", str(ckpt), "--planner", args.planner,
                 "--num-eval", str(args.num_eval), "--seed", str(seed), "--out", str(plan),
                 *shlex.split(args.plan_args)]),
@@ -97,15 +86,14 @@ def run_commands(args: argparse.Namespace, data: Path, method: str, seed: int) -
 def summary_commands(
     args: argparse.Namespace, runs: list[tuple[str, int]], existing_only: bool = False
 ) -> list[tuple[Path, list[str]]]:
-    """One table per evaluation over exactly this command's runs, not every file in `results/`.
+    """The planning table over exactly this command's runs, not every file in `results/`.
 
     Results left by earlier commands (other methods, seeds, or planners) would otherwise be
     presented as part of this run. `existing_only` drops the files of runs that failed.
     """
     results = Path(args.out) / "results"
     py, summarize = sys.executable, str(RECIPES / "summarize_results.py")
-    tables = [("probe", "config.model.preset", PROBE_METRICS),
-              ("plan", "config.model.preset,config.planner", PLAN_METRICS)]  # fmt: skip
+    tables = [("plan", "config.model.preset,config.planner", PLAN_METRICS)]
     commands = []
     for kind, group, metrics in tables:
         files = [results / f"{kind}_{method}_s{seed}.json" for method, seed in runs]
@@ -137,7 +125,7 @@ def reusable(output: Path, cmd: list[str]) -> bool:
 
     A result file is reused only if its provenance records this exact command line (`cmd` without
     the interpreter), so a changed planner, --num-eval, or extra flag is never answered by a stale
-    result. Other outputs (dataset, checkpoints) are reused if they exist.
+    result. Other outputs (checkpoints) are reused if they exist.
     """
     if not output.exists():
         return False
@@ -167,16 +155,12 @@ def execute(output: Path, cmd: list[str], log: Path, env: dict[str, str] | None 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     out = Path(args.out)
-    data = out / "data" / "toy.h5"
     runs = [(m, int(s)) for m in split(args.methods) for s in split(args.seeds)]
     if args.dry_run:
-        stages = [(data, data_command(args, data))]
-        stages += [stage for m, s in runs for stage in run_commands(args, data, m, s)]
+        stages = [stage for m, s in runs for stage in run_commands(args, m, s)]
         for _, cmd in stages + summary_commands(args, runs):
             print(shlex.join(cmd))
         return
-
-    execute(data, data_command(args, data), out / "data" / "log.txt")
 
     # One slot per concurrent job; a job takes a slot, pins its GPU, and gives the slot back.
     slots: Queue[str | None] = Queue()
@@ -189,7 +173,7 @@ def main(argv: list[str] | None = None) -> None:
         try:
             env = dict(os.environ) if gpu is None else {**os.environ, "CUDA_VISIBLE_DEVICES": gpu}
             log = out / "runs" / f"{method}_s{seed}" / "log.txt"
-            for output, cmd in run_commands(args, data, method, seed):
+            for output, cmd in run_commands(args, method, seed):
                 execute(output, cmd, log, env)
                 if output.suffix == ".pt" and not args.keep_checkpoints:
                     prune_checkpoints(output)

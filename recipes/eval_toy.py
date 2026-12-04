@@ -1,4 +1,4 @@
-"""Closed-loop planning in the exact toy square world (`cleanjepa.data.toy`).
+"""Closed-loop planning in the exact toy square world (`cleanjepa.worlds.toy`).
 
 Each task pairs a start with a goal that is reachable within `--reach-steps` K actions: the goal is
 uniform over the positions within K * step_size of the start on every axis (clipped to [0, 1]^2),
@@ -32,13 +32,8 @@ This toy task has no official counterpart. The protocol follows LeWM's MPC evalu
 a goal frame, execute, replan) on a world whose dynamics are known exactly. Results use the
 `cleanjepa.result/v1` format.
 
-Full pipeline (small models suit 16x16 frames):
-  python recipes/toy_data.py --out data/toy/toy.h5 --episodes 2000 --seed 0
-  python recipes/train_wm.py --data data/toy/toy.h5 --frameskip 1 --history-size 3 \
-      --img-size 16 --patch-size 4 --embed-dim 64 --enc-depth 4 --enc-heads 4 \
-      --pred-depth 2 --pred-heads 4 --batch-size 128 --lr 3e-4 --epochs 30 --save-dir runs/toy
-  python recipes/probe_wm.py --ckpt runs/toy/epoch_30.pt --data data/toy/toy.h5 --targets pos \
-      --out runs/toy/probe.json
+Full pipeline on the toy dataset from the Hub (`--preset toy` sets the small sizes that suit 16x16 frames):
+  python recipes/train_wm.py --data CleanJepa/toy-square/toy.h5 --preset toy --epochs 30 --save-dir runs/toy
   python recipes/eval_toy.py --ckpt runs/toy/epoch_30.pt --planner cem --out runs/toy/plan.json
 """
 
@@ -52,9 +47,9 @@ import torch
 
 from cleanjepa import gpu_normalize_pixels, pick_device, synchronize
 from cleanjepa.checkpoint import load_world_model
-from cleanjepa.data.toy import IMG_SIZE, STEP_SIZE, render, step
 from cleanjepa.planners import build_planner
 from cleanjepa.results import make_result, write_result
+from cleanjepa.worlds.toy import IMG_SIZE, STEP_SIZE, render, step
 
 Policy = Callable[[torch.Tensor], torch.Tensor]
 
@@ -206,8 +201,8 @@ def main() -> None:
         torch.manual_seed(args.seed)
         model, cfg, action_stats = load_world_model(args.ckpt, device)
         action_dim = model.action_encoder.net[0].in_features
-        if cfg.get("synthetic") or action_stats is None:
-            raise SystemExit("The checkpoint has no action_stats; train it on toy HDF5 data (recipes/toy_data.py).")
+        if action_stats is None:
+            raise SystemExit("The checkpoint has no action_stats; train it on CleanJepa/toy-square/toy.h5.")
         if cfg.get("frameskip") != 1 or action_dim != 2:
             raise SystemExit(f"Need a --frameskip 1 checkpoint with 2-D actions, got frameskip={cfg.get('frameskip')} "
                              f"and action_dim={action_dim}.")  # fmt: skip

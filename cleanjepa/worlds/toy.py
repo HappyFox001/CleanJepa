@@ -13,16 +13,14 @@ the image. In pixel units the square's centre is `square / 2 + (size - square) *
 rounding to whole pixels. Rounding means a frame pins `pos` down to within half a pixel cell,
 `0.5 / (size - square)` per axis (1/24 at the defaults).
 
-The LeWM-style pipeline runs on it end to end (`recipes/toy_data.py`, `recipes/train_wm.py`,
-`recipes/probe_wm.py`, `recipes/eval_toy.py`). It is also
-the synthetic data of `train_wm.py --synthetic`, `demo_manifold.py`, and the I-JEPA and V-JEPA
-recipes without `--data`.
+Its dataset, random-action episodes in the LeWM HDF5 layout, is on the Hugging Face Hub as
+`CleanJepa/toy-square` (`--data CleanJepa/toy-square/toy.h5`); this module is the runtime
+environment that `recipes/eval_toy.py` plans in.
 """
 
 from __future__ import annotations
 
 import torch
-from torch.utils.data import Dataset
 
 STEP_SIZE = 0.15
 IMG_SIZE = 16
@@ -89,61 +87,3 @@ def oracle_action(pos: torch.Tensor, goal: torch.Tensor, step_size: float = STEP
         (..., 2) actions in [-1, 1].
     """
     return ((goal - pos) / step_size).clamp(-1.0, 1.0)
-
-
-def generate_episodes(
-    num_episodes: int, episode_len: int = 16, step_size: float = STEP_SIZE, seed: int = 0
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Random-action episodes, deterministic given the seed.
-
-    Starts are uniform in [0, 1]^2 and actions i.i.d. uniform in [-1, 1]^2. Row t holds the position
-    of frame t and the action from frame t to frame t + 1, so `pos[:, t + 1] = step(pos[:, t],
-    action[:, t])`. The last action of each episode is drawn like the others; its result is simply
-    not recorded.
-
-    Returns:
-        pos (E, T, 2) and action (E, T, 2) float32, with E = num_episodes and T = episode_len.
-    """
-    g = torch.Generator().manual_seed(seed)
-    start = torch.rand(num_episodes, 2, generator=g)
-    action = torch.rand(num_episodes, episode_len, 2, generator=g) * 2.0 - 1.0
-    pos = [start]
-    for t in range(episode_len - 1):
-        pos.append(step(pos[-1], action[:, t], step_size))
-    return torch.stack(pos, dim=1), action
-
-
-class ToyTrajectoryDataset(Dataset):
-    """Random-action episodes of the toy square world, one episode per item.
-
-    Each item is a dict with `pixels` (T, 3, H, W) float in [0, 1] (not ImageNet-normalized),
-    `action` (T, 2) raw actions in [-1, 1], and `pos` (T, 2). `train_wm.py --synthetic` trains on
-    it with ImageNet-normalized pixels (as for the HDF5 export) and raw actions; for normalized
-    actions and planning (`eval_toy.py`), export the episodes to HDF5 with `recipes/toy_data.py`.
-
-    Args:
-        num_episodes: Number of episodes E.
-        episode_len: Frames per episode T.
-        size: Image height and width.
-        step_size: Distance moved per axis by a full action.
-        seed: Seed for starts and actions.
-    """
-
-    def __init__(
-        self,
-        num_episodes: int = 1000,
-        episode_len: int = 16,
-        size: int = IMG_SIZE,
-        step_size: float = STEP_SIZE,
-        seed: int = 0,
-    ):
-        super().__init__()
-        self.size = size
-        self.pos, self.action = generate_episodes(num_episodes, episode_len, step_size, seed)
-
-    def __len__(self) -> int:
-        return self.pos.size(0)
-
-    def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
-        pos = self.pos[idx]
-        return {"pixels": render(pos, self.size), "action": self.action[idx], "pos": pos}

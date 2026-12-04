@@ -61,6 +61,7 @@ import torch
 
 from cleanjepa import file_fingerprint, gpu_normalize_pixels, pick_device, synchronize
 from cleanjepa.checkpoint import load_world_model
+from cleanjepa.data import resolve_data
 from cleanjepa.planners import CEMSolver, build_planner
 from cleanjepa.results import make_result, write_result
 
@@ -93,7 +94,7 @@ EVAL_COLUMNS = ("pixels", "state", "proprio", "action")
 def check_compatible(cfg: dict, action_dim: int, raw_action_dim: int, action_block: int) -> None:
     """Reject checkpoints whose actions cannot drive the chosen environment."""
     if cfg.get("synthetic"):
-        raise SystemExit("This checkpoint was trained on synthetic data, so it cannot be evaluated in an environment.")
+        raise SystemExit("This checkpoint was trained on synthetic data (the removed --synthetic flag), so it cannot be evaluated in an environment.")
     if cfg["frameskip"] != action_block:
         raise SystemExit(f"Checkpoint frameskip={cfg['frameskip']} does not match the environment's action_block={action_block}.")
     if action_dim != raw_action_dim * action_block:
@@ -326,7 +327,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Closed-loop planning evaluation in stable-worldmodel environments.")
     p.add_argument("--ckpt", type=str, required=True, help="Checkpoint saved by recipes/train_wm.py.")
     p.add_argument("--env", choices=list(ENV_PRESETS), required=True)
-    p.add_argument("--data", type=str, required=True, help="HDF5 trajectory file the start and goal states come from.")
+    p.add_argument("--data", type=str, required=True, help="HDF5 file the start and goal states come from: a local path or <owner>/<repo>/<file> on the Hub.")
     p.add_argument("--planner", choices=["cem", "mppi", "grad"], default="cem")
     p.add_argument("--num-eval", type=int, default=50, help="Tasks (= parallel envs).")
     p.add_argument("--goal-offset", type=int, default=None, help="Steps from start to goal (preset: 25).")
@@ -363,10 +364,11 @@ def main() -> None:
     except ImportError as exc:
         raise SystemExit(f"Install the HDF5 extras (`pip install -e '.[wm]'`) to run eval_wm.py ({exc}).") from exc
 
+    data_path, data_source = resolve_data(args.data)
     device = pick_device(args.device)
     model, cfg, action_stats = load_world_model(args.ckpt, device)
 
-    with h5py.File(args.data, "r") as f:
+    with h5py.File(data_path, "r") as f:
         ep_ids = f["episode_idx" if "episode_idx" in f else "ep_idx"][:]
         steps = f["step_idx"][:]
         raw_action_dim = int(f["action"].shape[-1])
@@ -386,7 +388,7 @@ def main() -> None:
         "train_data": cfg.get("data"),
         "tasks": {"rows": rows.tolist(), "episodes": episodes.tolist(), "start_steps": starts.tolist()},
     }  # fmt: skip
-    data = {"path": args.data, "fingerprint": file_fingerprint(args.data)}
+    data = {"path": args.data, "fingerprint": file_fingerprint(data_path), "source": data_source}
     print(f"[CleanJepa Eval] env={args.env} ({args.env_name}) tasks={len(rows)} planner={args.planner} seed={args.seed}")
     print(f"[CleanJepa Eval] model rep={cfg['rep']} head={cfg['head']} reg={cfg['reg']} on {device}")
 
@@ -407,7 +409,7 @@ def main() -> None:
         make_planner(args, model), action_stats["mean"], action_stats["std"], cfg["img_size"],
         args.action_block, args.receding_horizon, device,
     )  # fmt: skip
-    out = run_world(args, HDF5EvalDataset(args.data), policy, episodes, starts)
+    out = run_world(args, HDF5EvalDataset(data_path), policy, episodes, starts)
 
     successes = [bool(s) for s in out["episode_successes"]]
     metrics = {
