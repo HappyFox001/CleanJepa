@@ -7,6 +7,7 @@ CPU-only, so the suite is pinned to the CPU everywhere; GPU paths are checked by
 
 from __future__ import annotations
 
+import functools
 import os
 
 import pytest
@@ -17,7 +18,11 @@ os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
 
 @pytest.fixture(autouse=True)
-def _cpu_only(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Report no accelerator; tests that fake one patch these again on top."""
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False)
+def _no_mps(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Report no MPS, which has no environment switch; tests that fake one patch it again on top.
+
+    The stand-in keeps `__wrapped__`: torch._dynamo reads it from `torch.mps.is_available` when it
+    is first imported, which can happen inside any test.
+    """
+    real = torch.backends.mps.is_available
+    monkeypatch.setattr(torch.backends.mps, "is_available", functools.wraps(real)(lambda: False))
