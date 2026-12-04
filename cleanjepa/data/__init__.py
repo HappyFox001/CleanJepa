@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from cleanjepa.data.grid9 import Grid9World
 from cleanjepa.data.toy import (
     ToyTrajectoryDataset,
     generate_episodes,
@@ -14,7 +13,6 @@ from cleanjepa.data.trajectory import (
 )
 
 __all__ = [
-    "Grid9World",
     "HDF5TrajectoryDataset",
     "ToyTrajectoryDataset",
     "generate_episodes",

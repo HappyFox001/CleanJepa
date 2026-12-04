@@ -103,7 +103,7 @@ def test_hdf5_window_reads_match_per_frame_reads(tmp_path, num_steps, frameskip,
 
 
 def _world(level, agent, **kwargs):
-    from cleanjepa.data.grid9 import Grid9World
+    from cleanjepa.worlds.grid9 import Grid9World
 
     world = Grid9World(level, 1, **kwargs)
     world.agent = torch.tensor([agent])
@@ -118,7 +118,7 @@ def _move(world, action):
 def test_grid9_renders_the_generator_pixels():
     # Hand-computed against the Grid9 dataset generator: background 235, grid lines 210 on every 8th
     # pixel, walls, a 6x6 block inset by one pixel, and a 32-pixel disc for the agent.
-    from cleanjepa.data.grid9 import AGENT_RGB, BLOCK_RGB, DISTRACTOR_RGB, WALL_RGB
+    from cleanjepa.worlds.grid9 import AGENT_RGB, BLOCK_RGB, DISTRACTOR_RGB, WALL_RGB
 
     def count(img, rgb):
         return int((img.permute(1, 2, 0) == torch.tensor(rgb, dtype=torch.uint8)).all(dim=-1).sum())
@@ -176,7 +176,7 @@ def test_grid9_dynamics_known_moves():
 
 
 def test_grid9_distractor_drifts_and_bounces():
-    from cleanjepa.data.grid9 import Grid9World
+    from cleanjepa.worlds.grid9 import Grid9World
 
     world = Grid9World("l2", 64, torch.Generator().manual_seed(0)).reset()
     agent = world.agent.clone()
@@ -189,7 +189,7 @@ def test_grid9_distractor_drifts_and_bounces():
 
 
 def test_grid9_start_states_and_shortest_paths():
-    from cleanjepa.data.grid9 import Grid9World, shortest_paths, to_discrete, walls
+    from cleanjepa.worlds.grid9 import Grid9World, shortest_paths, to_discrete, walls
 
     world = Grid9World("l3", 500, torch.Generator().manual_seed(0)).reset()
     assert world.block.min() >= 1 and world.block.max() <= 7 and not (world.agent == world.block).all(1).any()

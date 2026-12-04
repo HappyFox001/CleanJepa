@@ -497,7 +497,7 @@ def test_export_world_model_refuses_unknown_format(tmp_path):
 
 def _grid9_oracle(level):
     """Greedy shortest-path moves (exact in the deterministic L0 and L1 worlds)."""
-    from cleanjepa.data.grid9 import ACTIONS, shortest_paths
+    from cleanjepa.worlds.grid9 import ACTIONS, shortest_paths
 
     dist = shortest_paths(level)
 
@@ -538,7 +538,7 @@ def test_grid9_push_tasks_move_the_block():
 
 def test_grid9_planner_policy_maps_plans_to_moves():
     """A fixed normalized plan becomes a discrete move, and the history records the executed move."""
-    from cleanjepa.data.grid9 import Grid9World
+    from cleanjepa.worlds.grid9 import Grid9World
 
     eval_grid9 = _load_recipe("eval_grid9")
 

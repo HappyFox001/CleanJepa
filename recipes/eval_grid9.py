@@ -1,4 +1,4 @@
-"""Closed-loop planning in the Grid9 worlds (`cleanjepa.data.grid9`, levels L0-L5).
+"""Closed-loop planning in the Grid9 worlds (`cleanjepa.worlds.grid9`, levels L0-L5).
 
 Train on a Grid9 dataset from the Hugging Face Hub, then plan in the matching world:
 
@@ -44,9 +44,9 @@ import torch
 
 from cleanjepa import gpu_normalize_pixels, pick_device, synchronize
 from cleanjepa.checkpoint import load_world_model
-from cleanjepa.data.grid9 import ACTIONS, LEVELS, Grid9World, to_discrete
 from cleanjepa.planners import build_planner
 from cleanjepa.results import make_result, write_result
+from cleanjepa.worlds.grid9 import ACTIONS, LEVELS, Grid9World, to_discrete
 
 Policy = Callable[[Grid9World], torch.Tensor]  # Worlds -> (B,) discrete moves.
 
