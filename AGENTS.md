@@ -13,8 +13,8 @@ cleanjepa/            # Library: depends only on torch
   models/             # Encoders (ViT, VideoViT, frozen DINOv2), predictors, JEPAWorldModel
   regularizers/       # SIGReg, RDMReg, VICReg, EMA target encoder
   planners/           # CEM, MPPI, gradient planner, build_planner
-  data/               # HDF5 trajectory dataset, toy square world (the synthetic data), Grid9 worlds,
-                      # episode splits
+  data/               # HDF5 trajectory dataset, toy square world (the synthetic data), episode splits
+  worlds/             # Runtime environments with exact dynamics for planning evaluation (Grid9)
   accel.py            # Fast math, determinism, compile, fused AdamW, GPU pixel normalization
   checkpoint.py       # cleanjepa.wm/v1 checkpoints: build_world_model, load_world_model
   distributed.py      # DDP setup and the differentiable all-gather
@@ -115,14 +115,18 @@ PyTorch 2.1 (`test-min-versions`). CI is CPU-only.
 - The repository keeps only these documents: `README.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`,
   `AGENTS.md`, `CLAUDE.md`, `ROADMAP.md`, and `LICENSE`.
 - Do not add a `docs/` folder or other Markdown files: no experiment reports, results write-ups,
-  benchmark figures, design notes, or planning documents. Keep that material outside the repository.
+  benchmark figures (other than the README's Grid9 figure below), design notes, or planning documents.
+  Keep that material outside the repository.
   GitHub configuration under `.github/` (issue and PR templates, `SECURITY.md`) is not affected.
 - Method details, differences from the official code, and usage belong in module and recipe
   docstrings, where they stay next to the code they describe.
 - Keep the README short: what the project is, how to install and run it, the methods table, the
-  planning results table, and a library example. The planning results table is the only place for
-  numbers: one row per environment, one column per method, planning success rate as mean ± 95% CI
-  over seeds, and a link to the raw results it summarizes (see "Results and data").
+  planning results, and a library example. Planning results are the only place for numbers, in two
+  forms, each linking to the raw results it summarizes (see "Results and data"):
+  - the toy world results table: one column per method, success rate as mean ± 95% CI over seeds;
+  - the Grid9 figure `assets/grid9_results.svg` ("World model's first exam"): one panel per level,
+    one bar per method plus random actions. It is drawn from the result files by the plotting script
+    archived with those raw results, never edited by hand, and states its seeds and commit.
 
 ## Comments and docstrings
 

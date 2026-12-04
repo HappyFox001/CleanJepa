@@ -17,6 +17,7 @@
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
+  <a href="#world-models-first-exam">First exam</a> ·
   <a href="#methods">Methods</a> ·
   <a href="#use-it-as-a-library">Library</a> ·
   <a href="https://github.com/HappyFox001/CleanJepa/blob/main/ROADMAP.md">Roadmap</a> ·
@@ -47,19 +48,32 @@ a single file you can read top to bottom.
 
 ```bash
 git clone https://github.com/HappyFox001/CleanJepa.git && cd CleanJepa
-pip install -e .
+pip install -e ".[wm,hub]"
 
-# Train a small LeWM-style world model on synthetic moving squares (no download needed)
+# Download one Grid9 level (14-50 MB), train a LeWM world model on it, and plan with it
+hf download CleanJepa/grid9-l1-maze grid_l1.h5 --repo-type dataset --local-dir data/grid9
+python recipes/train_wm.py --preset lewm --data data/grid9/grid_l1.h5 --frameskip 1 --amp bf16 \
+    --save-dir runs/grid9_l1
+python recipes/eval_grid9.py --ckpt runs/grid9_l1/epoch_10.pt --level l1
+```
+
+`eval_grid9.py` plans towards goal frames in the exact Grid9 world and reports the success rate
+next to random actions on the same tasks. `--device auto` (the default) uses CUDA, then Apple-silicon
+MPS, then the CPU.
+
+### Toy square world
+
+No download needed: train a small LeWM-style world model on synthetic moving squares.
+
+```bash
 python recipes/train_wm.py --synthetic --epochs 2
 ```
 
-Or skip training: download a pretrained toy world model and watch it plan. `--device auto` uses
-CUDA, then Apple-silicon MPS, then the CPU.
+Or skip training: download a pretrained toy world model and watch it plan.
 
 ```bash
-pip install -e ".[wm]"
 hf download CleanJepa/toy-square-wm lpwm/seed0.pt --local-dir models
-python recipes/eval_toy.py --ckpt models/lpwm/seed0.pt --num-eval 10 --device auto
+python recipes/eval_toy.py --ckpt models/lpwm/seed0.pt --num-eval 10
 ```
 
 See what it learns: this trains a model with and without SIGReg and plots their latent spaces side
@@ -70,16 +84,6 @@ pip install -e ".[viz]"
 python recipes/demo_manifold.py --epochs 40 --out manifold.png
 ```
 
-Train on real data, in the LeWM HDF5 format (for example
-[`quentinll/lewm-pusht`](https://huggingface.co/datasets/quentinll/lewm-pusht)), then probe what the
-latents encode:
-
-```bash
-pip install -e ".[wm]"
-python recipes/train_wm.py --data pusht_expert_train.h5 --amp bf16 --save-dir runs/pusht
-python recipes/probe_wm.py --ckpt runs/pusht/epoch_10.pt --data pusht_expert_train.h5 --targets proprio
-```
-
 Compare methods on the toy world in one command: train each `--preset`, probe the latents, plan with
 CEM, and print a table across seeds:
 
@@ -87,29 +91,49 @@ CEM, and print a table across seeds:
 python recipes/toy_benchmark.py --out runs/toy_bench --methods lewm,lpwm,vicreg --seeds 0,1,2
 ```
 
-## Datasets
+### Toy world results
 
-Two small benchmarks train in minutes and plan in worlds whose dynamics are known exactly. Start
-with the toy square world, then move to Grid9: six 9x9 grid worlds, each adding one difficulty to
-the same world (1000 episodes of 60 frames per level, in the LeWM HDF5 layout).
+| Success rate | LpWM | DINO-WM | LeWM | VICReg | Random actions |
+|---|---|---|---|---|---|
+| Toy square world | 0.93 ± 0.06 | 0.92 ± 0.08 | 0.78 ± 0.17 | 0.76 ± 0.04 | 0.22 ± 0.15 |
 
-| Dataset | World | What it tests |
-|---|---|---|
-| [toy-square](https://huggingface.co/datasets/CleanJepa/toy-square) | One white square on black | The whole pipeline, end to end |
-| [grid9-l0-empty](https://huggingface.co/datasets/CleanJepa/grid9-l0-empty) | Empty board | Plain movement |
-| [grid9-l1-maze](https://huggingface.co/datasets/CleanJepa/grid9-l1-maze) | S-maze | Walls that force detours |
-| [grid9-l2-distractor](https://huggingface.co/datasets/CleanJepa/grid9-l2-distractor) | Maze with flicker and a drifting square | Ignoring motion the actions do not cause |
-| [grid9-l3-push](https://huggingface.co/datasets/CleanJepa/grid9-l3-push) | One pushable block | Sparse contact, irreversible corners |
-| [grid9-l4-stochastic](https://huggingface.co/datasets/CleanJepa/grid9-l4-stochastic) | Moves slip half the time | Two-outcome dynamics |
-| [grid9-l5-wind](https://huggingface.co/datasets/CleanJepa/grid9-l5-wind) | Hidden per-episode wind | Partial observability |
+Mean ± 95% CI over 3 seeds. Toy square world: `toy_benchmark.py` (30 epochs per method, CEM on 100 random
+start/goal tasks reachable within 3 actions). Raw results, training logs, and the exact
+command: [CleanJepa/results](https://huggingface.co/datasets/CleanJepa/results/tree/main/toy-square/2026-12-03).
+
+### Your own data
+
+Train on any data in the LeWM HDF5 format (for example
+[`quentinll/lewm-pusht`](https://huggingface.co/datasets/quentinll/lewm-pusht)), then probe what the
+latents encode:
 
 ```bash
-pip install -e ".[wm,hub]"
-hf download CleanJepa/grid9-l1-maze grid_l1.h5 --repo-type dataset --local-dir data/grid9
-python recipes/train_wm.py --preset lewm --data data/grid9/grid_l1.h5 --frameskip 1 --amp bf16 \
-    --save-dir runs/grid9_l1
-python recipes/eval_grid9.py --ckpt runs/grid9_l1/epoch_10.pt --level l1
+python recipes/train_wm.py --data pusht_expert_train.h5 --amp bf16 --save-dir runs/pusht
+python recipes/probe_wm.py --ckpt runs/pusht/epoch_10.pt --data pusht_expert_train.h5 --targets proprio
 ```
+
+## World model's first exam
+
+Grid9 is a first exam for world models: six 9x9 grid worlds, each adding one difficulty to the same
+small world, so a model trains in minutes and a failure points to one cause. The dynamics are known
+exactly, and every level has 1000 episodes of 60 frames on the Hugging Face Hub.
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/HappyFox001/CleanJepa/main/assets/grid9_results.svg" width="100%" alt="Grid9 planning success rate per level: LeWM and random actions" />
+</p>
+
+| Level | Dataset | World | What it tests |
+|---|---|---|---|
+| L0 | [grid9-l0-empty](https://huggingface.co/datasets/CleanJepa/grid9-l0-empty) | Empty board | Plain movement |
+| L1 | [grid9-l1-maze](https://huggingface.co/datasets/CleanJepa/grid9-l1-maze) | S-maze | Walls that force detours |
+| L2 | [grid9-l2-distractor](https://huggingface.co/datasets/CleanJepa/grid9-l2-distractor) | Maze with flicker and a drifting square | Ignoring motion the actions do not cause |
+| L3 | [grid9-l3-push](https://huggingface.co/datasets/CleanJepa/grid9-l3-push) | One pushable block | Sparse contact, irreversible corners |
+| L4 | [grid9-l4-stochastic](https://huggingface.co/datasets/CleanJepa/grid9-l4-stochastic) | Moves slip half the time | Two-outcome dynamics |
+| L5 | [grid9-l5-wind](https://huggingface.co/datasets/CleanJepa/grid9-l5-wind) | Hidden per-episode wind | Partial observability |
+
+Each model trains with `train_wm.py --preset <method> --frameskip 1` (10 epochs) and plans with
+`eval_grid9.py` (CEM MPC on 50 start/goal tasks per level). Raw results, training logs, and the
+exact commands: [CleanJepa/results](https://huggingface.co/datasets/CleanJepa/results/tree/main/grid9/2026-12-04).
 
 ## Methods
 
@@ -133,16 +157,6 @@ python recipes/eval_grid9.py --ckpt runs/grid9_l1/epoch_10.pt --level l1
 
 World models plan with `CEMSolver`, `MPPISolver`, or `GradientPlanner`. Each recipe lists its
 differences from the official code in its docstring.
-
-## Planning results
-
-| Success rate | LpWM | DINO-WM | LeWM | VICReg | Random actions |
-|---|---|---|---|---|---|
-| Toy square world | 0.93 ± 0.06 | 0.92 ± 0.08 | 0.78 ± 0.17 | 0.76 ± 0.04 | 0.22 ± 0.15 |
-
-Mean ± 95% CI over 3 seeds. Toy square world: `toy_benchmark.py` (30 epochs per method, CEM on 100 random
-start/goal tasks reachable within 3 actions). Raw results, training logs, and the exact
-command: [CleanJepa/results](https://huggingface.co/datasets/CleanJepa/results/tree/main/toy-square/2026-12-03).
 
 ## Use it as a library
 
