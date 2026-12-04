@@ -71,6 +71,7 @@ def test_run_metadata_records_the_device_the_run_used(monkeypatch):
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda device=None: "Fake GPU")
+    monkeypatch.setattr(torch.backends.cudnn, "version", lambda: None)  # The real one needs a visible GPU.
     monkeypatch.setattr(provenance.platform, "processor", lambda: "Fake CPU")
     assert provenance.run_metadata()["device"] == "Fake GPU"  # No device given: the current behavior.
     assert provenance.run_metadata(torch.device("cuda"))["device"] == "Fake GPU"
