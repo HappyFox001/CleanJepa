@@ -23,9 +23,9 @@ in [-1, 1]^2 to the dominant axis, or to stay when both components are below 0.2
 The datasets are on the Hugging Face Hub as `CleanJepa/grid9-l0-empty`, `-l1-maze`,
 `-l2-distractor`, `-l3-push`, `-l4-stochastic` and `-l5-wind` (1000 episodes x 60 frames each, in
 the LeWM HDF5 layout), each with the NumPy generator that wrote it. This module implements the same
-worlds in PyTorch, batched, for planning evaluation (`recipes/eval_grid9.py`): `Grid9World.render`
-draws the same pixels as the generator for the same state, but the random draws (slips, wind,
-distractors) come from a torch generator, so it does not replay the datasets' episodes.
+worlds in PyTorch, batched, for planning evaluation (`recipes/eval_plan.py --env grid9-<level>`):
+`Grid9World.render` draws the same pixels as the generator for the same state, but the random draws
+(slips, wind, distractors) come from a torch generator, so it does not replay the datasets' episodes.
 """
 
 from __future__ import annotations
@@ -260,3 +260,31 @@ class Grid9World:
         disc = _circle()[dy.clamp(0, CELL - 1)[:, :, None], dx.clamp(0, CELL - 1)[:, None, :]]  # (B, 72, 72)
         img[inside & disc] = torch.tensor(AGENT_RGB)
         return img.to(torch.uint8).permute(0, 3, 1, 2).contiguous()  # (B, H, W, 3) -> (B, 3, H, W)
+
+
+def sample_tasks(
+    level: str, n: int, walk: int, min_dist: int, generator: torch.Generator, tries: int = 1000
+) -> tuple[Grid9World, Grid9World]:
+    """Start and goal worlds for planning, B = n each.
+
+    Each start is a uniform start state (`Grid9World.reset`); its goal is the state after `walk`
+    uniform non-stay moves under the level's own dynamics. A task whose goal `target()` is less than
+    `min_dist` cells (L1) from the start's is redrawn, start and walk, up to `tries` times (then the
+    last draw is kept).
+    """
+    start = Grid9World(level, n, generator)
+    goal = start.clone()
+    todo = torch.ones(n, dtype=torch.bool)
+    for attempt in range(tries):
+        drawn = Grid9World(level, n, generator).reset()
+        walked = drawn.clone()
+        for _ in range(walk):
+            walked.step(torch.randint(1, 5, (n,), generator=generator))
+        far = (walked.target() - drawn.target()).abs().sum(dim=1) >= min_dist
+        take = todo & (far | (attempt == tries - 1))
+        start.assign(take, drawn)
+        goal.assign(take, walked)
+        todo &= ~take
+        if not todo.any():
+            break
+    return start, goal

@@ -24,7 +24,7 @@ sizes, and learning rates.
   python recipes/train_lewam.py --data /path/to/pusht.h5 --preset gr --save-dir runs/lewam_pusht
   python recipes/train_lewam.py --data CleanJepa/grid9-l1-maze/grid_l1.h5 --preset gr --frameskip 1 \\
       --img-size 72 --patch-size 8 --save-dir runs/lewam_grid9_l1
-  python recipes/eval_grid9.py --ckpt runs/lewam_grid9_l1/epoch_50.pt --level l1 --planner lewam
+  python recipes/eval_plan.py --env grid9-l1 --ckpt runs/lewam_grid9_l1/epoch_50.pt --planner lewam
 
 Remaining differences from the official code:
 

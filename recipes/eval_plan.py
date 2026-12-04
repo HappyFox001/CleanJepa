@@ -1,0 +1,263 @@
+"""Closed-loop goal-reaching evaluation of a world model in any planning world: toy, Grid9, or swm.
+
+One loop for every world (`cleanjepa.worlds.planning`): each task pairs a start state with a goal
+frame; `MPCPolicy` plans `--horizon` model steps from the current frames to the goal frame, executes
+the first `receding_horizon` of them, and replans, for at most `--budget` steps. A task succeeds when
+its world reaches the goal at any step; the episode then stops. Results use the
+`cleanjepa.result/v1` format, with the result kind of the world (`plan_toy`, `plan_grid9`,
+`plan_swm`).
+
+Worlds (`--env`), each with its own task protocol, in its class docstring:
+  toy           `ToyPlanningWorld`: reach a position in the toy square world (exact dynamics).
+  grid9-l0..l5  `Grid9PlanningWorld`: reach a cell in a Grid9 level after a 12-move random walk.
+  pusht, tworoom, reacher, cube
+                `SwmPlanningWorld`: LeWM's evaluation in stable-worldmodel, with start and goal
+                states from `--data` (`cleanjepa.worlds.swm` lists its differences from LeWM's
+                eval.py). swm runs the episodes; it needs `stable-worldmodel[env]`.
+Unset flags take the world's defaults (`WORLD_DEFAULTS`, and `ENV_PRESETS` for swm).
+
+Metrics: `success_rate`; `random/success_rate`, uniform random actions on the same tasks with the
+same dynamics draws (the chance level; toy and Grid9 only); the world's final distance (`final_dist`,
+`final_l1`); and `plan_ms`, the mean wall time of one planner call for all tasks that replan at once.
+Without `--ckpt` only the random baseline runs.
+
+Planners: `cem` (`--topk` elites, the best tenth by default; LeWM's 30 on swm), `mppi`, `grad`
+(JEPAWorldModel only), and `lewam` (LeWAM checkpoints only: `LeWAMPlanner` refines
+`--num-proposals` samples of LeWAM's own policy with `--n-steps` Adam steps). Toy and Grid9 show the
+planner the model's frame history, whose first frames repeat the start frame with the world's rest
+action between copies (`LeWAMPlanner` treats them as padding); swm shows only the newest frame, as
+LeWM's evaluation does.
+
+Toy and Grid9 have no official evaluation code: their protocol follows LeWM's MPC evaluation on
+worlds whose dynamics are known exactly.
+
+Examples:
+  python recipes/train_wm.py --preset lewm --data CleanJepa/grid9-l1-maze/grid_l1.h5 --frameskip 1 --amp bf16 \\
+      --save-dir runs/grid9_l1
+  python recipes/eval_plan.py --env grid9-l1 --ckpt runs/grid9_l1/epoch_10.pt --out runs/grid9_l1/plan.json
+
+  python recipes/eval_plan.py --env toy --ckpt runs/toy/epoch_30.pt --out runs/toy/plan.json
+
+  MUJOCO_GL=egl python recipes/eval_plan.py --env pusht --ckpt runs/pusht_lewm/epoch_10.pt \\
+      --data /path/to/pusht_expert_train.h5 --out runs/pusht_lewm/eval_seed42.json
+"""
+
+from __future__ import annotations
+
+import argparse
+
+import torch
+
+from cleanjepa import file_fingerprint, pick_device
+from cleanjepa.checkpoint import load_world_model
+from cleanjepa.data import resolve_data
+from cleanjepa.models import LeWAM
+from cleanjepa.planners import CEMSolver, LeWAMPlanner, MPCPolicy, build_planner
+from cleanjepa.results import make_result, write_result
+from cleanjepa.worlds import (
+    Grid9PlanningWorld,
+    PlanningWorld,
+    RandomPolicy,
+    SwmPlanningWorld,
+    ToyPlanningWorld,
+)
+from cleanjepa.worlds.grid9 import LEVELS
+from cleanjepa.worlds.swm import ENV_PRESETS
+
+GRID9_ENVS = tuple(f"grid9-{level}" for level in LEVELS)
+ENVS = ("toy", *GRID9_ENVS, *ENV_PRESETS)
+
+# Defaults of the flags left unset, per world family.
+WORLD_DEFAULTS: dict[str, dict] = {
+    "toy": {"num_eval": 100, "num_samples": 300, "n_steps": 30, "seed": 0},
+    "grid9": {"num_eval": 50, "horizon": 8, "budget": 25, "num_samples": 200, "n_steps": 5, "seed": 0},
+    "swm": {"num_eval": 50, "num_samples": 300, "n_steps": 30, "topk": 30, "seed": 42},
+}
+
+
+def family(env: str) -> str:
+    return "toy" if env == "toy" else "grid9" if env in GRID9_ENVS else "swm"
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Closed-loop planning evaluation in toy, Grid9, and swm worlds.")
+    p.add_argument("--env", choices=ENVS, required=True)
+    p.add_argument("--ckpt", type=str, default=None, help="World-model checkpoint; omit to run only the random baseline.")
+    p.add_argument("--planner", choices=["cem", "mppi", "grad", "lewam"], default="cem")
+    p.add_argument("--num-eval", type=int, default=None, help="Number of tasks (toy: 100, otherwise 50).")
+    p.add_argument("--horizon", type=int, default=None, help="Planned model steps (toy: --reach-steps, Grid9: 8, swm: 5).")
+    p.add_argument("--budget", type=int, default=None, help="Executed steps per task (toy: 2 * --reach-steps, Grid9: 25, swm: 50).")
+    p.add_argument("--num-samples", type=int, default=None, help="CEM/MPPI candidates per iteration (Grid9: 200, otherwise 300).")
+    p.add_argument("--n-steps", type=int, default=None, help="Planner iterations per replanning step (Grid9: 5, otherwise 30).")
+    p.add_argument("--topk", type=int, default=None, help="CEM elites (swm: 30, otherwise the best tenth).")
+    p.add_argument("--var-scale", type=float, default=1.0, help="CEM initial std (normalized action units).")
+    p.add_argument("--max-batch", type=int, default=None, help="Candidate rollouts at once (bounds memory).")
+    p.add_argument("--num-proposals", type=int, default=32, help="lewam: policy samples per replanning step.")
+    p.add_argument("--grad-tr", type=float, default=0.0, help="lewam: trust-region weight to the policy sample.")
+    p.add_argument("--seed", type=int, default=None, help="Seeds the tasks and the planner (swm: 42, otherwise 0).")
+    p.add_argument("--device", type=str, default="auto", help="auto (CUDA, then MPS, then CPU), cpu, mps, or cuda.")
+    p.add_argument("--out", type=str, default=None, help="Optional cleanjepa.result/v1 JSON output path.")
+    p.add_argument("--dry-run", action="store_true", help="Run the checks and task selection only (no rollouts).")
+    toy = p.add_argument_group("toy")
+    toy.add_argument("--reach-steps", type=int, default=3, help="K: every goal is reachable within K actions.")
+    toy.add_argument("--threshold", type=float, default=0.1, help="Success distance in position units.")
+    toy.add_argument("--size", type=int, default=16, help="Rendered frame size (resized to the model's).")
+    toy.add_argument("--step-size", type=float, default=0.15)
+    grid9 = p.add_argument_group("grid9")
+    grid9.add_argument("--walk", type=int, default=12, help="Random moves from the start to the goal.")
+    grid9.add_argument("--min-dist", type=int, default=None, help="Least goal distance in cells (default: 4, L3: 2).")
+    swm = p.add_argument_group("swm")
+    swm.add_argument("--data", type=str, default=None, help="HDF5 file the start and goal states come from: a local path or <owner>/<repo>/<file> on the Hub.")
+    swm.add_argument("--goal-offset", type=int, default=None, help="Steps from start to goal (preset: 25).")
+    swm.add_argument("--receding-horizon", type=int, default=None, help="Blocks executed per plan (preset: 5).")
+    swm.add_argument("--action-block", type=int, default=None, help="Env steps per block (preset: 5).")
+    swm.add_argument("--img-size", type=int, default=224, help="Env render size (frames are resized to the model's).")
+    args = p.parse_args(argv)
+
+    kind = family(args.env)
+    defaults = dict(WORLD_DEFAULTS[kind])
+    if kind == "toy":
+        defaults.update(horizon=args.reach_steps, budget=2 * args.reach_steps)
+    if kind == "swm":
+        defaults.update({k: v for k, v in ENV_PRESETS[args.env].items() if k != "env_name"})
+        if args.data is None:
+            p.error(f"--env {args.env} needs --data")
+        if args.ckpt is None:
+            p.error(f"--env {args.env} needs --ckpt (swm worlds have no random baseline)")
+    for key, value in defaults.items():
+        if getattr(args, key, None) is None:
+            setattr(args, key, value)
+    if args.topk is None:
+        args.topk = max(1, args.num_samples // 10)
+    if kind == "swm" and not 1 <= args.receding_horizon <= args.horizon:
+        p.error(f"--receding-horizon={args.receding_horizon} must be in [1, --horizon={args.horizon}]")
+    return args
+
+
+def make_world(args: argparse.Namespace) -> PlanningWorld:
+    kind = family(args.env)
+    if kind == "toy":
+        return ToyPlanningWorld(args.num_eval, args.reach_steps, args.threshold, args.step_size, args.size, args.seed)
+    if kind == "grid9":
+        return Grid9PlanningWorld(args.env.removeprefix("grid9-"), args.num_eval, args.walk, args.min_dist, args.seed)
+    try:
+        import h5py  # noqa: F401
+        import hdf5plugin  # noqa: F401
+        import numpy  # noqa: F401
+    except ImportError as exc:
+        raise SystemExit(f"Install the HDF5 extras (`pip install -e '.[wm]'`) to evaluate in swm ({exc}).") from exc
+    path, source = resolve_data(args.data)
+    try:
+        world = SwmPlanningWorld(args.env, path, args.num_eval, args.goal_offset, args.action_block,
+                                 args.receding_horizon, args.img_size, args.seed)  # fmt: skip
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    world.data = {"path": args.data, "fingerprint": file_fingerprint(path), "source": source}
+    return world
+
+
+def model_action_dim(model: torch.nn.Module) -> int:
+    """Action dimension of one model step: frameskip x raw action dim."""
+    if isinstance(model, LeWAM):
+        return model.frameskip * model.action_raw_dim
+    return model.action_encoder.net[0].in_features
+
+
+def check_compatible(cfg: dict, model: torch.nn.Module, world: PlanningWorld) -> None:
+    """Reject checkpoints whose actions cannot drive the world."""
+    if cfg.get("synthetic"):
+        raise SystemExit("This checkpoint was trained on synthetic data (the removed --synthetic flag), so it cannot be evaluated in an environment.")
+    if cfg.get("frameskip") != world.action_block:
+        raise SystemExit(f"Checkpoint frameskip={cfg.get('frameskip')} does not match the world's action_block={world.action_block}.")
+    action_dim = model_action_dim(model)
+    if action_dim != world.action_dim * world.action_block:
+        raise SystemExit(
+            f"Checkpoint action_dim={action_dim} does not match the world: {world.action_dim} x {world.action_block}."
+        )
+
+
+def make_planner(args: argparse.Namespace, model: torch.nn.Module, cfg: dict, device: torch.device) -> object:
+    lewam = isinstance(model, LeWAM)
+    if args.planner == "lewam" and not lewam:
+        raise SystemExit("--planner lewam needs a train_lewam.py checkpoint.")
+    if args.planner == "grad" and lewam:
+        raise SystemExit("--planner grad differentiates JEPAWorldModel.predict; use lewam, cem, or mppi for LeWAM.")
+    if args.planner == "lewam":
+        flow_rng = torch.Generator(device=device).manual_seed(args.seed)
+        return LeWAMPlanner(model, horizon=args.horizon, num_proposals=args.num_proposals, grad_steps=args.n_steps,
+                            trust_region=args.grad_tr, h_max=cfg["h_max"], generator=flow_rng)  # fmt: skip
+    if args.planner == "cem":
+        return CEMSolver(model, horizon=args.horizon, num_samples=args.num_samples, topk=args.topk,
+                         n_steps=args.n_steps, var_scale=args.var_scale, max_batch=args.max_batch)  # fmt: skip
+    return build_planner(args.planner, model, args.horizon, args.num_samples, args.n_steps, args.max_batch)
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
+    world = make_world(args)
+    config: dict[str, object] = {k: getattr(args, k) for k in (
+        "env", "ckpt", "planner", "num_eval", "horizon", "budget", "num_samples", "n_steps", "topk", "seed",
+    )}  # fmt: skip
+    config.update(world.protocol)
+    if args.planner == "lewam":
+        config.update(num_proposals=args.num_proposals, grad_tr=args.grad_tr)
+
+    device = model = cfg = action_stats = None  # Without --ckpt only the random baseline runs.
+    if args.ckpt is None:
+        config["planner"] = None
+    else:
+        device = pick_device(args.device)
+        model, cfg, action_stats = load_world_model(args.ckpt, device)
+        check_compatible(cfg, model, world)
+        config["model"] = {k: cfg.get(k) for k in (
+            "arch", "preset", "encoder", "rep", "head", "reg", "embed_dim", "history_size", "img_size", "patch_size",
+            "frameskip", "epochs", "seed",
+        )}  # fmt: skip
+        config["train_data"] = cfg.get("data")
+        config["device"] = device.type  # plan_ms depends on it.
+    print(f"[CleanJepa Eval] env={args.env} tasks={world.num_tasks} planner={config['planner']} seed={args.seed}")
+
+    if args.dry_run:
+        result = make_result(f"{world.kind}_preflight", {}, config, world.data, device=device)
+        result.update(status="preflight_only", has_action_stats=action_stats is not None)
+        if args.out:
+            write_result(args.out, result)
+        print("[CleanJepa Eval] dry run done. No rollouts were run; this is not a benchmark result.")
+        return
+
+    metrics: dict[str, float] = {}
+    extra: dict[str, object] = {}
+    if world.random_actions(torch.Generator()) is not None:
+        chance = world.rollout(RandomPolicy(world, torch.Generator().manual_seed(args.seed + 2)), args.budget)
+        metrics["random/success_rate"] = chance["success"].float().mean().item()
+
+    if model is not None:
+        if action_stats is None:
+            raise SystemExit("The checkpoint has no action_stats, so planned actions cannot be mapped to the world's units.")
+        torch.manual_seed(args.seed)
+        policy = MPCPolicy(
+            make_planner(args, model, cfg, device), action_stats["mean"], action_stats["std"], cfg["img_size"], device,
+            history_size=model.history_size if world.use_history else 1, action_block=world.action_block,
+            receding_horizon=world.receding_horizon, rest_action=world.rest_action, goal_steps=world.goal_steps,
+        )  # fmt: skip
+        out = world.rollout(policy, args.budget)
+        metrics["success_rate"] = out["success"].float().mean().item()
+        for k, v in out.items():
+            if k not in ("success", "steps", "env_seeds"):
+                metrics[k] = v.float().mean().item()
+        metrics["plan_ms"] = 1000 * sum(policy.plan_seconds) / max(len(policy.plan_seconds), 1)
+        extra["episode_successes"] = out["success"].tolist()
+        extra["planner_calls"] = len(policy.plan_seconds)
+        if "env_seeds" in out:
+            extra["env_seeds"] = out["env_seeds"].tolist()
+
+    result = make_result(world.kind, metrics, config, world.data, device=device)
+    result.update(extra)
+    for k, v in metrics.items():
+        print(f"{k:28s} {v:.4f}")
+    if args.out:
+        write_result(args.out, result)
+
+
+if __name__ == "__main__":
+    main()

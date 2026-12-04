@@ -15,7 +15,7 @@ rounding to whole pixels. Rounding means a frame pins `pos` down to within half 
 
 Its dataset, random-action episodes in the LeWM HDF5 layout, is on the Hugging Face Hub as
 `CleanJepa/toy-square` (`--data CleanJepa/toy-square/toy.h5`); this module is the runtime
-environment that `recipes/eval_toy.py` plans in.
+environment that `recipes/eval_plan.py --env toy` plans in (`ToyPlanningWorld`).
 """
 
 from __future__ import annotations
@@ -87,3 +87,24 @@ def oracle_action(pos: torch.Tensor, goal: torch.Tensor, step_size: float = STEP
         (..., 2) actions in [-1, 1].
     """
     return ((goal - pos) / step_size).clamp(-1.0, 1.0)
+
+
+def sample_tasks(
+    n: int, reach_steps: int, step_size: float, threshold: float, generator: torch.Generator
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Start and goal positions for planning, each (n, 2).
+
+    The goal is uniform over the positions within `reach_steps * step_size` of the start on every axis
+    (clipped to [0, 1]^2), redrawn while it is within `threshold` of the start, so every goal is
+    reachable within `reach_steps` actions (`oracle_action` reaches it) and none is already reached.
+    """
+    if threshold >= reach_steps * step_size:
+        raise ValueError(f"threshold={threshold} leaves no goal within {reach_steps} steps of size {step_size}")
+    start = torch.rand(n, 2, generator=generator)
+    goal = torch.empty_like(start)
+    todo = torch.ones(n, dtype=torch.bool)
+    while todo.any():
+        offset = (torch.rand(int(todo.sum()), 2, generator=generator) * 2 - 1) * reach_steps * step_size
+        goal[todo] = (start[todo] + offset).clamp(0.0, 1.0)
+        todo = (goal - start).norm(dim=-1) <= threshold
+    return start, goal

@@ -69,7 +69,7 @@ pip install -e ".[wm]"
 
 python recipes/train_wm.py --preset lewm --data CleanJepa/grid9-l1-maze/grid_l1.h5 --frameskip 1 \
     --amp bf16 --save-dir runs/grid9_l1
-python recipes/eval_grid9.py --ckpt runs/grid9_l1/epoch_10.pt --level l1
+python recipes/eval_plan.py --env grid9-l1 --ckpt runs/grid9_l1/epoch_10.pt
 ```
 
 ## Methods

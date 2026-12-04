@@ -50,7 +50,14 @@ from cleanjepa.models import (
 )
 
 # Planners
-from cleanjepa.planners import CEMSolver, GradientPlanner, LeWAMPlanner, MPPISolver, build_planner
+from cleanjepa.planners import (
+    CEMSolver,
+    GradientPlanner,
+    LeWAMPlanner,
+    MPCPolicy,
+    MPPISolver,
+    build_planner,
+)
 
 # Provenance
 from cleanjepa.provenance import file_fingerprint, run_metadata
@@ -111,6 +118,7 @@ __all__ = [
     "CEMSolver",
     "GradientPlanner",
     "LeWAMPlanner",
+    "MPCPolicy",
     "MPPISolver",
     "build_planner",
     # Provenance

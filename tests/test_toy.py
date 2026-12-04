@@ -3,7 +3,6 @@
 import json
 import math
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -11,6 +10,8 @@ import torch
 from helpers import _load_recipe, _toy_episodes, _toy_h5, _train
 
 from cleanjepa.checkpoint import export_world_model
+from cleanjepa.planners import MPCPolicy
+from cleanjepa.worlds import ToyPlanningWorld
 from cleanjepa.worlds.toy import oracle_action, render, step
 
 TOY_MODEL_ARGS = ["--img-size", "16", "--patch-size", "4", "--frameskip", "1"]
@@ -49,10 +50,25 @@ def test_render_draws_one_white_square_at_pos():
     assert render(pos[:6].reshape(2, 3, 2)).shape == (2, 3, 3, 16, 16)
 
 
+class _WorldPolicy:
+    """A policy that reads the world's state through `fn(world) -> (B, A)` raw actions."""
+
+    def __init__(self, world, fn):
+        self.world, self.fn = world, fn
+
+    def set_goal(self, goal_frames):
+        pass
+
+    def act(self, frames, active):
+        return self.fn(self.world)
+
+    def record(self, executed):
+        pass
+
+
 def test_oracle_reaches_reachable_goals_in_the_fewest_steps():
-    eval_toy = _load_recipe("eval_toy")
-    gen = torch.Generator().manual_seed(0)
-    start, goal = eval_toy.sample_tasks(500, 3, 0.15, 0.1, gen)
+    tasks = ToyPlanningWorld(500, reach_steps=3, threshold=0.1, seed=0)
+    start, goal = tasks.start, tasks.goal
     gap = goal - start
     assert gap.abs().amax(dim=-1).max() <= 3 * 0.15 + 1e-6 and gap.norm(dim=-1).min() > 0.1
     assert goal.min() >= 0 and goal.max() <= 1
@@ -63,13 +79,15 @@ def test_oracle_reaches_reachable_goals_in_the_fewest_steps():
     assert torch.allclose(pos, goal, atol=1e-6)
 
     # A tiny threshold makes the episode end only at the goal itself, after ceil(max gap / step) steps.
-    out = eval_toy.run_tasks(lambda p: oracle_action(p, goal), start, goal, budget=3, threshold=1e-5, step_size=0.15)
+    tasks.threshold = 1e-5
+    out = tasks.rollout(_WorldPolicy(tasks, lambda t: oracle_action(t.pos, goal)), budget=3)
     assert out["success"].all() and out["final_dist"].max() < 1e-5
     fewest = torch.ceil(gap.abs().amax(dim=-1) / 0.15 - 1e-5).long()
     assert torch.equal(out["steps"], fewest)
 
     # Doing nothing never succeeds, since every goal starts beyond the threshold.
-    still = eval_toy.run_tasks(torch.zeros_like, start, goal, budget=3, threshold=0.1, step_size=0.15)
+    tasks.threshold = 0.1
+    still = tasks.rollout(_WorldPolicy(tasks, lambda t: torch.zeros(500, 2)), budget=3)
     assert not still["success"].any() and torch.allclose(still["final_dist"], gap.norm(dim=-1))
 
 
@@ -123,33 +141,23 @@ def test_toy_pipeline_train_plan(monkeypatch, tmp_path):
     export_world_model(ckpt, exported)
     assert {"optimizer", "scheduler"} & set(saved) and not {"optimizer", "scheduler"} & set(torch.load(exported))
 
-    eval_toy = _load_recipe("eval_toy")
+    eval_plan = _load_recipe("eval_plan")
     for planner in ("cem", "mppi", "grad"):
         out = tmp_path / f"plan_{planner}.json"
-        argv = ["eval_toy.py", "--ckpt", str(exported), "--planner", planner, "--num-eval", "4", "--num-samples", "8",
-                "--n-steps", "2", "--budget", "3", "--device", "cpu", "--out", str(out)]  # fmt: skip
-        monkeypatch.setattr(sys, "argv", argv)
-        eval_toy.main()
+        eval_plan.main(["--env", "toy", "--ckpt", str(exported), "--planner", planner, "--num-eval", "4", "--num-samples",
+                        "8", "--n-steps", "2", "--budget", "3", "--device", "cpu", "--out", str(out)])  # fmt: skip
         result = json.loads(out.read_text())
         metrics = result["metrics"]
         assert result["schema"] == "cleanjepa.result/v1" and result["kind"] == "plan_toy"
         assert result["config"]["planner"] == planner and result["config"]["model"]["img_size"] == 16
         assert result["config"]["device"] == "cpu"
-        assert set(metrics) == {"success_rate", "random/success_rate", "plan_ms"}
+        assert set(metrics) == {"success_rate", "random/success_rate", "final_dist", "plan_ms"}
         assert metrics["success_rate"] in {0.0, 0.25, 0.5, 0.75, 1.0} and metrics["plan_ms"] > 0
         assert all(math.isfinite(v) for v in metrics.values())
 
 
-def test_planner_policy_maps_normalized_plans_back_to_actions():
+def test_mpc_policy_maps_normalized_plans_back_to_actions():
     """A fixed normalized plan is mapped back to raw actions, clipped, and recorded in the history."""
-    eval_toy = _load_recipe("eval_toy")
-
-    class Model(torch.nn.Module):
-        history_size = 2
-
-        def __init__(self):
-            super().__init__()
-            self.w = torch.nn.Parameter(torch.zeros(()))
 
     class Planner:
         def __init__(self):
@@ -161,10 +169,11 @@ def test_planner_policy_maps_normalized_plans_back_to_actions():
 
     mean, std = torch.tensor([0.1, -0.2]), torch.tensor([2.0, 4.0])
     planner = Planner()
-    goal = torch.tensor([[0.9, 0.9]])
-    policy = eval_toy.PlannerPolicy(Model(), planner, goal, mean, std, img_size=16, size=16)
-    start = torch.tensor([[0.1, 0.1]])
-    out = eval_toy.run_tasks(policy, start, goal, budget=2, threshold=0.01, step_size=0.15)
+    tasks = ToyPlanningWorld(1, threshold=0.01)
+    start, goal = torch.tensor([[0.1, 0.1]]), torch.tensor([[0.9, 0.9]])
+    tasks.start, tasks.goal = start, goal
+    policy = MPCPolicy(planner, mean, std, img_size=16, history_size=2, rest_action=tasks.rest_action)
+    out = tasks.rollout(policy, budget=2)
     raw = (0.5 * std + mean).clamp(-1, 1)  # [1.0 (clipped from 1.1), 1.8 -> 1.0]
     assert torch.allclose(raw, torch.tensor([1.0, 1.0]))
     assert torch.allclose(out["final_dist"], (step(step(start, raw), raw) - goal).norm(dim=-1))

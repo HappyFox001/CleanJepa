@@ -1,5 +1,5 @@
-"""cleanjepa.checkpoint (world-model checkpoint loading), recipes/eval_wm.py (swm planning evaluation), and
-recipes/eval_grid9.py (planning in the Grid9 worlds)."""
+"""cleanjepa.checkpoint (world-model checkpoint loading), the planning worlds and MPC policy, and
+recipes/eval_plan.py (planning evaluation in Grid9 and swm; the toy world is in test_toy.py)."""
 
 import json
 import sys
@@ -19,6 +19,9 @@ from cleanjepa.checkpoint import (
     resolve_config,
     save_world_model,
 )
+from cleanjepa.planners import MPCPolicy
+from cleanjepa.worlds import Grid9PlanningWorld
+from cleanjepa.worlds.swm import STATE_CALLABLES, HDF5EvalDataset, SwmPolicyAdapter, select_starts
 
 TINY_CFG = {
     "embed_dim": 32, "enc_depth": 1, "enc_heads": 4, "history_size": 3, "rep": "cls", "head": "direct",
@@ -95,31 +98,29 @@ def _write_eval_h5(path, lengths=(28, 10), episode_ids=(7, 3), size=8):
 
 def test_select_starts_matches_lewm_sampler():
     np = pytest.importorskip("numpy")
-    eval_wm = _load_recipe("eval_wm")
     # Episode 5 has steps 0..3 (valid starts 0..2 for goal_offset 1), episode 9 steps 0..2 (valid 0..1).
     episodes = np.array([5, 5, 5, 5, 9, 9, 9])
     steps = np.array([0, 1, 2, 3, 0, 1, 2])
     # Valid rows are [0, 1, 2, 4, 5]. LeWM samples from range(len(valid) - 1), so asking for 4 of them
     # returns the first four for every seed and never the last valid row 5.
     for seed in range(5):
-        rows, eps, starts = eval_wm.select_starts(episodes, steps, goal_offset=1, num_eval=4, seed=seed)
+        rows, eps, starts = select_starts(episodes, steps, goal_offset=1, num_eval=4, seed=seed)
         assert rows.tolist() == [0, 1, 2, 4]
         assert eps.tolist() == [5, 5, 5, 9] and starts.tolist() == [0, 1, 2, 0]
 
-    rows, _, _ = eval_wm.select_starts(episodes, steps, goal_offset=1, num_eval=2, seed=42)
+    rows, _, _ = select_starts(episodes, steps, goal_offset=1, num_eval=2, seed=42)
     valid = np.array([0, 1, 2, 4, 5])
     assert rows.tolist() == np.sort(valid[np.random.default_rng(42).choice(4, size=2, replace=False)]).tolist()
-    with pytest.raises(SystemExit, match="Only 4 selectable start states"):
-        eval_wm.select_starts(episodes, steps, goal_offset=1, num_eval=5, seed=0)
+    with pytest.raises(ValueError, match="Only 4 selectable start states"):
+        select_starts(episodes, steps, goal_offset=1, num_eval=5, seed=0)
 
 
 def test_hdf5_eval_dataset_serves_exact_rows(tmp_path):
     h5py = pytest.importorskip("h5py")
     pytest.importorskip("hdf5plugin")
     np = pytest.importorskip("numpy")
-    eval_wm = _load_recipe("eval_wm")
     # Episode 7 occupies rows 0..5, episode 3 rows 6..9.
-    ds = eval_wm.HDF5EvalDataset(_write_eval_h5(tmp_path / "eval.h5", lengths=(6, 4)))
+    ds = HDF5EvalDataset(_write_eval_h5(tmp_path / "eval.h5", lengths=(6, 4)))
     assert ds.column_names == ["pixels", "state", "proprio", "action"]
 
     # world.evaluate asks for steps start .. start + goal_offset of each episode.
@@ -142,7 +143,7 @@ def test_hdf5_eval_dataset_serves_exact_rows(tmp_path):
         f["pixels"] = np.zeros((3, 8, 8, 3), np.uint8)
         f["state"] = np.zeros((3, 7), np.float32)
     with pytest.raises(ValueError, match="contiguous"):
-        eval_wm.HDF5EvalDataset(str(bad))
+        HDF5EvalDataset(str(bad))
 
 
 class _StubPlanner:
@@ -166,16 +167,16 @@ def _fake_env(num_envs, raw_dim):
     )
 
 
-def test_planning_policy_buffers_denormalizes_and_skips_finished_envs():
+def test_mpc_policy_in_swm_buffers_denormalizes_and_skips_finished_envs():
     np = pytest.importorskip("numpy")
-    eval_wm = _load_recipe("eval_wm")
     mean, std = torch.tensor([1.0, 2.0]), torch.tensor([3.0, 4.0])
     planner = _StubPlanner(horizon=3)
     # Blocks of 2 raw 2-D actions; 2 of the 3 planned blocks are kept, so 4 env steps per plan.
-    policy = eval_wm.PlanningPolicy(planner, mean, std, img_size=8, action_block=2, receding_horizon=2)
+    policy = MPCPolicy(planner, mean, std, img_size=8, action_block=2, receding_horizon=2)
+    adapter = SwmPolicyAdapter(policy, action_dim=2)
     with pytest.raises(ValueError, match="3 dims"):
-        policy.set_env(_fake_env(3, 3))
-    policy.set_env(_fake_env(3, 2))
+        adapter.set_env(_fake_env(3, 3))
+    adapter.set_env(_fake_env(3, 2))
 
     pixels = np.zeros((3, 2, 8, 8, 3), np.uint8)
     pixels[0, -1] = 255  # Env 0's newest frame is white; its older frame stays black.
@@ -188,7 +189,7 @@ def test_planning_policy_buffers_denormalizes_and_skips_finished_envs():
 
     first = expected(1)
     for step in range(4):
-        out = policy.get_action(info)
+        out = adapter.get_action(info)
         assert out.shape == (3, 2) and out.dtype == np.float32
         np.testing.assert_allclose(out, np.repeat(first[step][None], 3, axis=0), rtol=1e-6)
     assert len(planner.calls) == 1
@@ -203,14 +204,14 @@ def test_planning_policy_buffers_denormalizes_and_skips_finished_envs():
     info["terminated"] = np.array([False, True, False])
     second = expected(2)
     for step in range(4):
-        out = policy.get_action(info)
+        out = adapter.get_action(info)
         assert np.isnan(out[1]).all()
         np.testing.assert_allclose(out[[0, 2]], np.repeat(second[step][None], 2, axis=0), rtol=1e-6)
     assert len(planner.calls) == 2 and planner.calls[1][0].shape[0] == 2
     assert torch.allclose(planner.calls[1][0][0, 0, :, 0, 0], white)  # Env 0 is still the first row.
 
     info["terminated"] = np.array([True, True, True])
-    assert np.isnan(policy.get_action(info)).all() and len(planner.calls) == 2
+    assert np.isnan(adapter.get_action(info)).all() and len(planner.calls) == 2
 
 
 def _fake_swm(record):
@@ -245,7 +246,7 @@ def _fake_swm(record):
     return types.SimpleNamespace(World=World)
 
 
-def test_eval_wm_dry_run_and_closed_loop(monkeypatch, tmp_path, capsys):
+def test_eval_plan_swm_dry_run_and_closed_loop(monkeypatch, tmp_path, capsys):
     pytest.importorskip("h5py")
     pytest.importorskip("hdf5plugin")
     pytest.importorskip("numpy")
@@ -261,42 +262,44 @@ def test_eval_wm_dry_run_and_closed_loop(monkeypatch, tmp_path, capsys):
     # Steps 0..2 of the 28-step episode have a goal 25 steps later, and LeWM's sampler can pick two of
     # them; the 10-step episode is too short.
     data = _write_eval_h5(tmp_path / "data.h5")
-    eval_wm, out = _load_recipe("eval_wm"), tmp_path / "result.json"
+    eval_plan, out = _load_recipe("eval_plan"), tmp_path / "result.json"
 
     def run(run_name, num_eval, *extra):
-        argv = ["eval_wm.py", "--ckpt", str(tmp_path / run_name / "epoch_01.pt"), "--env", "pusht", "--data", data]
-        monkeypatch.setattr(sys, "argv", [*argv, "--num-eval", num_eval, "--out", str(out), *extra])
-        eval_wm.main()
+        argv = ["--env", "pusht", "--ckpt", str(tmp_path / run_name / "epoch_01.pt"), "--data", data]
+        eval_plan.main([*argv, "--num-eval", num_eval, "--out", str(out), *extra])
 
     capsys.readouterr()
     run("real", "2", "--dry-run")
     result = json.loads(out.read_text())
     assert result["schema"] == "cleanjepa.result/v1" and result["status"] == "preflight_only"
-    assert result["has_action_stats"] is True and result["metrics"] == {}
+    assert result["kind"] == "plan_swm_preflight" and result["has_action_stats"] is True and result["metrics"] == {}
     assert result["config"]["tasks"] == {"rows": [0, 1], "episodes": [7, 7], "start_steps": [0, 1]}
-    assert result["config"]["protocol"]["goal_offset"] == 25 and result["data"]["fingerprint"]
-    stdout = capsys.readouterr().out
-    assert "No environment rollouts were run" in stdout and "%" not in stdout
+    assert result["config"]["goal_offset"] == 25 and result["config"]["topk"] == 30 and result["data"]["fingerprint"]
+    assert "No rollouts were run" in capsys.readouterr().out
 
     with pytest.raises(SystemExit, match="Only 2 selectable start states"):
         run("real", "3", "--dry-run")
     with pytest.raises(SystemExit, match="synthetic"):
         run("synthetic", "2", "--dry-run")
+    model = types.SimpleNamespace(action_encoder=types.SimpleNamespace(net=[types.SimpleNamespace(in_features=10)]))
+    world = types.SimpleNamespace(action_dim=2, action_block=5)
+    eval_plan.check_compatible({"frameskip": 5}, model, world)
     with pytest.raises(SystemExit, match="frameskip"):
-        eval_wm.check_compatible({"frameskip": 1}, action_dim=10, raw_action_dim=2, action_block=5)
+        eval_plan.check_compatible({"frameskip": 1}, model, world)
     with pytest.raises(SystemExit, match="action_dim"):
-        eval_wm.check_compatible({"frameskip": 5}, action_dim=10, raw_action_dim=3, action_block=5)
+        eval_plan.check_compatible({"frameskip": 5}, model, types.SimpleNamespace(action_dim=3, action_block=5))
 
     # Without --dry-run the swm World runs the tasks; a fake module checks the wiring end to end.
     record = {}
     monkeypatch.setitem(sys.modules, "stable_worldmodel", _fake_swm(record))
-    run("real", "2", "--num-samples", "4", "--topk", "2", "--n-steps", "1", "--eval-budget", "6")
+    run("real", "2", "--num-samples", "4", "--topk", "2", "--n-steps", "1", "--budget", "6")
     assert record["env_name"] == "swm/PushT-v1" and record["num_envs"] == 2 and record["max_steps"] == 12
     assert record["image_shape"] == (224, 224) and record["episodes"] == [7, 7] and record["starts"] == [0, 1]
-    assert record["callables"] == eval_wm.STATE_CALLABLES
+    assert record["callables"] == STATE_CALLABLES
     result = json.loads(out.read_text())
     assert result["kind"] == "plan_swm" and result["episode_successes"] == [True, False]
     assert result["metrics"]["success_rate"] == 0.5 and result["metrics"]["plan_ms"] > 0
+    assert "random/success_rate" not in result["metrics"]  # swm worlds have no random baseline.
     # Each plan covers 5 blocks x 5 steps = 25 env steps, so 6 steps need a single planner call.
     assert result["planner_calls"] == 1
 
@@ -499,6 +502,22 @@ def test_export_world_model_refuses_unknown_format(tmp_path):
     assert not (tmp_path / "out.pt").exists()
 
 
+class _WorldPolicy:
+    """A policy that reads the world's state through `fn(world) -> (B, A)` raw actions."""
+
+    def __init__(self, world, fn):
+        self.world, self.fn = world, fn
+
+    def set_goal(self, goal_frames):
+        pass
+
+    def act(self, frames, active):
+        return self.fn(self.world)
+
+    def record(self, executed):
+        pass
+
+
 def _grid9_oracle(level):
     """Greedy shortest-path moves (exact in the deterministic L0 and L1 worlds)."""
     from cleanjepa.worlds.grid9 import ACTIONS, shortest_paths
@@ -517,41 +536,34 @@ def _grid9_oracle(level):
 
 @pytest.mark.parametrize("level", ["l0", "l1"])
 def test_grid9_oracle_reaches_every_goal_in_the_fewest_moves(level):
-    eval_grid9 = _load_recipe("eval_grid9")
-    start, goal = eval_grid9.sample_tasks(level, 200, walk=12, min_dist=4, generator=torch.Generator().manual_seed(0))
-    gap = (goal.agent - start.agent).abs().sum(1)
+    from cleanjepa.worlds.grid9 import ACTIONS
+
+    tasks = Grid9PlanningWorld(level, 200, walk=12, seed=0)
+    start, goal = tasks.start, tasks.goal_cell
+    gap = (goal - start.agent).abs().sum(1)
     assert gap.min() >= 4 and gap.max() <= 12
 
     oracle, dist = _grid9_oracle(level)
-    cell = goal.agent[:, 0] * 9 + goal.agent[:, 1]
-    fewest = dist[start.agent[:, 0] * 9 + start.agent[:, 1], cell].long()
-    out = eval_grid9.run_tasks(lambda w: oracle(w, goal.agent), start.clone(), goal.agent, budget=40)
+    fewest = dist[start.agent[:, 0] * 9 + start.agent[:, 1], goal[:, 0] * 9 + goal[:, 1]].long()
+    out = tasks.rollout(_WorldPolicy(tasks, lambda t: ACTIONS[oracle(t.world, goal)].float()), budget=40)
     assert out["success"].all() and torch.equal(out["steps"], fewest) and out["final_l1"].max() == 0
 
     # Staying never succeeds: every goal starts at least 4 cells away.
-    still = eval_grid9.run_tasks(lambda w: torch.zeros(w.batch_size, dtype=torch.long), start.clone(), goal.agent, 5)
+    still = tasks.rollout(_WorldPolicy(tasks, lambda t: torch.zeros(200, 2)), budget=5)
     assert not still["success"].any() and torch.equal(still["final_l1"], gap.float())
 
 
 def test_grid9_push_tasks_move_the_block():
-    eval_grid9 = _load_recipe("eval_grid9")
-    start, goal = eval_grid9.sample_tasks("l3", 100, walk=12, min_dist=2, generator=torch.Generator().manual_seed(0))
+    from cleanjepa.worlds.grid9 import sample_tasks
+
+    start, goal = sample_tasks("l3", 100, walk=12, min_dist=2, generator=torch.Generator().manual_seed(0))
     assert (goal.block - start.block).abs().sum(1).min() >= 2
     assert torch.equal(goal.target(), goal.block)
+    assert Grid9PlanningWorld("l3", 4).protocol["min_dist"] == 2
 
 
-def test_grid9_planner_policy_maps_plans_to_moves():
+def test_grid9_mpc_policy_maps_plans_to_moves():
     """A fixed normalized plan becomes a discrete move, and the history records the executed move."""
-    from cleanjepa.worlds.grid9 import Grid9World
-
-    eval_grid9 = _load_recipe("eval_grid9")
-
-    class Model(torch.nn.Module):
-        history_size = 2
-
-        def __init__(self):
-            super().__init__()
-            self.w = torch.nn.Parameter(torch.zeros(()))
 
     class Planner:
         def __init__(self):
@@ -562,13 +574,14 @@ def test_grid9_planner_policy_maps_plans_to_moves():
             return torch.tensor([[[0.1, 0.4]]]).expand(init_pixels.size(0), 3, action_dim)
 
     mean, std = torch.tensor([0.0, 0.1]), torch.tensor([1.0, 2.0])
-    world = Grid9World("l0", 1)
-    world.agent = torch.tensor([[4, 4]])
+    tasks = Grid9PlanningWorld("l0", 1)
+    tasks.start.agent = torch.tensor([[4, 4]])
+    tasks.goal_cell = torch.tensor([[0, 8]])
     planner = Planner()
-    policy = eval_grid9.PlannerPolicy(Model(), planner, world.render(), mean, std, img_size=72)
-    out = eval_grid9.run_tasks(policy, world, torch.tensor([[0, 8]]), budget=2)
+    policy = MPCPolicy(planner, mean, std, img_size=72, history_size=2, rest_action=tasks.rest_action)
+    out = tasks.rollout(policy, budget=2)
     # Raw action (0.1, 0.9): columns dominate, so every step moves right.
-    assert world.agent.tolist() == [[4, 6]] and torch.equal(out["steps"], torch.tensor([2]))
+    assert tasks.world.agent.tolist() == [[4, 6]] and torch.equal(out["steps"], torch.tensor([2]))
 
     (frames0, past0), (frames1, past1) = planner.calls
     assert torch.equal(frames0[:, 0], frames0[:, 1])  # The start frame, repeated.
@@ -577,8 +590,30 @@ def test_grid9_planner_policy_maps_plans_to_moves():
     assert torch.allclose(past1, ((torch.tensor([0.0, 1.0]) - mean) / std).reshape(1, 1, 2))  # Executed: right.
 
 
-def test_eval_grid9_writes_a_result(monkeypatch, tmp_path):
-    eval_grid9 = _load_recipe("eval_grid9")
+def test_mpc_policy_plans_only_active_tasks_with_an_empty_buffer():
+    """Finished tasks are never planned; a receding horizon of 2 replans every second step."""
+
+    class Planner:
+        def __init__(self):
+            self.sizes = []
+
+        def plan(self, init_pixels, goal_pixels, action_dim, past_actions=None):
+            self.sizes.append(init_pixels.size(0))
+            step = torch.arange(1.0, 4.0)[None, :, None]  # Plan step t is the action t + 1.
+            return step.expand(init_pixels.size(0), 3, action_dim) + len(self.sizes) * 10
+
+    policy = MPCPolicy(Planner(), torch.zeros(1), torch.ones(1), img_size=8, receding_horizon=2)
+    policy.set_goal(torch.zeros(3, 3, 8, 8, dtype=torch.uint8))
+    frames = torch.zeros(3, 3, 8, 8, dtype=torch.uint8)
+    on = torch.tensor([True, True, True])
+    assert policy.act(frames, on)[:, 0].tolist() == [11.0, 11.0, 11.0]
+    assert policy.act(frames, torch.tensor([True, False, True]))[:, 0].isnan().tolist() == [False, True, False]
+    assert policy.act(frames, torch.tensor([True, False, True]))[[0, 2], 0].tolist() == [21.0, 21.0]
+    assert policy.planner.sizes == [3, 2]
+
+
+def test_eval_plan_grid9_writes_a_result(tmp_path):
+    eval_plan = _load_recipe("eval_plan")
     torch.manual_seed(0)
     args = {**TINY_CFG, "img_size": 24, "patch_size": 8, "frameskip": 1, "data": "grid_l1.h5"}
     path = tmp_path / "grid9.pt"
@@ -587,13 +622,13 @@ def test_eval_grid9_writes_a_result(monkeypatch, tmp_path):
 
     for ckpt in (None, path):
         out = tmp_path / "plan.json"
-        argv = ["eval_grid9.py", "--level", "l1", "--num-eval", "4", "--num-samples", "8", "--n-steps", "2",
+        argv = ["--env", "grid9-l1", "--num-eval", "4", "--num-samples", "8", "--n-steps", "2",
                 "--budget", "3", "--device", "cpu", "--out", str(out)] + (["--ckpt", str(ckpt)] if ckpt else [])  # fmt: skip
-        monkeypatch.setattr(sys, "argv", argv)
-        eval_grid9.main()
+        eval_plan.main(argv)
         result = json.loads(out.read_text())
         assert result["schema"] == "cleanjepa.result/v1" and result["kind"] == "plan_grid9"
-        assert result["data"]["world"] == "cleanjepa.grid9.l1" and result["config"]["min_dist"] == 4
+        assert result["data"]["world"] == "cleanjepa.grid9.l1"
+        assert result["config"]["level"] == "l1" and result["config"]["min_dist"] == 4
         metrics = result["metrics"]
         if ckpt is None:
             assert set(metrics) == {"random/success_rate"} and result["config"]["planner"] is None
@@ -601,28 +636,30 @@ def test_eval_grid9_writes_a_result(monkeypatch, tmp_path):
             assert set(metrics) == {"success_rate", "random/success_rate", "final_l1", "plan_ms"}
             assert metrics["success_rate"] in {0.0, 0.25, 0.5, 0.75, 1.0} and metrics["plan_ms"] > 0
             assert result["config"]["model"]["img_size"] == 24 and result["config"]["train_data"] == "grid_l1.h5"
+            assert len(result["episode_successes"]) == 4
+
+    # A toy checkpoint's 2-D actions fit Grid9, but a frameskip-5 one does not.
+    args5 = {**args, "frameskip": 5}
+    save_world_model(path, build_world_model(args5, 10), args5, {"mean": torch.zeros(2), "std": torch.ones(2)})
+    with pytest.raises(SystemExit, match="frameskip=5"):
+        eval_plan.main(["--env", "grid9-l1", "--ckpt", str(path), "--device", "cpu"])
 
 
-def test_eval_grid9_default_planner_budget(monkeypatch):
-    eval_grid9 = _load_recipe("eval_grid9")
-    monkeypatch.setattr(sys, "argv", ["eval_grid9.py", "--level", "l1"])
-    args = eval_grid9.parse_args()
-    assert (args.num_samples, args.n_steps) == (200, 5)
+def test_eval_plan_world_defaults():
+    eval_plan = _load_recipe("eval_plan")
+    grid9 = eval_plan.parse_args(["--env", "grid9-l1"])
+    assert (grid9.num_samples, grid9.n_steps, grid9.topk, grid9.horizon, grid9.budget) == (200, 5, 20, 8, 25)
+    toy = eval_plan.parse_args(["--env", "toy", "--reach-steps", "4"])
+    assert (toy.num_eval, toy.num_samples, toy.n_steps, toy.horizon, toy.budget, toy.seed) == (100, 300, 30, 4, 8, 0)
+    swm = eval_plan.parse_args(["--env", "pusht", "--data", "x.h5", "--ckpt", "x.pt"])
+    assert (swm.topk, swm.horizon, swm.receding_horizon, swm.action_block, swm.budget, swm.seed) == (30, 5, 5, 5, 50, 42)
+    with pytest.raises(SystemExit):
+        eval_plan.parse_args(["--env", "pusht", "--ckpt", "x.pt"])  # swm needs --data
 
 
 def test_grid9_policy_gives_lewam_the_history_padding_and_goal_steps():
     """Before the first move the repeated start frames are padding; the goal horizon counts down per move."""
     from cleanjepa.planners import LeWAMPlanner
-    from cleanjepa.worlds.grid9 import Grid9World
-
-    eval_grid9 = _load_recipe("eval_grid9")
-
-    class Model(torch.nn.Module):
-        history_size = 3
-
-        def __init__(self):
-            super().__init__()
-            self.w = torch.nn.Parameter(torch.zeros(()))
 
     class Recorder(LeWAMPlanner):
         def __init__(self):
@@ -632,11 +669,11 @@ def test_grid9_policy_gives_lewam_the_history_padding_and_goal_steps():
             self.calls.append((history_pad.tolist(), steps_to_goal.tolist()))
             return torch.zeros(init_pixels.size(0), 1, 2)
 
-    world = Grid9World("l0", 2)
+    tasks = Grid9PlanningWorld("l0", 2)
+    tasks.goal_cell = torch.full((2, 2), -1)  # Never reached.
     planner = Recorder()
-    policy = eval_grid9.PlannerPolicy(Model(), planner, world.render(), torch.zeros(2), torch.ones(2), img_size=72,
-                                      goal_steps=2)  # fmt: skip
-    eval_grid9.run_tasks(policy, world, torch.full((2, 2), -1), budget=3)
+    policy = MPCPolicy(planner, torch.zeros(2), torch.ones(2), img_size=72, history_size=3, goal_steps=2)
+    tasks.rollout(policy, budget=3)
     assert planner.calls == [
         ([[True, True, False]] * 2, [2.0, 2.0]),
         ([[True, False, False]] * 2, [1.0, 1.0]),

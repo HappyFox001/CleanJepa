@@ -12,9 +12,9 @@ CleanJepa is a small PyTorch library of JEPA building blocks plus single-file tr
 cleanjepa/            # Library: depends only on torch
   models/             # Encoders (ViT, VideoViT, frozen DINOv2), predictors, JEPAWorldModel, LeWAM
   regularizers/       # SIGReg, RDMReg, VICReg, EMA target encoder
-  planners/           # CEM, MPPI, gradient planner, LeWAM planner, build_planner
+  planners/           # CEM, MPPI, gradient planner, LeWAM planner, MPC policy, build_planner
   data/               # HDF5 trajectory dataset, episode splits, --data resolution (local or Hub)
-  worlds/             # Runtime environments with exact dynamics for planning (toy square, Grid9)
+  worlds/             # Planning worlds behind one interface (toy square, Grid9, swm adapter)
   accel.py            # Fast math, determinism, compile, fused AdamW, GPU pixel normalization
   checkpoint.py       # cleanjepa.wm/v1 checkpoints: build_world_model, load_world_model
   distributed.py      # DDP setup and the differentiable all-gather
@@ -55,7 +55,8 @@ PyTorch 2.1 (`test-min-versions`). CI is CPU-only.
 - **Library (`cleanjepa/`)**:
   - Depends only on `torch`. Optional dependencies are imported inside the function that needs them.
   - Modules are flat and self-contained (no deep inheritance) and never import from `recipes/`.
-  - `worlds/` holds runtime environments (reset, step, render) for closed-loop evaluation; `data/`
+  - `worlds/` holds runtime environments (reset, step, render) for closed-loop evaluation, each wrapped
+    as a `PlanningWorld` that `recipes/eval_plan.py` evaluates with one loop; `data/`
     only loads datasets. Neither generates datasets.
   - Public classes and functions document tensor shapes and keep stable signatures, so they can be
     reused on their own.

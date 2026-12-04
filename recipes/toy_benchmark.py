@@ -3,7 +3,7 @@
 For every method preset and seed this runs two plain recipe commands, each writing its own output:
   1. `train_wm.py --preset toy,<method> --seed <seed>` on the toy dataset (`--data`, by default
      CleanJepa/toy-square on the Hugging Face Hub, downloaded once to its cache).
-  2. `eval_toy.py`: closed-loop planning success, the random-action chance level, and planning
+  2. `eval_plan.py --env toy`: closed-loop planning success, the random-action chance level, and planning
      latency in the exact toy dynamics, as a `cleanjepa.result/v1` file.
 Then `summarize_results.py` prints a table over this command's runs, grouped by preset and planner,
 with mean and 95% confidence interval across seeds.
@@ -53,7 +53,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--gpus", type=str, default="", help="Comma-separated GPU ids; empty runs on the default device.")
     p.add_argument("--jobs-per-gpu", type=int, default=1)
     p.add_argument("--train-args", type=str, default="", help="Extra train_wm.py flags, e.g. '--amp bf16'.")
-    p.add_argument("--plan-args", type=str, default="", help="Extra eval_toy.py flags.")
+    p.add_argument("--plan-args", type=str, default="", help="Extra eval_plan.py flags.")
     p.add_argument("--keep-checkpoints", action="store_true", help="Keep every epoch's checkpoint, not just the last.")
     p.add_argument("--dry-run", action="store_true", help="Print the commands without running them.")
     return p.parse_args(argv)
@@ -77,7 +77,7 @@ def run_commands(args: argparse.Namespace, method: str, seed: int) -> list[tuple
         (ckpt, [py, str(RECIPES / "train_wm.py"), "--data", args.data, "--preset", f"toy,{method}",
                 "--seed", str(seed), "--epochs", str(args.epochs), "--save-dir", str(run_dir), *resume,
                 *shlex.split(args.train_args)]),
-        (plan, [py, str(RECIPES / "eval_toy.py"), "--ckpt", str(ckpt), "--planner", args.planner,
+        (plan, [py, str(RECIPES / "eval_plan.py"), "--env", "toy", "--ckpt", str(ckpt), "--planner", args.planner,
                 "--num-eval", str(args.num_eval), "--seed", str(seed), "--out", str(plan),
                 *shlex.split(args.plan_args)]),
     ]  # fmt: skip

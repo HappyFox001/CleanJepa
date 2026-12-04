@@ -2,7 +2,6 @@
 
 import json
 import math
-import sys
 
 import pytest
 import torch
@@ -128,21 +127,19 @@ def test_train_lewam_end_to_end_and_exact_resume(tmp_path):
         train_lewam.main([*common, "--lr", "1e-3", "--resume", str(save / "epoch_01.pt")])
 
 
-def test_eval_grid9_plans_with_a_lewam_checkpoint(monkeypatch, tmp_path):
-    train_lewam, eval_grid9 = _load_recipe("train_lewam"), _load_recipe("eval_grid9")
+def test_eval_plan_plans_with_a_lewam_checkpoint(tmp_path):
+    train_lewam, eval_plan = _load_recipe("train_lewam"), _load_recipe("eval_plan")
     save = tmp_path / "run"
     train_lewam.main(["--data", _toy_data(tmp_path), *TINY, "--epochs", "1", "--save-dir", str(save)])
     ckpt = str(save / "epoch_01.pt")
     for planner in ("lewam", "cem"):
         out = tmp_path / f"{planner}.json"
-        argv = ["eval_grid9.py", "--level", "l1", "--ckpt", ckpt, "--planner", planner, "--num-eval", "2",
+        argv = ["--env", "grid9-l1", "--ckpt", ckpt, "--planner", planner, "--num-eval", "2",
                 "--budget", "2", "--horizon", "2", "--num-proposals", "3", "--num-samples", "8", "--n-steps", "1",
                 "--device", "cpu", "--out", str(out)]  # fmt: skip
-        monkeypatch.setattr(sys, "argv", argv)
-        eval_grid9.main()
+        eval_plan.main(argv)
         result = json.loads(out.read_text())
         assert result["config"]["model"]["arch"] == "lewam" and result["config"]["planner"] == planner
         assert result["metrics"]["success_rate"] in {0.0, 0.5, 1.0}
-    monkeypatch.setattr(sys, "argv", ["eval_grid9.py", "--level", "l1", "--ckpt", ckpt, "--planner", "grad"])
     with pytest.raises(SystemExit, match="grad"):
-        eval_grid9.main()
+        eval_plan.main(["--env", "grid9-l1", "--ckpt", ckpt, "--planner", "grad"])
