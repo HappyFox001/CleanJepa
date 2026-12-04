@@ -311,7 +311,7 @@ def test_toy_benchmark_end_to_end(tmp_path, capsys):
     bench.main(argv)
     plan = json.loads((out / "results" / "plan_lewm_s0.json").read_text())
     assert plan["config"]["model"]["preset"] == "toy,lewm" and plan["config"]["train_data"] == str(data)
-    assert set(plan["metrics"]) == {"success_rate", "random/success_rate", "plan_ms"}
+    assert set(plan["metrics"]) == {"success_rate", "random/success_rate", "final_dist", "plan_ms"}
     assert [p.name for p in (out / "runs" / "lewm_s0").glob("*.pt")] == ["epoch_02.pt"]
     plan_table = (out / "table_plan.md").read_text().splitlines()
     assert plan_table[0].startswith("| config.model.preset | config.planner | success_rate") and "cem" in plan_table[2]
