@@ -1,4 +1,5 @@
-"""cleanjepa.checkpoint (world-model checkpoint loading) and recipes/eval_wm.py (swm planning evaluation)."""
+"""cleanjepa.checkpoint (world-model checkpoint loading), recipes/eval_wm.py (swm planning evaluation), and
+recipes/eval_grid9.py (planning in the Grid9 worlds)."""
 
 import json
 import sys
@@ -492,3 +493,107 @@ def test_export_world_model_refuses_unknown_format(tmp_path):
     with pytest.raises(ValueError, match="Unsupported checkpoint format"):
         export_world_model(tmp_path / "future.pt", tmp_path / "out.pt")
     assert not (tmp_path / "out.pt").exists()
+
+
+def _grid9_oracle(level):
+    """Greedy shortest-path moves (exact in the deterministic L0 and L1 worlds)."""
+    from cleanjepa.data.grid9 import ACTIONS, shortest_paths
+
+    dist = shortest_paths(level)
+
+    def policy(world, goal):
+        nxt = world.agent[:, None] + ACTIONS[1:]  # (B, 4, 2)
+        inside = ((nxt >= 0) & (nxt < 9)).all(-1)
+        idx = nxt.clamp(0, 8)[..., 0] * 9 + nxt.clamp(0, 8)[..., 1]
+        to_goal = dist[idx, (goal[:, 0] * 9 + goal[:, 1])[:, None]].masked_fill(~inside, float("inf"))
+        return to_goal.argmin(dim=1) + 1
+
+    return policy, dist
+
+
+@pytest.mark.parametrize("level", ["l0", "l1"])
+def test_grid9_oracle_reaches_every_goal_in_the_fewest_moves(level):
+    eval_grid9 = _load_recipe("eval_grid9")
+    start, goal = eval_grid9.sample_tasks(level, 200, walk=12, min_dist=4, generator=torch.Generator().manual_seed(0))
+    gap = (goal.agent - start.agent).abs().sum(1)
+    assert gap.min() >= 4 and gap.max() <= 12
+
+    oracle, dist = _grid9_oracle(level)
+    cell = goal.agent[:, 0] * 9 + goal.agent[:, 1]
+    fewest = dist[start.agent[:, 0] * 9 + start.agent[:, 1], cell].long()
+    out = eval_grid9.run_tasks(lambda w: oracle(w, goal.agent), start.clone(), goal.agent, budget=40)
+    assert out["success"].all() and torch.equal(out["steps"], fewest) and out["final_l1"].max() == 0
+
+    # Staying never succeeds: every goal starts at least 4 cells away.
+    still = eval_grid9.run_tasks(lambda w: torch.zeros(w.batch_size, dtype=torch.long), start.clone(), goal.agent, 5)
+    assert not still["success"].any() and torch.equal(still["final_l1"], gap.float())
+
+
+def test_grid9_push_tasks_move_the_block():
+    eval_grid9 = _load_recipe("eval_grid9")
+    start, goal = eval_grid9.sample_tasks("l3", 100, walk=12, min_dist=2, generator=torch.Generator().manual_seed(0))
+    assert (goal.block - start.block).abs().sum(1).min() >= 2
+    assert torch.equal(goal.target(), goal.block)
+
+
+def test_grid9_planner_policy_maps_plans_to_moves():
+    """A fixed normalized plan becomes a discrete move, and the history records the executed move."""
+    from cleanjepa.data.grid9 import Grid9World
+
+    eval_grid9 = _load_recipe("eval_grid9")
+
+    class Model(torch.nn.Module):
+        history_size = 2
+
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.zeros(()))
+
+    class Planner:
+        def __init__(self):
+            self.calls = []
+
+        def plan(self, init_pixels, goal_pixels, action_dim, past_actions):
+            self.calls.append((init_pixels.clone(), past_actions.clone()))
+            return torch.tensor([[[0.1, 0.4]]]).expand(init_pixels.size(0), 3, action_dim)
+
+    mean, std = torch.tensor([0.0, 0.1]), torch.tensor([1.0, 2.0])
+    world = Grid9World("l0", 1)
+    world.agent = torch.tensor([[4, 4]])
+    planner = Planner()
+    policy = eval_grid9.PlannerPolicy(Model(), planner, world.render(), mean, std, img_size=72)
+    out = eval_grid9.run_tasks(policy, world, torch.tensor([[0, 8]]), budget=2)
+    # Raw action (0.1, 0.9): columns dominate, so every step moves right.
+    assert world.agent.tolist() == [[4, 6]] and torch.equal(out["steps"], torch.tensor([2]))
+
+    (frames0, past0), (frames1, past1) = planner.calls
+    assert torch.equal(frames0[:, 0], frames0[:, 1])  # The start frame, repeated.
+    assert torch.allclose(past0, ((torch.zeros(2) - mean) / std).reshape(1, 1, 2))  # The stay move.
+    assert torch.equal(frames1[:, 0], frames0[:, 1]) and not torch.equal(frames1[:, 1], frames1[:, 0])
+    assert torch.allclose(past1, ((torch.tensor([0.0, 1.0]) - mean) / std).reshape(1, 1, 2))  # Executed: right.
+
+
+def test_eval_grid9_writes_a_result(monkeypatch, tmp_path):
+    eval_grid9 = _load_recipe("eval_grid9")
+    torch.manual_seed(0)
+    args = {**TINY_CFG, "img_size": 24, "patch_size": 8, "frameskip": 1, "data": "grid_l1.h5"}
+    path = tmp_path / "grid9.pt"
+    stats = {"mean": torch.zeros(2), "std": torch.full((2,), 0.5)}
+    save_world_model(path, build_world_model(args, 2), args, stats)
+
+    for ckpt in (None, path):
+        out = tmp_path / "plan.json"
+        argv = ["eval_grid9.py", "--level", "l1", "--num-eval", "4", "--num-samples", "8", "--n-steps", "2",
+                "--budget", "3", "--device", "cpu", "--out", str(out)] + (["--ckpt", str(ckpt)] if ckpt else [])  # fmt: skip
+        monkeypatch.setattr(sys, "argv", argv)
+        eval_grid9.main()
+        result = json.loads(out.read_text())
+        assert result["schema"] == "cleanjepa.result/v1" and result["kind"] == "plan_grid9"
+        assert result["data"]["world"] == "cleanjepa.grid9.l1" and result["config"]["min_dist"] == 4
+        metrics = result["metrics"]
+        if ckpt is None:
+            assert set(metrics) == {"random/success_rate"} and result["config"]["planner"] is None
+        else:
+            assert set(metrics) == {"success_rate", "random/success_rate", "final_l1", "plan_ms"}
+            assert metrics["success_rate"] in {0.0, 0.25, 0.5, 0.75, 1.0} and metrics["plan_ms"] > 0
+            assert result["config"]["model"]["img_size"] == 24 and result["config"]["train_data"] == "grid_l1.h5"

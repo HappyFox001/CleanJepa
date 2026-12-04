@@ -87,6 +87,30 @@ CEM, and print a table across seeds:
 python recipes/toy_benchmark.py --out runs/toy_bench --methods lewm,lpwm,vicreg --seeds 0,1,2
 ```
 
+## Datasets
+
+Two small benchmarks train in minutes and plan in worlds whose dynamics are known exactly. Start
+with the toy square world, then move to Grid9: six 9x9 grid worlds, each adding one difficulty to
+the same world (1000 episodes of 60 frames per level, in the LeWM HDF5 layout).
+
+| Dataset | World | What it tests |
+|---|---|---|
+| [toy-square](https://huggingface.co/datasets/CleanJepa/toy-square) | One white square on black | The whole pipeline, end to end |
+| [grid9-l0-empty](https://huggingface.co/datasets/CleanJepa/grid9-l0-empty) | Empty board | Plain movement |
+| [grid9-l1-maze](https://huggingface.co/datasets/CleanJepa/grid9-l1-maze) | S-maze | Walls that force detours |
+| [grid9-l2-distractor](https://huggingface.co/datasets/CleanJepa/grid9-l2-distractor) | Maze with flicker and a drifting square | Ignoring motion the actions do not cause |
+| [grid9-l3-push](https://huggingface.co/datasets/CleanJepa/grid9-l3-push) | One pushable block | Sparse contact, irreversible corners |
+| [grid9-l4-stochastic](https://huggingface.co/datasets/CleanJepa/grid9-l4-stochastic) | Moves slip half the time | Two-outcome dynamics |
+| [grid9-l5-wind](https://huggingface.co/datasets/CleanJepa/grid9-l5-wind) | Hidden per-episode wind | Partial observability |
+
+```bash
+pip install -e ".[wm,hub]"
+hf download CleanJepa/grid9-l1-maze grid_l1.h5 --repo-type dataset --local-dir data/grid9
+python recipes/train_wm.py --preset lewm --data data/grid9/grid_l1.h5 --frameskip 1 --amp bf16 \
+    --save-dir runs/grid9_l1
+python recipes/eval_grid9.py --ckpt runs/grid9_l1/epoch_10.pt --level l1
+```
+
 ## Methods
 
 <table>

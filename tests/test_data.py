@@ -100,3 +100,108 @@ def test_hdf5_window_reads_match_per_frame_reads(tmp_path, num_steps, frameskip,
         assert torch.equal(got["pixels"], expected["pixels"])
         assert torch.equal(got["action"], expected["action"])
 
+
+
+def _world(level, agent, **kwargs):
+    from cleanjepa.data.grid9 import Grid9World
+
+    world = Grid9World(level, 1, **kwargs)
+    world.agent = torch.tensor([agent])
+    return world
+
+
+def _move(world, action):
+    world.step(torch.tensor([action]))
+    return world.agent[0].tolist()
+
+
+def test_grid9_renders_the_generator_pixels():
+    # Hand-computed against the Grid9 dataset generator: background 235, grid lines 210 on every 8th
+    # pixel, walls, a 6x6 block inset by one pixel, and a 32-pixel disc for the agent.
+    from cleanjepa.data.grid9 import AGENT_RGB, BLOCK_RGB, DISTRACTOR_RGB, WALL_RGB
+
+    def count(img, rgb):
+        return int((img.permute(1, 2, 0) == torch.tensor(rgb, dtype=torch.uint8)).all(dim=-1).sum())
+
+    img = _world("l1", [2, 6]).render()[0]  # (3, 72, 72)
+    assert img.shape == (3, 72, 72) and img.dtype == torch.uint8
+    assert img[:, 0, 0].tolist() == [210] * 3 and img[:, 1, 1].tolist() == [235] * 3
+    assert img[:, 2 * 8 + 3, 6 * 8 + 3].tolist() == list(AGENT_RGB) and count(img, AGENT_RGB) == 32
+    assert img[:, 3, 3 * 8 + 3].tolist() == list(WALL_RGB) and img[:, 8 + 3, 3 * 8 + 3].tolist() == [235] * 3
+    assert count(img, WALL_RGB) == 2 * 8 * 64  # Two walls of 8 cells each.
+
+    world = _world("l3", [0, 0])
+    world.block = torch.tensor([[4, 5]])
+    img = world.render()[0]
+    assert count(img, BLOCK_RGB) == 36 and img[:, 4 * 8, 5 * 8 + 3].tolist() == [210] * 3
+
+    world = _world("l2", [8, 8])
+    world.slow = torch.tensor([[1.0, 2.0]])
+    assert count(world.render()[0], DISTRACTOR_RGB) == 256  # 2x2 cells, drawn over the walls.
+    world.slow = torch.tensor([[0.1875, 0.3125]])  # 1.5 and 2.5 pixels: halves round to even.
+    rows = (world.render()[0].permute(1, 2, 0) == torch.tensor(DISTRACTOR_RGB, dtype=torch.uint8)).all(-1)
+    assert rows.any(dim=1).nonzero()[0].item() == 2 and rows.any(dim=0).nonzero()[0].item() == 2
+    world.flicker = torch.full((1, 9, 9, 3), 30)
+    assert world.render()[0, :, 1, 1].tolist() == [255] * 3  # 235 + 30, clipped.
+
+
+def test_grid9_dynamics_known_moves():
+    assert _move(_world("l0", [0, 0]), 1) == [0, 0]  # Off the board: stays.
+    assert _move(_world("l0", [0, 0]), 4) == [0, 1]
+    assert _move(_world("l1", [0, 2]), 4) == [0, 2]  # Into the wall at column 3.
+    assert _move(_world("l1", [1, 2]), 4) == [1, 3]  # Through its doorway.
+
+    world = _world("l3", [4, 3])
+    world.block = torch.tensor([[4, 4]])
+    assert _move(world, 4) == [4, 4] and world.block[0].tolist() == [4, 5]  # Push.
+    world = _world("l3", [4, 7])
+    world.block = torch.tensor([[4, 8]])
+    assert _move(world, 4) == [4, 7] and world.block[0].tolist() == [4, 8]  # Block against the edge.
+
+    assert _move(_world("l4", [4, 4], slip_prob=1.0), 1) == [4, 5]  # Up slips clockwise to right.
+    assert _move(_world("l4", [4, 4], slip_prob=1.0), 3) == [3, 4]  # Left slips to up.
+    assert _move(_world("l4", [4, 4], slip_prob=1.0), 0) == [4, 4]  # Stay never slips.
+    assert _move(_world("l4", [4, 4], slip_prob=0.0), 1) == [3, 4]
+
+    world = _world("l5", [4, 4], wind_prob=1.0)
+    world.wind = torch.tensor([2])  # Down.
+    assert _move(world, 0) == [5, 4] and _move(world, 4) == [6, 5]  # Move, then blown.
+    assert _move(world, 0) == [7, 5] and _move(world, 0) == [8, 5] and _move(world, 0) == [8, 5]  # The board edge stops the wind.
+    world = _world("l5", [4, 4], wind_prob=0.0)
+    assert _move(world, 1) == [3, 4]
+
+    world = _world("l0", [4, 4]).clone()
+    world.step(torch.tensor([1]), active=torch.tensor([False]))
+    assert world.agent[0].tolist() == [4, 4]
+
+
+def test_grid9_distractor_drifts_and_bounces():
+    from cleanjepa.data.grid9 import Grid9World
+
+    world = Grid9World("l2", 64, torch.Generator().manual_seed(0)).reset()
+    agent = world.agent.clone()
+    for _ in range(100):
+        world.step(torch.zeros(64, dtype=torch.long))
+        assert torch.allclose(world.vel.norm(dim=1), torch.full((64,), 0.22), atol=1e-5)  # Rotations keep the speed.
+        assert world.slow.min() >= 0 and world.slow.max() <= 7
+    assert torch.equal(world.agent, agent)  # Exogenous: stay keeps the agent in place.
+    assert world.flicker.min() >= -45 and world.flicker.max() <= 45
+
+
+def test_grid9_start_states_and_shortest_paths():
+    from cleanjepa.data.grid9 import Grid9World, shortest_paths, to_discrete, walls
+
+    world = Grid9World("l3", 500, torch.Generator().manual_seed(0)).reset()
+    assert world.block.min() >= 1 and world.block.max() <= 7 and not (world.agent == world.block).all(1).any()
+    world = Grid9World("l1", 500, torch.Generator().manual_seed(0)).reset()
+    assert not walls("l1")[world.agent[:, 0], world.agent[:, 1]].any()
+
+    cells = torch.stack(torch.meshgrid(torch.arange(9), torch.arange(9), indexing="ij"), -1).reshape(81, 2)
+    manhattan = (cells[:, None] - cells[None]).abs().sum(-1).float()
+    assert torch.equal(shortest_paths("l0"), manhattan)
+    maze = shortest_paths("l1")
+    # (0,0) -> doorway (1,3) -> (7,4) -> doorway (7,5) -> (0,8): 4 + 7 + 2 + 9 moves.
+    assert maze[0, 8] == 22 and maze[3].isinf().all() and maze[0, 5].isinf()
+
+    action = torch.tensor([[0.1, 0.2], [-0.5, 0.3], [0.5, 0.5], [0.2, -0.9], [0.0, 0.3], [0.0, -0.24]])
+    assert to_discrete(action).tolist() == [0, 1, 2, 3, 4, 0]

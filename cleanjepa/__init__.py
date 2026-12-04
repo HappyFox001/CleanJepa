@@ -22,7 +22,7 @@ from cleanjepa.checkpoint import (
 )
 
 # Data
-from cleanjepa.data import HDF5TrajectoryDataset, ToyTrajectoryDataset, split_episodes
+from cleanjepa.data import Grid9World, HDF5TrajectoryDataset, ToyTrajectoryDataset, split_episodes
 
 # Distributed training
 from cleanjepa.distributed import all_gather_with_grad, cleanup_distributed, init_distributed
@@ -84,6 +84,7 @@ __all__ = [
     "export_world_model",
     "load_world_model",
     # Data
+    "Grid9World",
     "HDF5TrajectoryDataset",
     "ToyTrajectoryDataset",
     "split_episodes",
