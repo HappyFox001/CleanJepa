@@ -298,6 +298,45 @@ def test_masked_predictor_loads_legacy_recipe_checkpoints():
     assert torch.equal(new(ctx, ctx_idx, tgt_idx), legacy(ctx, ctx_idx, tgt_idx))
 
 
+def test_masked_predictor_mask_groups_use_their_own_token():
+    torch.manual_seed(0)
+    pred = MaskedPredictor(num_tokens=12, enc_dim=16, pred_dim=24, depth=2, heads=3,
+                           num_mask_tokens=2).eval()
+    gen = torch.Generator().manual_seed(0)
+    ctx = torch.randn(2, 5, 16, generator=gen)
+    ctx_idx = torch.tensor([[0, 2, 4, 6, 8], [1, 3, 5, 7, 9]])
+    tgt_idx = torch.tensor([[1, 3, 11], [0, 10, 2]])
+    with torch.no_grad():
+        out0 = pred(ctx, ctx_idx, tgt_idx, mask_group=0)
+        out1 = pred(ctx, ctx_idx, tgt_idx, mask_group=1)
+        assert not torch.allclose(out0, out1, atol=1e-5)
+        pred.mask_token[1].add_(torch.arange(pred.mask_token.size(-1)).float() * 0.1)
+        assert torch.equal(pred(ctx, ctx_idx, tgt_idx, mask_group=0), out0)
+        assert not torch.allclose(pred(ctx, ctx_idx, tgt_idx, mask_group=1), out1, atol=1e-5)
+    with pytest.raises(ValueError, match="mask_group"):
+        pred(ctx, ctx_idx, tgt_idx, mask_group=2)
+
+
+def test_masked_predictor_expands_legacy_single_mask_token():
+    torch.manual_seed(0)
+    legacy = _LegacyMaskedPatchPredictor(16, 32, pred_dim=24, depth=2, heads=3).eval()
+    with torch.no_grad():
+        for p in legacy.parameters():
+            p.add_(0.1 * torch.randn_like(p))
+    new = MaskedPredictor(16, 32, pred_dim=24, depth=2, heads=3,
+                          num_mask_tokens=2, zero_init_mask_tokens=True).eval()
+    assert not new.mask_token.any()
+    new.load_state_dict(legacy.state_dict())
+    assert torch.equal(new.mask_token[0], legacy.mask_token[0])
+    assert torch.equal(new.mask_token[1], legacy.mask_token[0])
+    gen = torch.Generator().manual_seed(1)
+    ctx = torch.randn(3, 10, 32, generator=gen)
+    ctx_idx = torch.tensor([[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]] * 3)
+    tgt_idx = torch.tensor([[10, 12, 15]] * 3)
+    for group in (0, 1):
+        assert torch.equal(new(ctx, ctx_idx, tgt_idx, mask_group=group), legacy(ctx, ctx_idx, tgt_idx))
+
+
 def test_masked_predictor_shapes_and_permutation_equivariance():
     torch.manual_seed(0)
     pred = MaskedPredictor(num_tokens=12, enc_dim=16, pred_dim=24, depth=2, heads=3).eval()

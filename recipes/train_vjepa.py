@@ -14,8 +14,6 @@ Follows the official V-JEPA setup (facebookresearch/jepa, configs/pretrain/vitl1
 Differences from the official code:
   - A much smaller default model and clip.
   - Learned position embeddings (official: fixed 3D sin-cos) and LayerNorm eps 1e-5 (official 1e-6).
-  - One predictor mask token shared by both mask groups, truncated-normal initialized (official:
-    one zero-initialized token per group).
   - Masks of different sizes within a batch are trimmed to the smallest by a random subset
     (official: the first k indices).
 
@@ -163,7 +161,8 @@ def main() -> None:
     encoder = VideoViTEncoder(args.num_frames, args.img_size, args.patch_size, args.tubelet_size,
                               embed_dim=args.embed_dim, depth=args.depth, heads=args.heads).to(device)  # fmt: skip
     ema = EMAEncoder(encoder).to(device)
-    predictor = MaskedPredictor(encoder.num_tokens, args.embed_dim, args.embed_dim, args.pred_depth, args.heads).to(device)
+    predictor = MaskedPredictor(encoder.num_tokens, args.embed_dim, args.embed_dim, args.pred_depth, args.heads,
+                                num_mask_tokens=len(MASK_GROUPS), zero_init_mask_tokens=True).to(device)  # fmt: skip
     params = [p for m in (encoder, predictor) for p in m.parameters()]
     groups = [
         {"params": [p for p in params if p.ndim > 1], "decay": True},
@@ -209,12 +208,12 @@ def main() -> None:
                 h = ema(vid)
                 h = F.layer_norm(h.float(), (h.size(-1),))
             losses = []
-            for num_blocks, scale in MASK_GROUPS:
+            for mask_group, (num_blocks, scale) in enumerate(MASK_GROUPS):
                 ctx_idx, tgt_idx = (m.to(device) for m in sample_group_masks(
                     vid.size(0), encoder.t_grid, encoder.h_grid, encoder.w_grid, num_blocks, scale, mask_gen))  # fmt: skip
                 tgt = torch.gather(h, 1, tgt_idx.unsqueeze(-1).expand(-1, -1, h.size(-1)))
                 with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                    pred = pred_run(enc_run(vid, mask_indices=ctx_idx), ctx_idx, tgt_idx)
+                    pred = pred_run(enc_run(vid, mask_indices=ctx_idx), ctx_idx, tgt_idx, mask_group=mask_group)
                 losses.append(F.l1_loss(pred.float(), tgt))  # loss_exp = 1 in the official config.
             loss = torch.stack(losses).mean()
 

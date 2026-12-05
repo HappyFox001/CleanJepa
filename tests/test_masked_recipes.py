@@ -178,6 +178,10 @@ def test_masked_recipes_train_online_networks_but_not_the_ema_target(monkeypatch
         module.main()
     (online_has_grad, target_grads), = checked
     assert all(online_has_grad) and all(g is None for g in target_grads)
+    token = made["predictor"].mask_token
+    assert token.shape == ((2, 1, 32) if recipe == "train_vjepa" else (1, 1, 32))
+    if recipe == "train_vjepa":
+        assert not token.any()
 
 
 @pytest.mark.parametrize("recipe", ["train_ijepa", "train_vjepa"])
