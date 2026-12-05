@@ -11,6 +11,11 @@ from helpers import _load_recipe, _toy_args, _toy_data
 
 from cleanjepa import make_adamw
 
+# No DataLoader workers: starting them (by spawn on macOS and Windows) would take most of each test.
+TINY_MASKED_ARGS = [
+    "--embed-dim", "32", "--heads", "4", "--depth", "1", "--pred-depth", "1", "--batch-size", "8", "--num-workers", "0",
+]  # fmt: skip
+
 
 def _masked_data(directory, recipe):
     """Toy-world data for the I-JEPA (frames) and V-JEPA (clips, one environment step apart) recipes."""
@@ -107,7 +112,7 @@ def test_masked_recipes_schedules_and_exact_resume(monkeypatch, tmp_path, recipe
     assert 0.1 < lr0 < 0.5 and lr_end < 0.2 and wd0 == pytest.approx(0.04, abs=1e-4) and wd_end > 0.35
     assert m0 < m_end <= 1.0
 
-    tiny = ["--embed-dim", "32", "--heads", "4", "--depth", "1", "--pred-depth", "1", "--batch-size", "8"]
+    tiny = list(TINY_MASKED_ARGS)
     if recipe == "train_vjepa":
         tiny += ["--num-frames", "4", "--img-size", "28", "--patch-size", "7"]
     name = "ijepa" if recipe == "train_ijepa" else "vjepa"
@@ -165,7 +170,7 @@ def test_masked_recipes_train_online_networks_but_not_the_ema_target(monkeypatch
     monkeypatch.setattr(module, "EMAEncoder", RecordedEMA)
     monkeypatch.setattr(module, "MaskedPredictor", RecordedPredictor)
     monkeypatch.setattr(module, "make_adamw", recorded_adamw)
-    tiny = ["--embed-dim", "32", "--heads", "4", "--depth", "1", "--pred-depth", "1", "--batch-size", "8"]
+    tiny = list(TINY_MASKED_ARGS)
     if recipe == "train_vjepa":
         tiny += ["--num-frames", "4", "--img-size", "28", "--patch-size", "7"]
     monkeypatch.setattr(sys, "argv", [f"{recipe}.py", *_masked_data(tmp_path, recipe), *tiny, "--epochs", "1"])
@@ -179,7 +184,7 @@ def test_masked_recipes_train_online_networks_but_not_the_ema_target(monkeypatch
 def test_masked_recipes_refuse_checkpoints_without_protocol(monkeypatch, tmp_path, recipe):
     # Checkpoints saved before the official mask sampling and schedules have no `protocol` arg;
     # resuming them must fail instead of switching masks and schedules mid-run.
-    tiny = ["--embed-dim", "32", "--heads", "4", "--depth", "1", "--pred-depth", "1", "--batch-size", "8"]
+    tiny = list(TINY_MASKED_ARGS)
     if recipe == "train_vjepa":
         tiny += ["--num-frames", "4", "--img-size", "28", "--patch-size", "7"]
     name = "ijepa" if recipe == "train_ijepa" else "vjepa"
@@ -258,7 +263,8 @@ def test_vjepa2_ac_recipe_trains_resumes_exactly_and_plans(tmp_path):
 
 def test_vjepa2_ac_recipe_loads_a_train_vjepa_encoder(monkeypatch, tmp_path):
     vjepa_args = ["--epochs", "1", "--batch-size", "8", "--num-frames", "4", "--img-size", "16", "--patch-size", "4",
-                  "--embed-dim", "16", "--heads", "2", "--depth", "1", "--pred-depth", "1", "--save-dir", str(tmp_path / "vjepa")]  # fmt: skip
+                  "--embed-dim", "16", "--heads", "2", "--depth", "1", "--pred-depth", "1", "--num-workers", "0",
+                  "--save-dir", str(tmp_path / "vjepa")]  # fmt: skip
     data = _toy_args(tmp_path)
     monkeypatch.setattr(sys, "argv", ["train_vjepa.py", *data, *vjepa_args])
     _load_recipe("train_vjepa").main()

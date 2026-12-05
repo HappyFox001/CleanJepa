@@ -39,7 +39,7 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, Dataset, RandomSampler
+from torch.utils.data import DataLoader, RandomSampler
 
 from cleanjepa import (
     EMAEncoder,
@@ -51,7 +51,7 @@ from cleanjepa import (
     maybe_compile,
     run_metadata,
 )
-from cleanjepa.data import resolve_data
+from cleanjepa.data import HDF5FrameDataset, resolve_data
 from cleanjepa.models import MaskedPredictor
 from cleanjepa.training import resume_mismatches, seed_epoch
 
@@ -115,29 +115,6 @@ def sample_masks(
     return torch.stack(contexts), torch.stack(targets)
 
 
-class FrameDataset(Dataset):
-    """Single uint8 frames (H, W, 3) from an HDF5 `pixels` column."""
-
-    def __init__(self, path: str):
-        import h5py
-        import hdf5plugin  # noqa: F401
-
-        self.path, self._file = path, None
-        with h5py.File(path, "r") as f:
-            self.length = len(f["pixels"])
-
-    def __len__(self) -> int:
-        return self.length
-
-    def __getitem__(self, i: int) -> torch.Tensor:
-        if self._file is None:
-            import h5py
-            import hdf5plugin  # noqa: F401
-
-            self._file = h5py.File(self.path, "r")
-        return torch.from_numpy(self._file["pixels"][i])
-
-
 def schedules(step: int, total: int, args: argparse.Namespace) -> tuple[float, float, float]:
     """(learning rate, weight decay, EMA momentum) for update `step` (0-based) of `total`.
 
@@ -188,7 +165,7 @@ def main() -> None:
     use_scaler = args.amp == "fp16" and device.type == "cuda"
 
     data_path, data_source = resolve_data(args.data)
-    dataset = FrameDataset(data_path)
+    dataset = HDF5FrameDataset(data_path)
     # Reseeded every epoch (below), so a resumed run sees the same batches as an uninterrupted one.
     shuffle_rng = torch.Generator()
     loader = DataLoader(dataset, batch_size=args.batch_size, sampler=RandomSampler(dataset, generator=shuffle_rng),

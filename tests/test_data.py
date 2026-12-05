@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from cleanjepa import gpu_normalize_pixels
-from cleanjepa.data import HDF5TrajectoryDataset
+from cleanjepa.data import HDF5FrameDataset, HDF5TrajectoryDataset
 
 
 def test_hdf5_dataset_windows_and_actions(tmp_path):
@@ -33,6 +33,34 @@ def test_hdf5_dataset_windows_and_actions(tmp_path):
     assert torch.allclose(data[0]["pixels"], gpu_normalize_pixels(raw[0]["pixels"]), atol=1e-5)
     with pytest.raises(ValueError, match="consecutive steps"):
         HDF5TrajectoryDataset(str(path), num_steps=4, frameskip=2, img_size=8)
+
+
+def _frames_h5(tmp_path):
+    """HDF5 file whose frame i is filled with the value i: (6, 4, 5, 3) uint8 pixels."""
+    h5py = pytest.importorskip("h5py")
+    pytest.importorskip("hdf5plugin")
+    np = pytest.importorskip("numpy")
+    path = tmp_path / "frames.h5"
+    with h5py.File(path, "w") as f:
+        f["pixels"] = np.arange(6, dtype=np.uint8).reshape(6, 1, 1, 1) * np.ones((1, 4, 5, 3), np.uint8)
+    return str(path)
+
+
+def test_hdf5_frame_dataset_reads_every_row(tmp_path):
+    data = HDF5FrameDataset(_frames_h5(tmp_path))
+    assert len(data) == 6
+    for i in range(6):
+        assert torch.equal(data[i], torch.full((4, 5, 3), i, dtype=torch.uint8))
+
+
+def test_hdf5_frame_dataset_loads_in_spawned_workers(tmp_path):
+    # Spawn (the default on macOS and Windows) pickles the dataset into each worker; CI on Linux
+    # forks by default, so this path is only covered when the test asks for spawn.
+    data = HDF5FrameDataset(_frames_h5(tmp_path))
+    data[0]  # Opens the file in this process: the handle must not be pickled with the dataset.
+    loader = torch.utils.data.DataLoader(data, batch_size=2, num_workers=2, multiprocessing_context="spawn")
+    frames = torch.cat(list(loader))
+    assert torch.equal(frames[:, 0, 0, 0], torch.arange(6, dtype=torch.uint8))
 
 
 def test_split_episodes_is_disjoint_and_stable():
