@@ -186,8 +186,9 @@ def test_masked_recipes_train_online_networks_but_not_the_ema_target(monkeypatch
 
 @pytest.mark.parametrize("recipe", ["train_ijepa", "train_vjepa"])
 def test_masked_recipes_refuse_checkpoints_without_protocol(monkeypatch, tmp_path, recipe):
-    # Checkpoints saved before the official mask sampling and schedules have no `protocol` arg;
-    # resuming them must fail instead of switching masks and schedules mid-run.
+    # Checkpoints saved before the official mask sampling and schedules have no `protocol` arg, and
+    # V-JEPA official-v1 checkpoints share one mask token between the groups; resuming either must
+    # fail instead of switching masks, schedules or mask tokens mid-run.
     tiny = list(TINY_MASKED_ARGS)
     if recipe == "train_vjepa":
         tiny += ["--num-frames", "4", "--img-size", "28", "--patch-size", "7"]
@@ -197,12 +198,17 @@ def test_masked_recipes_refuse_checkpoints_without_protocol(monkeypatch, tmp_pat
     _load_recipe(recipe).main()
     path = tmp_path / f"{name}_epoch_01.pt"
     ckpt = torch.load(path, map_location="cpu")
-    assert ckpt["args"]["protocol"] == "official-v1"
-    del ckpt["args"]["protocol"]
-    torch.save(ckpt, path)
-    monkeypatch.setattr(sys, "argv", [f"{recipe}.py", *data, *tiny, "--epochs", "1", "--resume", str(path)])  # Only the protocol differs.
-    with pytest.raises(SystemExit, match="protocol mismatch"):
-        _load_recipe(recipe).main()
+    assert ckpt["args"]["protocol"] == ("official-v1" if recipe == "train_ijepa" else "official-v2")
+    older = [None] if recipe == "train_ijepa" else [None, "official-v1"]
+    for protocol in older:  # Only the protocol differs from this run's args.
+        if protocol is None:
+            ckpt["args"].pop("protocol", None)
+        else:
+            ckpt["args"]["protocol"] = protocol
+        torch.save(ckpt, path)
+        monkeypatch.setattr(sys, "argv", [f"{recipe}.py", *data, *tiny, "--epochs", "1", "--resume", str(path)])
+        with pytest.raises(SystemExit, match="protocol mismatch"):
+            _load_recipe(recipe).main()
 
 
 TINY_AC_ARGS = [
