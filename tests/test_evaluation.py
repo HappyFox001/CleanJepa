@@ -83,3 +83,41 @@ def test_results_format_and_summary(tmp_path, monkeypatch, capsys):
     _load_recipe("summarize_results").main()
     table = capsys.readouterr().out
     assert "| sigreg | 0.600 ±" in table and "(n=2)" in table
+
+
+def test_summarize_results_planning_table(tmp_path, monkeypatch, capsys):
+    from cleanjepa.results import make_result, write_result
+
+    rows = [
+        ("square", "lewm", 0.40),
+        ("square", "lewm", 0.60),
+        ("square", "lpwm", 0.80),
+        ("grid", "lpwm", 0.20),
+        ("grid", "lpwm", 0.40),
+    ]
+    for i, (env, preset, value) in enumerate(rows):
+        config = {"env": env, "model": {"preset": preset}}
+        write_result(tmp_path / f"r{i}.json", make_result("plan", {"success_rate": value}, config))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "summarize_results.py",
+            str(tmp_path / "*.json"),
+            "--pivot-row",
+            "config.env",
+            "--pivot-col",
+            "config.model.preset",
+            "--pivot-metric",
+            "success_rate",
+            "--pivot-order",
+            "lewm,lpwm",
+        ],
+    )
+    _load_recipe("summarize_results").main()
+    assert capsys.readouterr().out == (
+        "| config.env | lewm | lpwm |\n"
+        "|---|---|---|\n"
+        "| grid | – | 0.30 ± 1.27 |\n"
+        "| square | 0.50 ± 1.27 | 0.80 |\n"
+    )
