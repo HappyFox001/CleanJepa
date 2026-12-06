@@ -17,8 +17,9 @@ from cleanjepa import (
     build_planner,
 )
 from cleanjepa.checkpoint import load_world_model
-from cleanjepa.models import MaskedPredictor
+from cleanjepa.models import MaskedPredictor, build_encoder, register_encoder
 from cleanjepa.models.ac_predictor import block_causal_mask, rope_rotate
+from cleanjepa.models.encoders import ENCODERS
 from cleanjepa.models.predictor import rep_relu
 from cleanjepa.models.vit import TransformerBlock
 
@@ -175,6 +176,31 @@ def test_no_projector_predicts_raw_frozen_features():
         JEPAWorldModel(frozen, embed_dim=16, **kwargs)
     with pytest.raises(ValueError, match="relu_out"):
         JEPAWorldModel(frozen, embed_dim=32, relu_out=True, **kwargs)
+
+
+def test_encoder_registry_dispatches_and_reports_errors():
+    cfg = {"img_size": 28, "patch_size": 7, "embed_dim": 32, "enc_depth": 1, "enc_heads": 4}
+    # Checkpoints from before --encoder existed have no key and are ViT models.
+    assert isinstance(build_encoder(cfg), ViTEncoder)
+    assert isinstance(build_encoder({**cfg, "encoder": "vit"}), ViTEncoder)
+    with pytest.raises(ValueError, match="Unknown encoder"):
+        build_encoder({**cfg, "encoder": "missing"})
+    with pytest.raises(ValueError, match="patch_size"):
+        build_encoder({"encoder": "vit", "img_size": 28})
+    with pytest.raises(ValueError, match="already registered"):
+        register_encoder("vit", lambda _: None)
+
+    class Registered(ViTEncoder):
+        pass
+
+    register_encoder("registered-test", lambda c: Registered(
+        img_size=int(c["img_size"]), patch_size=int(c["patch_size"]), embed_dim=int(c["embed_dim"]),
+        depth=int(c["enc_depth"]), heads=int(c["enc_heads"]),
+    ))
+    try:
+        assert isinstance(build_encoder({**cfg, "encoder": "registered-test"}), Registered)
+    finally:
+        ENCODERS.pop("registered-test")
 
 
 def test_rep_relu_keeps_exact_zeros_and_gelu_gradient():

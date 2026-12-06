@@ -62,6 +62,8 @@ from cleanjepa.models import (
     VideoViTEncoder,
     ViTEncoder,
     VJEPA2ACWorldModel,
+    build_encoder,
+    register_encoder,
 )
 
 # Planners
@@ -142,6 +144,8 @@ __all__ = [
     "VideoViTEncoder",
     "ViTEncoder",
     "VJEPA2ACWorldModel",
+    "build_encoder",
+    "register_encoder",
     # Planners
     "CEMSolver",
     "DirectPlanner",

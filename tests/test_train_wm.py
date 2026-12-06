@@ -96,6 +96,46 @@ def test_safetensors_export_matches_the_checkpoint(monkeypatch, tmp_path):
     assert all(torch.equal(v, loaded.state_dict()[k]) for k, v in rebuilt.state_dict().items())
 
 
+def test_custom_encoder_round_trips_through_a_checkpoint(monkeypatch, tmp_path):
+    from cleanjepa.models import ViTEncoder, register_encoder
+    from cleanjepa.models.encoders import ENCODERS
+
+    class RegisteredEncoder(ViTEncoder):
+        pass
+
+    register_encoder(
+        "registered-test",
+        lambda c: RegisteredEncoder(
+            img_size=int(c["img_size"]),
+            patch_size=int(c["patch_size"]),
+            embed_dim=int(c["embed_dim"]),
+            depth=int(c["enc_depth"]),
+            heads=int(c["enc_heads"]),
+        ),
+    )
+    try:
+        train_wm = _load_recipe("train_wm")
+        monkeypatch.setattr(train_wm, "HDF5TrajectoryDataset", _NormalizedDataset)
+        run = tmp_path / "run"
+        _train(
+            monkeypatch,
+            train_wm,
+            "--data",
+            _placeholder_data(tmp_path),
+            "--epochs",
+            "1",
+            "--encoder",
+            "registered-test",
+            "--save-dir",
+            str(run),
+        )
+        model, cfg, _ = load_world_model(str(run / "epoch_01.pt"))
+        assert isinstance(model.encoder, RegisteredEncoder)
+        assert cfg["encoder"] == "registered-test"
+    finally:
+        ENCODERS.pop("registered-test")
+
+
 def test_resume_refuses_an_inference_only_export(monkeypatch, tmp_path):
     train_wm = _load_recipe("train_wm")
     monkeypatch.setattr(train_wm, "HDF5TrajectoryDataset", _NormalizedDataset)

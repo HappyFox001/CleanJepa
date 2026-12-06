@@ -30,11 +30,11 @@ from pathlib import Path
 import torch
 
 from cleanjepa.models import (
-    FrozenDINOv2Encoder,
     IntentActionActor,
     JEPAWorldModel,
     LeWAM,
     ViTEncoder,
+    build_encoder,
 )
 from cleanjepa.regularizers import DSReg
 
@@ -102,16 +102,7 @@ def build_world_model(
             action_head=cfg["action_head"], state_head=cfg["state_head"], flow_alpha_act=cfg["flow_alpha_act"],
             flow_alpha_state=cfg["flow_alpha_state"],
         ).to(device)  # fmt: skip
-    if cfg.get("encoder", "vit") == "dinov2":
-        encoder = FrozenDINOv2Encoder(model_name=cfg.get("dinov2_model", "dinov2_vits14"), img_size=img_size)
-    else:
-        encoder = ViTEncoder(
-            img_size=img_size,
-            patch_size=patch_size,
-            embed_dim=cfg["embed_dim"],
-            depth=cfg["enc_depth"],
-            heads=cfg["enc_heads"],
-        )
+    encoder = build_encoder({**cfg, "img_size": img_size, "patch_size": patch_size})
     intent_actor = None
     if cfg.get("intact", False):  # Checkpoints from before INTACT have no actor.
         intent_actor = IntentActionActor(
@@ -222,7 +213,7 @@ def save_world_model(
         cfg["patch_size"] = encoder.patch_size
     arch = arch_of(cfg)
     required = _REQUIRED_ARGS[arch]
-    if arch == "jepa" and cfg.get("encoder", "vit") != "dinov2":
+    if arch == "jepa" and cfg.get("encoder", "vit") == "vit":
         required += ("enc_depth", "enc_heads")
     missing = [key for key in required if key not in cfg]
     if missing:

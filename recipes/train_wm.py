@@ -121,14 +121,13 @@ from torch.utils.data import DataLoader, Dataset, DistributedSampler, RandomSamp
 from cleanjepa import (
     SADL,
     DSReg,
-    FrozenDINOv2Encoder,
     IntentActionActor,
     JEPAWorldModel,
     RDMReg,
     SIGReg,
     VICReg,
-    ViTEncoder,
     all_gather_with_grad,
+    build_encoder,
     cleanup_distributed,
     enable_determinism,
     enable_fast_math,
@@ -229,7 +228,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--val-split-seed", type=int, default=0, help="Fixes which episodes are held out, independent of --seed.")
     p.add_argument("--val-batches", type=int, default=20, help="Validation batches evaluated after each epoch.")
     # Architecture / composition
-    p.add_argument("--encoder", choices=["vit", "dinov2"], default="vit", help="Trainable ViT or frozen DINOv2 (DINO-WM).")
+    p.add_argument(
+        "--encoder",
+        default="vit",
+        help="Trainable ViT (vit), frozen DINOv2 (dinov2), or a name registered with register_encoder.",
+    )
     p.add_argument("--dinov2-model", type=str, default="dinov2_vits14")
     p.add_argument("--rep", choices=["cls", "patches"], default="cls")
     p.add_argument("--pool", type=int, default=2, help="Spatial avg-pool factor when --rep patches.")
@@ -590,16 +593,7 @@ def main() -> None:
             num_workers=args.num_workers, pin_memory=(device.type == "cuda"),
         )  # fmt: skip
 
-    if args.encoder == "dinov2":
-        encoder = FrozenDINOv2Encoder(model_name=args.dinov2_model, img_size=img_size)
-    else:
-        encoder = ViTEncoder(
-            img_size=img_size,
-            patch_size=patch_size,
-            embed_dim=args.embed_dim,
-            depth=args.enc_depth,
-            heads=args.enc_heads,
-        )
+    encoder = build_encoder({**vars(args), "img_size": img_size, "patch_size": patch_size})
     model = JEPAWorldModel(
         encoder=encoder,
         action_dim=action_dim,
