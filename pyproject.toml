@@ -19,6 +19,9 @@ Repository = "https://github.com/HappyFox001/CleanJepa"
 Issues = "https://github.com/HappyFox001/CleanJepa/issues"
 
 [project.optional-dependencies]
+export = [
+    "safetensors>=0.4",
+]
 wm = [
     "h5py>=3.10",
     "hdf5plugin>=4.4",
@@ -29,6 +32,7 @@ logging = [
     "wandb>=0.16",
 ]
 dev = [
+    "safetensors>=0.4",
     "pytest>=8.0",
     "ruff>=0.4",
 ]
