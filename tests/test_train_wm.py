@@ -544,3 +544,43 @@ def test_projector_batchnorm_running_stats_lag_early_in_training(monkeypatch, tm
     refreshed_loss, refreshed_std = evaluate(False, refresh=True)
     assert refreshed_std == pytest.approx(train_std, rel=0.05)
     assert refreshed_loss == pytest.approx(train_loss, rel=0.05)
+
+
+def test_train_wm_sadl_logs_the_bridge_and_resumes_exactly(monkeypatch, tmp_path):
+    train_wm = _load_recipe("train_wm")
+    rows = _step_rows(monkeypatch, tmp_path / "sadl", "--epochs", "2", "--sadl-weight", "0.01", train_wm=train_wm)
+    assert all(math.isfinite(row["sadl_loss"]) and 0.0 <= row["sadl_channel"] <= 1.0 for row in rows)
+    # The loss is the LeWM loss plus the weighted bridge.
+    for row in rows:
+        lewm = row["pred_loss"] + 0.09 * row["reg_loss"]
+        assert row["loss"] == pytest.approx(lewm + 0.01 * row["sadl_loss"], rel=1e-4, abs=1e-6)
+    assert torch.load(tmp_path / "sadl" / "epoch_02.pt", map_location="cpu")["args"]["sadl_weight"] == 0.01
+
+    # The bridge changes training: the same seed without it ends with other weights.
+    _step_rows(monkeypatch, tmp_path / "plain", "--epochs", "2", train_wm=train_wm)
+    sadl, plain = (torch.load(tmp_path / d / "epoch_02.pt", map_location="cpu")["model"] for d in ("sadl", "plain"))
+    assert any(not torch.equal(sadl[k], plain[k]) for k in sadl)
+
+    # Exact resume, and a resume that drops the bridge is refused.
+    args = [*_toy_args(tmp_path / "sadl"), *LOGIC_ARGS, "--epochs", "2", "--sadl-weight", "0.01"]
+    resume = ["--resume", str(tmp_path / "sadl" / "epoch_01.pt")]
+    _train(monkeypatch, train_wm, *args, *resume, "--save-dir", str(tmp_path / "resumed"))
+    again = torch.load(tmp_path / "resumed" / "epoch_02.pt", map_location="cpu")["model"]
+    assert all(torch.equal(sadl[k], again[k]) for k in sadl)
+    with pytest.raises(SystemExit, match="mismatch.*sadl_weight"):
+        _train(monkeypatch, train_wm, *args[:-2], *resume)
+
+
+def test_train_wm_sadl_needs_sigreg_cls_and_a_projector(monkeypatch, tmp_path):
+    train_wm = _load_recipe("train_wm")
+    for extra in (["--reg", "vicreg"], ["--rep", "patches"], ["--no-projector", "--embed-dim", "32"]):
+        with pytest.raises(SystemExit):
+            _train(monkeypatch, train_wm, *_toy_args(tmp_path), "--sadl-weight", "0.01", *extra)
+    # Checkpoints saved before the flag existed trained without the bridge.
+    _train(monkeypatch, train_wm, *_toy_args(tmp_path), "--epochs", "2", "--save-dir", str(tmp_path / "old"))
+    path = tmp_path / "old" / "epoch_01.pt"
+    ckpt = torch.load(path, map_location="cpu")
+    del ckpt["args"]["sadl_weight"]
+    torch.save(ckpt, path)
+    _train(monkeypatch, train_wm, *_toy_args(tmp_path), "--epochs", "2", "--resume", str(path), "--save-dir", str(tmp_path / "new"))
+    assert (tmp_path / "new" / "epoch_02.pt").exists()

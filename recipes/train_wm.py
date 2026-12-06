@@ -4,7 +4,8 @@ Supports composing any combination of:
   - Encoder        : vit (trainable ViT) | dinov2 (frozen DINOv2 for DINO-WM)
   - Representation : cls (LeWM) | patches (Token-JEPA)
   - Prediction head: direct | residual
-  - Anti-collapse  : sigreg (LeWM) | rdmreg (LpWM) | vicreg | none (frozen targets or ablations)
+  - Anti-collapse  : sigreg (LeWM) | rdmreg (LpWM) | vicreg | none (frozen targets or ablations),
+                     optionally with the SADL bridge on the encoder features (--sadl-weight)
   - Experiment infra: AMP (--amp bf16|fp16), --compile, collapse diagnostics, JSONL / W&B logging, --resume
   - Multi-GPU: launch with torchrun; --batch-size is the global batch, split evenly across ranks
 
@@ -32,6 +33,16 @@ Examples:
 
   # DINO-WM-style: predict raw frozen DINOv2 features, which cannot collapse (no projector or regularizer)
   python recipes/train_wm.py --data /path/to/pusht_c1.h5 --encoder dinov2 --rep patches --pool 1 --no-projector --embed-dim 384 --reg none
+
+  # LeWM with the SADL bridge (weight 0.01 as in the official runs)
+  python recipes/train_wm.py --data /path/to/pusht_c1.h5 --preset lewm --sadl-weight 0.01
+
+SADL (`--sadl-weight`, arXiv:2611.21596) adds `sadl_weight * bridge` to the LeWM loss, where the
+bridge compares the CLS encoder features with the projected embeddings (`cleanjepa.SADL`).
+Differences from the official SADL code (github.com/zju3dv/SADL, commit 45dc31a): this LeWM
+recipe trains on windows of history_size + 1 frames, not the official INTACT-based trainer, the
+statistics pool the global batch instead of the official per-task logical groups, and its fused
+or streaming execution paths are not used.
 """
 
 from __future__ import annotations
@@ -47,6 +58,7 @@ from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, Dataset, DistributedSampler, RandomSampler
 
 from cleanjepa import (
+    SADL,
     FrozenDINOv2Encoder,
     JEPAWorldModel,
     RDMReg,
@@ -87,7 +99,7 @@ RESUME_FREE_ARGS = {
 # Values that checkpoints saved before these flags existed were trained with.
 LEGACY_ARGS = {
     "factorized": False, "no_projector": False, "sigreg_quadrature": "hermite", "val_fraction": 0.0, "val_split_seed": 0,
-    "projector_act": "silu", "vicreg_std_correction": 0,
+    "projector_act": "silu", "vicreg_std_correction": 0, "sadl_weight": 0.0,
 }  # fmt: skip
 # Settings that only matter for one regularizer.
 REG_ARGS = {
@@ -159,6 +171,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--rdm-p", type=float, default=1.0, help="RDMReg target shape: 1 = rectified Laplace (LpWM), 2 = Gaussian.")
     p.add_argument("--rdm-mu", type=float, default=0.0, help="RDMReg target mean before rectification.")
     p.add_argument("--vicreg-std-correction", type=int, choices=[0, 1], default=1, help="VICReg std: 1 = unbiased (official), 0 = biased.")
+    p.add_argument("--sadl-weight", type=float, default=0.0,
+                   help="Weight of the SADL bridge on the encoder features (0 = off; official 0.01). Needs --reg sigreg, --rep cls, and a projector.")
     # Optimization & runtime
     p.add_argument("--epochs", type=int, default=10)
     p.add_argument("--batch-size", type=int, default=128)
@@ -189,6 +203,11 @@ def parse_args() -> argparse.Namespace:
     # Resolve defaults here so that checkpoints record the values that were actually used.
     if args.reg_weight is None:
         args.reg_weight = DEFAULT_REG_WEIGHT[args.reg]
+    if args.sadl_weight < 0:
+        p.error("--sadl-weight must be non-negative.")
+    if args.sadl_weight > 0 and (args.reg != "sigreg" or args.rep != "cls" or args.no_projector):
+        # The bridge measures the encoder -> projector channel against SIGReg's collapse energy.
+        p.error("--sadl-weight needs --reg sigreg, --rep cls, and a projector.")
     return args
 
 
@@ -199,11 +218,12 @@ class WorldModelStep(nn.Module):
         super().__init__()
         self.model, self.history_size = model, history_size
 
-    def forward(self, pixels: torch.Tensor, actions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """(B, T, C, H, W), (B, T, A) -> embeddings (B, T, ...) and predictions (B, history_size, ...)."""
-        emb = self.model.encode_pixels(pixels)
+    def forward(self, pixels: torch.Tensor, actions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """(B, T, C, H, W), (B, T, A) -> encoder features (B, T, ...), embeddings (B, T, ...), and
+        predictions (B, history_size, ...)."""
+        feat, emb = self.model.encode_features(pixels)
         act = self.model.encode_actions(actions)
-        return emb, self.model.predict(emb[:, : self.history_size], act[:, : self.history_size])
+        return feat, emb, self.model.predict(emb[:, : self.history_size], act[:, : self.history_size])
 
 
 def make_train_loader(
@@ -392,6 +412,7 @@ def main() -> None:
         reg_fn = None
         if main_rank and not (args.encoder == "dinov2" and args.no_projector):
             print("[CleanJepa] WARNING: --reg none with trainable targets is expected to collapse (ablation only).")
+    sadl_fn = SADL(reg_fn) if args.sadl_weight > 0 else None
 
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     optimizer = make_adamw(trainable_params, lr=args.lr, weight_decay=args.weight_decay, device=device)
@@ -487,7 +508,7 @@ def main() -> None:
             last_pixels, last_actions = pixels, actions
 
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                emb, pred_emb = step_module(pixels, actions)
+                feat, emb, pred_emb = step_module(pixels, actions)
                 pred_loss = (pred_emb.float() - emb[:, 1:].float()).pow(2).mean()
                 # Regularizers measure spread across the batch, so they see the global batch: with
                 # all_gather_with_grad and DDP's gradient averaging this matches single-GPU training.
@@ -501,6 +522,10 @@ def main() -> None:
                     reg_loss, reg_stats = reg_fn(emb_all)
 
                 loss = pred_loss + args.reg_weight * reg_loss
+                if sadl_fn is not None:
+                    sadl_loss, sadl_stats = sadl_fn(all_gather_with_grad(feat), emb_all, reg_loss)
+                    reg_stats = {**reg_stats, "sadl_loss": sadl_loss.detach(), **sadl_stats}
+                    loss = loss + args.sadl_weight * sadl_loss
 
             optimizer.zero_grad(set_to_none=True)
             if scaler is not None:

@@ -63,7 +63,7 @@ from cleanjepa.planners import (
 from cleanjepa.provenance import file_fingerprint, run_metadata
 
 # Regularizers
-from cleanjepa.regularizers import EMAEncoder, RDMReg, SIGReg, VICReg
+from cleanjepa.regularizers import SADL, EMAEncoder, RDMReg, SIGReg, VICReg
 
 # Result files
 from cleanjepa.results import load_results, make_result, summarize, write_result
@@ -127,6 +127,7 @@ __all__ = [
     # Regularizers
     "EMAEncoder",
     "RDMReg",
+    "SADL",
     "SIGReg",
     "VICReg",
     # Result files

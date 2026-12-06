@@ -121,13 +121,25 @@ class JEPAWorldModel(nn.Module):
 
     def encode_pixels(self, pixels: torch.Tensor) -> torch.Tensor:
         """pixels: (B, T, C, H, W) -> (B, T, D) for cls or (B, T, N, D) for patches."""
+        return self.encode_features(pixels)[1]
+
+    def encode_features(self, pixels: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Encoder features before the projector and the projected embeddings.
+
+        Args:
+            pixels: (B, T, C, H, W).
+
+        Returns:
+            feat: (B, T, De) for cls or (B, T, N, De) for patches, where De is the encoder width.
+            emb: (B, T, D) for cls or (B, T, N, D) for patches.
+        """
         B, T = pixels.shape[:2]
         flat = pixels.reshape(B * T, *pixels.shape[2:])
         feat = self.encoder(flat, return_tokens=self.representation, pool=self.pool)
         emb = self.projector(feat)
         if self.representation == "cls":
-            return emb.reshape(B, T, self.embed_dim)
-        return emb.reshape(B, T, feat.size(1), self.embed_dim)
+            return feat.reshape(B, T, feat.size(-1)), emb.reshape(B, T, self.embed_dim)
+        return feat.reshape(B, T, *feat.shape[1:]), emb.reshape(B, T, feat.size(1), self.embed_dim)
 
     def encode_actions(self, actions: torch.Tensor) -> torch.Tensor:
         """actions: (..., action_dim) -> (..., embed_dim)."""

@@ -43,6 +43,10 @@ def test_cls_world_model_sigreg():
 
     emb = model.encode_pixels(pixels)
     assert emb.shape == (8, 4, 32)
+    # encode_features returns the encoder output that the projector maps to these embeddings.
+    feat, emb_again = model.encode_features(pixels)
+    assert torch.equal(emb_again, emb)
+    assert torch.equal(model.projector(feat.reshape(32, -1)).reshape(8, 4, 32), emb)
     act = model.encode_actions(actions)
     pred = model.predict(emb[:, :3], act[:, :3])
     assert pred.shape == (8, 3, 32)

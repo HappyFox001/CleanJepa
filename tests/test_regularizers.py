@@ -300,3 +300,150 @@ def test_rdmreg_target_matches_official_sampler():
             official = mu + reg.sigma * torch.randn(400_000)
         ours = reg.sample_target((400_000,), torch.device("cpu"))
         assert torch.allclose(ours.quantile(qs), torch.relu(official).quantile(qs), atol=0.02)
+
+
+# --- SADL -------------------------------------------------------------------------------------
+# The official SADL code (github.com/zju3dv/SADL, src/model/collapse_study/regularizers.py at commit
+# 45dc31a; MIT License, Copyright (c) 2026 the SADL authors), transcribed for the mode its world-model
+# training uses (`CanonicalCapacityMatching(mode="reference_excitation_free_energy", demand_alpha=0.5,
+# ridge=1e-3, snr=9.0)`), with the environment-variable fast paths and diagnostics removed.
+
+
+def _official_canonical_capacity_fraction(h_cls, projected_latents, *, ridge, snr, eps):
+    z_batch_first = projected_latents.transpose(0, 1)
+    h = h_cls.reshape(-1, h_cls.size(-1)).float()
+    z = z_batch_first.reshape(-1, z_batch_first.size(-1)).float()
+    h = h - h.mean(dim=0, keepdim=True)
+    z = z - z.mean(dim=0, keepdim=True)
+    denominator = float(h.size(0))
+    covariance_h = h.T @ h / denominator
+    covariance_z = z.T @ z / denominator
+    covariance_hz = h.T @ z / denominator
+    scale_h = covariance_h.diagonal().mean().clamp_min(eps)
+    scale_z = covariance_z.diagonal().mean().clamp_min(eps)
+    eye_h = torch.eye(h.size(1), device=h.device, dtype=h.dtype)
+    eye_z = torch.eye(z.size(1), device=z.device, dtype=z.dtype)
+    chol_h = torch.linalg.cholesky(covariance_h + ridge * scale_h * eye_h)
+    chol_z = torch.linalg.cholesky(covariance_z + ridge * scale_z * eye_z)
+    left_whitened = torch.linalg.solve_triangular(chol_h, covariance_hz, upper=False)
+    canonical = torch.linalg.solve_triangular(chol_z, left_whitened.T, upper=False).T
+    if canonical.size(0) <= canonical.size(1):
+        gram = canonical @ canonical.T
+    else:
+        gram = canonical.T @ canonical
+    rank = gram.size(0)
+    identity = torch.eye(rank, device=gram.device, dtype=gram.dtype)
+    sign, logdet = torch.linalg.slogdet(identity + snr * gram)
+    maximum = rank * math.log1p(snr)
+    return (logdet / maximum).clamp(0.0, 1.0)
+
+
+def _official_relative_excitation_capacity_fraction(values, *, snr, eps):
+    flat = values.reshape(-1, values.size(-1)).float()
+    centered = flat - flat.mean(dim=0, keepdim=True)
+    covariance = centered.T @ centered / float(flat.size(0))
+    total_energy = flat.square().mean().clamp_min(eps)
+    relative_covariance = covariance / total_energy
+    identity = torch.eye(relative_covariance.size(0), dtype=relative_covariance.dtype)
+    sign, logdet = torch.linalg.slogdet(identity + snr * relative_covariance)
+    maximum = relative_covariance.size(0) * math.log1p(snr)
+    return (logdet / maximum).clamp(0.0, 1.0)
+
+
+def _official_sadl_bridge(output_regularizer, h_cls, projected_latents, output_loss):
+    """The bridge term of `CanonicalCapacityMatching.forward` (bridge_weight = 1).
+
+    h_cls: (B, T, Dh); projected_latents: (T, B, D), as the official trainer passes them."""
+    ridge, snr, eps, demand_alpha = 1e-3, 9.0, 1e-6, 0.5
+    capacity = _official_canonical_capacity_fraction(
+        h_cls.float(), projected_latents.detach().float(), ridge=ridge, snr=snr, eps=eps
+    )
+    with torch.no_grad():  # `_collapse_reference`
+        output_energy_scale = output_regularizer(torch.zeros(projected_latents.shape)).float().reshape(())
+    input_capacity = _official_relative_excitation_capacity_fraction(h_cls.float(), snr=snr, eps=eps)
+    with torch.no_grad():
+        output_excitation_capacity = _official_relative_excitation_capacity_fraction(
+            projected_latents.detach(), snr=snr, eps=eps
+        )
+    mincut_capacity = torch.minimum(input_capacity, capacity)
+    output_free_energy = (output_loss.float() / output_energy_scale).detach()
+    external_demand = (1.0 - output_free_energy).clamp(0.0, 1.0)
+    attainable_demand = output_excitation_capacity
+    target_health = external_demand.pow(1.0 - demand_alpha) * attainable_demand.pow(demand_alpha)
+    path_demand_free_energy = -torch.log(target_health + eps)
+    capacity_gap = torch.relu(-torch.log(mincut_capacity + eps) - path_demand_free_energy)
+    return capacity_gap.square()
+
+
+def _sadl_inputs(h_scale, seed=0):
+    """Encoder features h (B, T, Dh) built from a rank-2 signal plus `h_scale` noise and a large shared
+    mean, and well-spread embeddings z (B, T, D) that depend on the same signal."""
+    g = torch.Generator().manual_seed(seed)
+    signal = torch.randn(32, 3, 2, generator=g)
+    h = signal @ torch.randn(2, 24, generator=g) + 5.0 + h_scale * torch.randn(32, 3, 24, generator=g)
+    z = torch.randn(32, 3, 16, generator=g) + signal @ torch.randn(2, 16, generator=g)
+    return h, z
+
+
+@pytest.mark.parametrize("h_scale", [0.01, 1.0])
+def test_sadl_bridge_and_gradient_match_official(h_scale):
+    from cleanjepa import SADL
+
+    h, z = _sadl_inputs(h_scale)
+    output_loss = SIGReg()(z)
+    h_ours = h.clone().requires_grad_(True)
+    ours, stats = SADL(SIGReg())(h_ours, z, output_loss)
+    h_off = h.clone().requires_grad_(True)
+    official = _official_sadl_bridge(_OfficialLeWMSIGReg(), h_off, z.transpose(0, 1), output_loss)
+    assert ours.item() > 0  # Collapsed (0.01) and partly collapsed (1.0) encoders both open the bridge.
+    assert ours.item() == pytest.approx(official.item(), rel=1e-5)
+    ours.backward()
+    official.backward()
+    assert torch.allclose(h_ours.grad, h_off.grad, rtol=1e-4, atol=1e-9)
+    supply = torch.minimum(stats["sadl_source"], stats["sadl_channel"])
+    assert supply.item() < stats["sadl_demand"].item()
+
+
+def test_sadl_bridge_is_exactly_zero_at_output_collapse_and_never_touches_z():
+    from cleanjepa import SADL
+
+    h, z = _sadl_inputs(0.01)
+    sadl = SADL(SIGReg())
+    # At complete output collapse D(z) = D(0), so there is no demand and the bridge is exactly zero.
+    zeros = torch.zeros_like(z)
+    loss, _ = sadl(h, zeros, SIGReg()(zeros))
+    assert loss.item() == 0.0
+    assert _official_sadl_bridge(_OfficialLeWMSIGReg(), h, zeros.transpose(0, 1), SIGReg()(zeros)).item() == 0.0
+    # Only h gets gradients, even when z requires grad.
+    z = z.clone().requires_grad_(True)
+    h = h.clone().requires_grad_(True)
+    loss, _ = sadl(h, z, SIGReg()(z))
+    loss.backward()
+    assert z.grad is None and h.grad.abs().sum() > 0
+
+
+def test_sadl_collapse_energy_is_closed_form_and_keeps_the_rng_stream():
+    from cleanjepa import SADL
+
+    # Zeros project to zero on every direction, so D(0) = B * sum_k w_k (1 - phi_k)^2 for any draw.
+    reg = SIGReg()
+    expected = 32 * ((1 - reg.phi).square() @ reg.weights)
+    torch.manual_seed(0)
+    before = torch.rand(1)
+    torch.manual_seed(0)
+    d0 = SADL(reg).collapse_energy(torch.empty(32, 3, 16))
+    assert torch.equal(torch.rand(1), before)
+    assert d0.item() == pytest.approx(expected.item(), rel=1e-6)
+
+
+def test_capacities_are_scale_and_rotation_invariant():
+    from cleanjepa.regularizers.sadl import canonical_capacity, excitation_capacity
+
+    g = torch.Generator().manual_seed(0)
+    h, z = torch.randn(256, 8, generator=g), torch.randn(256, 6, generator=g)
+    q = torch.linalg.qr(torch.randn(8, 8, generator=g))[0]
+    assert canonical_capacity(3.0 * h @ q, z).item() == pytest.approx(canonical_capacity(h, z).item(), rel=1e-4)
+    assert excitation_capacity(3.0 * h @ q).item() == pytest.approx(excitation_capacity(h).item(), rel=1e-4)
+    # A constant feature has no centered energy and no capacity; an isotropic one is near the maximum.
+    assert excitation_capacity(torch.ones(256, 8)).item() == 0.0
+    assert excitation_capacity(torch.randn(4096, 8, generator=g)).item() > 0.98
