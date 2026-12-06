@@ -1,4 +1,4 @@
-"""Post-hoc disentanglement of a frozen JEPA representation: DSReg.
+"""Post-hoc disentanglement of a frozen JEPA representation: DSReg and SplitJEPA block recovery.
 
 LeJEPA's SIGReg makes a representation of a Gaussian latent world identifiable only up to a
 rotation, `h(z) = Q z`. The functions here pick a rotation of a frozen, whitened representation
@@ -12,8 +12,16 @@ with no decoder, reconstruction, or labels.
   the same observed variables (Structural Diversity), `z_tilde = R h` recovers each latent up to
   sign and permutation; latents whose footprints coincide are recovered only up to a rotation
   among themselves.
+- SplitJEPA block recovery (Hua, Liu, Zhao, Zheng, "SplitJEPA: Learning Invariant and Variant
+  Latent Worlds without Reconstruction", arXiv:2610.12349): given matched pairs that share the
+  invariant latents `z_H` and differ in the variant latents `z_L`, the pair differences of the
+  whitened representation vary only along the variant subspace. The eigenvectors of their
+  covariance, smallest variance first, give a rotation whose leading columns span the invariant
+  block (`fit_block_rotation`). When the variant latents vary in every direction across pairs
+  (full-rank variation), the two blocks are identified up to an orthogonal transformation within
+  each; `block_recovery` scores them.
 
-`latent_mcc` scores recovery against known latents, as both papers do. Samples are rows
+`latent_mcc` and `block_recovery` score recovery against known latents, as the papers do. Samples are rows
 throughout: `h: (n, d)`, `x: (n, p)`, and a rotation `R: (d, d)` maps `h` to `h @ R.T`.
 """
 
@@ -306,3 +314,72 @@ def linear_r2(x_train: torch.Tensor, y_train: torch.Tensor, x_test: torch.Tensor
     residual = (y - design(x_test) @ coef).square().sum()
     total = (y - y.mean(0)).square().sum().clamp_min(1e-12)
     return (1 - residual / total).item()
+
+
+def fit_block_rotation(h_a: torch.Tensor, h_b: torch.Tensor) -> torch.Tensor:
+    """SplitJEPA's block rotation from matched pairs of a whitened representation.
+
+    `h_a[i]` and `h_b[i]` encode two observations that share the invariant latents and differ in
+    the variant ones. The rotation's columns are the eigenvectors of the covariance of the
+    centred differences `h_a - h_b`, in ascending order of variance: the leading `d_H` columns of
+    `h @ rotation` form the invariant block, the rest the variant block. Choosing `d_H` is the
+    caller's; a gap in the difference variances marks it.
+
+    Args:
+        h_a: (n, d) whitened representation of the first observations (see `whiten`).
+        h_b: (n, d) of their matched partners, mapped with the same whitening.
+
+    Returns:
+        (d, d) orthogonal rotation, in the dtype of `h_a`.
+    """
+    if h_a.ndim != 2 or h_a.shape != h_b.shape or h_a.size(0) < 2:
+        raise ValueError(f"Expected h_a and h_b of the same shape (n, d), n >= 2, got {tuple(h_a.shape)} and {tuple(h_b.shape)}")
+    delta = (h_a.detach() - h_b.detach()).to(torch.float64)
+    delta = delta - delta.mean(dim=0)
+    _, evecs = torch.linalg.eigh(delta.T @ delta / (delta.size(0) - 1))  # Ascending eigenvalues.
+    return evecs.to(h_a.dtype)
+
+
+@torch.no_grad()
+def block_recovery(
+    z_train: torch.Tensor,
+    h_train: torch.Tensor,
+    z_test: torch.Tensor,
+    h_test: torch.Tensor,
+    num_invariant: int,
+) -> dict[str, float]:
+    """SplitJEPA's block-recovery metrics on held-out samples.
+
+    The first `num_invariant` columns of `z` are the invariant latents and the first
+    `num_invariant` columns of `h` the invariant block (e.g. `h @ fit_block_rotation(...)`); the
+    rest are the variant latents and block. The affine map `h ~= A z + b` is fitted on the
+    training samples.
+
+    Args:
+        z_train, z_test: (n, m) and (n', m) true latents.
+        h_train, h_test: (n, d) and (n', d) representation, d >= m.
+        num_invariant: m_H, with 1 <= m_H < m.
+
+    Returns:
+        `global_r2`: held-out R^2 of `A z + b` for `h`.
+        `invariant_r2`, `variant_r2`: held-out R^2 of each latent block from its own block of `h`.
+        `a12_fro`: Frobenius norm of `A[:m_H, m_H:]`, the variant latents leaking into the
+            invariant block; `a21_fro`: of `A[m_H:, :m_H]`, the reverse. Lower is better.
+        `block_purity`: share of `A`'s squared norm outside those two blocks. Higher is better.
+    """
+    k = num_invariant
+    if not 1 <= k < z_train.size(1):
+        raise ValueError(f"num_invariant={k} must be in [1, {z_train.size(1) - 1}]")
+    z_tr, h_tr = z_train.to(torch.float64), h_train.to(torch.float64)
+    ones = torch.ones(z_tr.size(0), 1, dtype=torch.float64, device=z_tr.device)
+    A = torch.linalg.lstsq(torch.cat([z_tr, ones], dim=1), h_tr).solution[:-1].T  # (d, m)
+    a12, a21 = A[:k, k:], A[k:, :k]
+    cross = a12.square().sum() + a21.square().sum()
+    return {
+        "global_r2": linear_r2(z_train, h_train, z_test, h_test),
+        "invariant_r2": linear_r2(h_train[:, :k], z_train[:, :k], h_test[:, :k], z_test[:, :k]),
+        "variant_r2": linear_r2(h_train[:, k:], z_train[:, k:], h_test[:, k:], z_test[:, k:]),
+        "a12_fro": a12.norm().item(),
+        "a21_fro": a21.norm().item(),
+        "block_purity": (1 - cross / A.square().sum().clamp_min(1e-12)).item(),
+    }

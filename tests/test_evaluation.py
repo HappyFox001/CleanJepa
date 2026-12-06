@@ -1,4 +1,4 @@
-"""Latent diagnostics, rollout error, result files, and post-hoc disentanglement (DSReg)."""
+"""Latent diagnostics, rollout error, result files, and post-hoc disentanglement (DSReg, SplitJEPA)."""
 
 import math
 import sys
@@ -13,7 +13,9 @@ from helpers import (
 
 from cleanjepa import (
     JEPAWorldModel,
+    block_recovery,
     effective_rank,
+    fit_block_rotation,
     fit_rotation,
     l1_criterion,
     latent_diagnostics,
@@ -370,3 +372,237 @@ def test_dsreg_matches_the_official_functions():
         assert l1_criterion(jac, rotation).item() == pytest.approx(_official_l1_criterion(ref_jac, rotation).item(), rel=1e-5)
     batched = l1_criterion(jac, rotations)
     assert torch.allclose(batched, torch.stack([_official_l1_criterion(ref_jac, r) for r in rotations]), rtol=1e-5)
+
+
+# SplitJEPA block recovery. h = Q z with a random orthogonal Q; z = (z_H, z_L) with z_H the first
+# two latents. The pair differences h_a - h_b = Q (0, z_L,a - z_L,b) have exactly zero variance
+# along Q's invariant columns, so the invariant block is free of z_L to float precision. The
+# variant block is its orthogonal complement in the whitened space; with a finite sample the
+# whitening is not exactly block-diagonal, so the variant block keeps a sampling-size trace of z_H
+# (O(1 / sqrt(n))), which vanishes in the population limit the theorem is stated in.
+
+
+def _pairs(n=2000, frozen=0, seed=0):
+    """Matched pairs sharing z_H (2 latents); z_L (2 latents) redrawn except its first `frozen`."""
+    g = torch.Generator().manual_seed(seed)
+    z_a = torch.randn(n, 4, generator=g, dtype=torch.float64)
+    z_b = torch.cat([z_a[:, : 2 + frozen], torch.randn(n, 2 - frozen, generator=g, dtype=torch.float64)], dim=1)
+    Q = random_rotation(4, g, dtype=torch.float64)
+    return z_a, z_b, Q
+
+
+def _block_map(Q, W, rotation):
+    """T (m, d) with block coordinates = (z Q^T - mean) W rotation = z T + const."""
+    return Q.T @ W @ rotation
+
+
+def test_split_jepa_recovers_invariant_and_variant_blocks():
+    z_a, z_b, Q = _pairs()
+    h_a, h_b = z_a @ Q.T, z_b @ Q.T
+    _, mean, W = whiten(torch.cat([h_a, h_b]))
+    rotation = fit_block_rotation((h_a - mean) @ W, (h_b - mean) @ W)
+    assert torch.allclose(rotation.T @ rotation, torch.eye(4, dtype=torch.float64), atol=1e-10)
+    T = _block_map(Q, W, rotation)
+    # Block-diagonal: invariant coordinates carry no variant latent (exactly), and variant
+    # coordinates no invariant latent (up to the whitening's sampling error, n = 4000).
+    assert T[2:, :2].abs().max() < 1e-8 and T[:2, 2:].abs().max() < 0.05
+    # Diagonal blocks orthogonal, up to the whitening's sampling error (W ~ I for unit Gaussians).
+    for block in (T[:2, :2], T[2:, 2:]):
+        assert torch.allclose(block.T @ block, torch.eye(2, dtype=torch.float64), atol=0.1)
+
+    z_test = torch.randn(1000, 4, generator=torch.Generator().manual_seed(1), dtype=torch.float64)
+    split = block_recovery(z_a, (h_a - mean) @ W @ rotation, z_test, (z_test @ Q.T - mean) @ W @ rotation, 2)
+    assert split["invariant_r2"] == pytest.approx(1.0, abs=1e-8) and split["variant_r2"] == pytest.approx(1.0, abs=0.01)
+    assert split["a12_fro"] < 1e-8 and split["a21_fro"] < 0.05 and split["block_purity"] > 0.999
+    assert split["global_r2"] == pytest.approx(1.0)
+    raw = block_recovery(z_a, (h_a - mean) @ W, z_test, (z_test @ Q.T - mean) @ W, 2)
+    assert raw["a12_fro"] > 0.1 and raw["block_purity"] < 0.95  # Before the rotation, Q mixes the blocks.
+
+
+def test_split_jepa_rank_deficient_variation_leaves_the_blocks_unidentified():
+    # The first variant latent is shared by every pair too (it never varies), which breaks the
+    # full-rank variation condition: three directions have zero difference variance, with no gap
+    # after d_H = 2, and any orthonormal basis of them is an equally valid answer. Q itself (a clean
+    # invariant block) and Q with its columns 1 and 2 mixed (the frozen variant latent leaking into
+    # the invariant block) fit the pairs exactly as well. The pairs identify only the 3-dimensional
+    # span of the invariant and the frozen variant latents, not the split inside it.
+    z_a, z_b, Q = _pairs(frozen=1)
+    h_a, h_b = z_a @ Q.T, z_b @ Q.T
+    rotation = fit_block_rotation(h_a, h_b)
+    delta = (h_a - h_b) - (h_a - h_b).mean(0)
+    cov = delta.T @ delta / (len(delta) - 1)
+    variances = torch.linalg.eigvalsh(cov)
+    assert (variances[:3] < 1e-12).all() and variances[3] > 1.0
+
+    c, s = math.cos(1.0), math.sin(1.0)
+    mix = torch.eye(4, dtype=torch.float64)
+    mix[1, 1], mix[1, 2], mix[2, 1], mix[2, 2] = c, -s, s, c
+    leaks = []
+    for rot in (Q, Q @ mix, rotation):
+        # Each is an eigenbasis of the difference covariance with the same ascending variances.
+        assert torch.allclose(rot.T @ cov @ rot, torch.diag(variances), atol=1e-10)
+        leaks.append((Q.T @ rot)[2, :2].norm().item())  # Frozen variant latent in the invariant block.
+    assert leaks[0] < 1e-12 and leaks[1] == pytest.approx(s)
+    # What the fit does identify: the span of the three zero-variance directions.
+    span = Q[:, :3] @ Q[:, :3].T
+    assert torch.allclose(rotation[:, :3] @ rotation[:, :3].T, span, atol=1e-8)
+
+
+# The official SplitJEPA functions, copied from splitjepa/splitjepa.github.io at commit de705fc
+# (simulation/world.py, lejepa.py, splitjepa.py, metrics.py; all unchanged since a8d65ec). They are
+# verbatim except for an `_official_` prefix on each name, applied to the calls between them too.
+# They are used under the repository's MIT license:
+#
+#   MIT License
+#
+#   Copyright (c) 2026 The SplitJEPA authors
+#
+#   Permission is hereby granted, free of charge, to any person obtaining a copy
+#   of this software and associated documentation files (the "Software"), to deal
+#   in the Software without restriction, including without limitation the rights
+#   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+#   copies of the Software, and to permit persons to whom the Software is
+#   furnished to do so, subject to the following conditions:
+#
+#   The above copyright notice and this permission notice shall be included in all
+#   copies or substantial portions of the Software.
+#
+#   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+#   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+#   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+#   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+#   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+#   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+#   SOFTWARE.
+
+
+def _official_gaussian(n, d, device):
+    return torch.randn(n, d, device=device)
+
+
+def _official_matched_pairs(n, d_invariant, d_variant, device):
+    """Two views with shared invariant factors and independent variants."""
+    invariant = _official_gaussian(n, d_invariant, device)
+    variant_1 = _official_gaussian(n, d_variant, device)
+    variant_2 = _official_gaussian(n, d_variant, device)
+    return (
+        torch.cat([invariant, variant_1], dim=1),
+        torch.cat([invariant, variant_2], dim=1),
+    )
+
+
+def _official_encode(encoder, observe, z, chunk=10_000):
+    encoder.eval()
+    return torch.cat(
+        [encoder(observe(z[start : start + chunk]))
+         for start in range(0, len(z), chunk)]
+    )
+
+
+def _official_apply_head(h, mean, whitening, rotation=None):
+    normalized = (h - mean) @ whitening
+    return normalized if rotation is None else normalized @ rotation
+
+
+def _official_fit_splitjepa(encoder, observe, cfg, device):
+    """Fit ZCA and the matched-pair spectral rotation without latent labels."""
+    d_invariant = cfg["d_invariant"]
+    d = d_invariant + cfg["d_variant"]
+
+    # Normalize the frozen representation.
+    h = _official_encode(encoder, observe, _official_gaussian(cfg["num_zca"], d, device))
+    mean = h.mean(0, keepdim=True)
+    centered = h - mean
+    covariance = centered.T @ centered / (len(centered) - 1)
+    eigenvalues, eigenvectors = torch.linalg.eigh(covariance)
+    whitening = (
+        eigenvectors * eigenvalues.clamp_min(cfg["zca_eps"]).rsqrt()
+    ) @ eigenvectors.T
+
+    # Pair differences vary only in the variant block.
+    z1, z2 = _official_matched_pairs(
+        cfg["num_pairs"], d_invariant, cfg["d_variant"], device
+    )
+    h1 = _official_apply_head(_official_encode(encoder, observe, z1), mean, whitening)
+    h2 = _official_apply_head(_official_encode(encoder, observe, z2), mean, whitening)
+    delta = h1 - h2
+    delta = delta - delta.mean(0, keepdim=True)
+    difference_covariance = delta.T @ delta / (len(delta) - 1)
+    _, rotation = torch.linalg.eigh(difference_covariance)
+    return mean, whitening, rotation
+
+
+def _official_with_intercept(x):
+    return torch.cat([x, torch.ones(len(x), 1, device=x.device)], dim=1)
+
+
+def _official_linear_r2(x_train, y_train, x_test, y_test):
+    weight = torch.linalg.lstsq(_official_with_intercept(x_train), y_train).solution
+    prediction = _official_with_intercept(x_test) @ weight
+    residual = (y_test - prediction).square().sum()
+    total = (y_test - y_test.mean(0, keepdim=True)).square().sum()
+    return (1 - residual / total).item()
+
+
+def _official_evaluate(z_train, h_train, z_test, h_test, d_invariant):
+    """Evaluate the empirical map h = z A^T + b on disjoint samples."""
+    solution = torch.linalg.lstsq(_official_with_intercept(z_train), h_train).solution
+    a_hat, intercept = solution[:-1].T, solution[-1]
+    prediction = z_test @ a_hat.T + intercept
+    global_r2 = 1 - (h_test - prediction).square().sum() / (
+        h_test - h_test.mean(0, keepdim=True)
+    ).square().sum()
+
+    a12 = a_hat[:d_invariant, d_invariant:]
+    a21 = a_hat[d_invariant:, :d_invariant]
+    cross_energy = a12.square().sum() + a21.square().sum()
+    return {
+        "global_r2": global_r2.item(),
+        "invariant_r2": _official_linear_r2(
+            h_train[:, :d_invariant], z_train[:, :d_invariant],
+            h_test[:, :d_invariant], z_test[:, :d_invariant],
+        ),
+        "variant_r2": _official_linear_r2(
+            h_train[:, d_invariant:], z_train[:, d_invariant:],
+            h_test[:, d_invariant:], z_test[:, d_invariant:],
+        ),
+        "a12_fro": torch.linalg.norm(a12, "fro").item(),
+        "a21_fro": torch.linalg.norm(a21, "fro").item(),
+        "block_purity": (1 - cross_energy / a_hat.square().sum()).item(),
+    }
+
+
+def test_split_jepa_matches_the_official_functions():
+    # A fixed nonlinear observation and a frozen random encoder, as in the official simulation.
+    g = torch.Generator().manual_seed(0)
+    mix = torch.randn(4, 4, generator=g) / 2
+    encoder = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Tanh(), torch.nn.Linear(4, 4))
+
+    def observe(z):
+        return z + torch.tanh(z @ mix)
+
+    cfg = {"d_invariant": 2, "d_variant": 2, "num_zca": 3000, "num_pairs": 3000, "zca_eps": 1e-5}
+    torch.manual_seed(0)
+    with torch.no_grad():
+        mean_ref, W_ref, rot_ref = _official_fit_splitjepa(encoder, observe, cfg, "cpu")
+        # Ours on the same draws: replay the global RNG through the same sampling order.
+        torch.manual_seed(0)
+        h = _official_encode(encoder, observe, _official_gaussian(3000, 4, "cpu"))
+        _, mean, W = whiten(h, eps=1e-5)
+        z1, z2 = _official_matched_pairs(3000, 2, 2, "cpu")
+        h1, h2 = (_official_encode(encoder, observe, z) for z in (z1, z2))
+        rotation = fit_block_rotation((h1 - mean) @ W, (h2 - mean) @ W)
+        z_train, z_test = torch.randn(2000, 4), torch.randn(2000, 4)
+        h_train, h_test = encoder(observe(z_train)), encoder(observe(z_test))
+
+    assert torch.allclose(mean, mean_ref[0], atol=1e-6) and torch.allclose(W, W_ref, atol=1e-4)
+    # The paper identifies each block up to a rotation within it, and the near-zero invariant
+    # variances make the eigenvectors inside a block arbitrary, so compare the block projectors.
+    for block in (slice(0, 2), slice(2, 4)):
+        ours, ref = rotation[:, block], rot_ref[:, block]
+        assert torch.allclose(ours @ ours.T, ref @ ref.T, atol=1e-3)
+    ours = block_recovery(z_train, (h_train - mean) @ W @ rotation, z_test, (h_test - mean) @ W @ rotation, 2)
+    ref = _official_evaluate(z_train, _official_apply_head(h_train, mean_ref, W_ref, rot_ref), z_test,
+                             _official_apply_head(h_test, mean_ref, W_ref, rot_ref), 2)
+    for key, value in ref.items():
+        assert ours[key] == pytest.approx(value, abs=1e-3), key

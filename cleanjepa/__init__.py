@@ -26,6 +26,8 @@ from cleanjepa.data import HDF5TrajectoryDataset, resolve_data, split_episodes
 
 # Disentanglement
 from cleanjepa.disentangle import (
+    block_recovery,
+    fit_block_rotation,
     fit_rotation,
     l1_criterion,
     latent_mcc,
@@ -107,6 +109,8 @@ __all__ = [
     "resolve_data",
     "split_episodes",
     # Disentanglement
+    "block_recovery",
+    "fit_block_rotation",
     "fit_rotation",
     "l1_criterion",
     "latent_mcc",

@@ -17,7 +17,7 @@ cleanjepa/            # Library: depends only on torch
   worlds/             # Planning worlds behind one interface (toy square, Grid9, swm adapter)
   accel.py            # Fast math, determinism, compile, fused AdamW, GPU pixel normalization
   checkpoint.py       # cleanjepa.wm/v1 checkpoints: build_world_model, load_world_model
-  disentangle.py      # Post-hoc rotations of a frozen representation (DSReg), latent recovery scores
+  disentangle.py      # Post-hoc rotations of a frozen representation (DSReg, SplitJEPA), recovery scores
   distributed.py      # DDP setup and the differentiable all-gather
   evaluation.py       # Collapse diagnostics, rollout error
   provenance.py       # Run metadata, dataset fingerprints

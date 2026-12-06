@@ -1,14 +1,21 @@
-"""Recovery of a world's true state from a frozen world-model encoder, before and after DSReg.
+"""Recovery of a world's true state from a frozen world-model encoder: DSReg and SplitJEPA.
 
 Loads a `train_wm.py` checkpoint, renders frames of a planning world at random known states, and
-encodes them. On one set of samples it whitens the representation and fits the DSReg rotation
-(`cleanjepa.disentangle`: local Jacobians of the frames with respect to the representation, then
-the rotation that makes them sparsest). On held-out samples it reports how well the coordinates
-recover the true state before the rotation (the whitened LeJEPA representation) and after it.
+encodes them. On one set of samples it whitens the representation and fits two rotations of it
+(`cleanjepa.disentangle`), each without labels:
+  DSReg      local Jacobians of the frames with respect to the representation, then the rotation
+             that makes them sparsest; it targets one coordinate per latent.
+  SplitJEPA  matched pairs of frames that share the invariant part of the state and redraw the
+             variant part; the eigenvectors of the covariance of their differences split the
+             representation into an invariant and a variant block.
+On held-out samples it reports how well the coordinates recover the true state before the rotations
+(the whitened LeJEPA representation) and after each.
 
 Worlds (`--env`):
   toy   The toy square world (`cleanjepa.worlds.toy`): state `pos = (x, y)`, uniform on [0, 1]^2;
         the observations are the rendered frames, one channel (all three are equal), flattened.
+        SplitJEPA's split treats one axis as invariant (`--invariant`, default `x`) and the other
+        as variant: a matched pair shares the square's column and redraws its row (or the reverse).
 
 Scoring when `dim(h)` exceeds the number of latents `m` (`--dims`):
   By default (`--dims` unset) the representation is whitened onto its top-`m` principal
@@ -29,6 +36,12 @@ Metrics, on the held-out samples:
   `dsreg/criterion_before`, `dsreg/criterion_after`
                               the l1 criterion at the identity and at the fitted rotation, on the
                               fitting samples.
+  `splitjepa/<metric>`, `lejepa/<metric>`
+                              SplitJEPA's block recovery (`block_recovery`) after and before its
+                              rotation, with the first coordinate(s) as the invariant block:
+                              `invariant_r2`, `variant_r2`, `a12_fro` and `a21_fro` (cross-block
+                              leakage), `block_purity`, `global_r2`. The invariant block holds as
+                              many coordinates as there are invariant latents.
 
 Differences from the official DSReg code (kunwuz/dsreg, commit b7cecd1):
   - The encoder is a `train_wm.py` world model (SIGReg on an action-conditioned predictor) rather
@@ -43,6 +56,21 @@ Differences from the official DSReg code (kunwuz/dsreg, commit b7cecd1):
   - Patch-token checkpoints (`--rep patches`) are scored on the mean over tokens of each frame.
   - MCC matches coordinates with a pure-Python Hungarian algorithm instead of SciPy's.
 
+Differences from the official SplitJEPA code (splitjepa/splitjepa.github.io, commit a8d65ec):
+  - Only the post-hoc block recovery (`simulation/splitjepa.py`) is implemented. The two-head
+    training objective (`robot/hl_maniskill`: a shared trunk with invariant and variant heads,
+    action-conditioned prediction, matched-pair invariance, VICReg variance and covariance) is not,
+    because CleanJepa has no matched-pair datasets yet.
+  - The encoder is a `train_wm.py` world model rather than the paper's synthetic LeJEPA encoder,
+    and the invariant/variant split is one of the toy world's two position axes, not Gaussian
+    latents observed through a coupling flow.
+  - The whitening is shared with DSReg and fitted on `--num-fit` samples (the official code uses
+    separate draws of 30,000 for whitening and for pairs); `--dims` applies to it as above. The
+    official `zca_eps` is 1e-5, the default `--zca-eps` here 1e-6.
+  - The affine probe of `block_recovery` is fitted on the `--num-fit` whitening samples and scored
+    on `--num-test` held-out samples; the official `evaluate` fits it on a separate draw of 15,000
+    (`num_probe_train`) and scores it on 15,000 (`num_probe_test`).
+
 Example:
   python recipes/eval_latents.py --env toy --ckpt runs/toy/epoch_30.pt --out runs/toy/latents.json
 """
@@ -56,17 +84,26 @@ import torch
 from cleanjepa import pick_device
 from cleanjepa.accel import gpu_normalize_pixels
 from cleanjepa.checkpoint import load_world_model
-from cleanjepa.disentangle import fit_rotation, latent_mcc, linear_r2, local_jacobians, whiten
+from cleanjepa.disentangle import (
+    block_recovery,
+    fit_block_rotation,
+    fit_rotation,
+    latent_mcc,
+    linear_r2,
+    local_jacobians,
+    whiten,
+)
 from cleanjepa.models import LeWAM
 from cleanjepa.results import make_result, write_result
 from cleanjepa.utils import eval_mode
 from cleanjepa.worlds.toy import render
 
 NUM_LATENTS = {"toy": 2}
+AXES = ("x", "y")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="State recovery from a frozen encoder, before and after DSReg.")
+    p = argparse.ArgumentParser(description="State recovery from a frozen encoder: DSReg and SplitJEPA.")
     p.add_argument("--env", choices=sorted(NUM_LATENTS), default="toy")
     p.add_argument("--ckpt", type=str, required=True, help="train_wm.py world-model checkpoint.")
     p.add_argument("--num-fit", type=int, default=1024, help="Samples the whitening and the rotation are fitted on.")
@@ -78,6 +115,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--steps", type=int, default=3000, help="Adam steps per restart.")
     p.add_argument("--lr", type=float, default=1e-2)
     p.add_argument("--restarts", type=int, default=12, help="Rotation starts, the identity included.")
+    p.add_argument("--num-pairs", type=int, default=1024, help="SplitJEPA: matched pairs the block rotation is fitted on.")
+    p.add_argument("--invariant", choices=AXES, default="x", help="toy: the axis a matched pair shares (SplitJEPA).")
     p.add_argument("--size", type=int, default=16, help="toy: rendered frame size (resized to the model's).")
     p.add_argument("--batch-size", type=int, default=256, help="Frames encoded at once.")
     p.add_argument("--seed", type=int, default=0, help="Seeds the states (and, as seed + 1, the rotation starts).")
@@ -88,8 +127,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         args.dims = NUM_LATENTS[args.env]
     if args.dims < 0:
         p.error(f"--dims={args.dims} must be >= 0")
-    if args.num_fit < 2 or args.num_test < 2:
-        p.error("--num-fit and --num-test must be >= 2")
+    if min(args.num_fit, args.num_test, args.num_pairs) < 2:
+        p.error("--num-fit, --num-test, and --num-pairs must be >= 2")
     if min(args.k, args.batch_size, args.restarts) < 1:
         p.error("--k, --batch-size, and --restarts must be >= 1")
     if args.steps < 0:
@@ -103,6 +142,17 @@ def sample_world(env: str, n: int, size: int, generator: torch.Generator) -> tup
         pos = torch.rand(n, 2, generator=generator)
         frames = render(pos, size, dtype=torch.uint8)
         return pos, frames, frames[:, 0].flatten(1).float() / 255  # Channels are equal: keep one.
+    raise ValueError(f"Unknown env {env!r}")
+
+
+def sample_pairs(env: str, n: int, size: int, invariant: str, generator: torch.Generator) -> tuple[torch.Tensor, torch.Tensor]:
+    """Matched uint8 frames (n, 3, H, W) x 2 that share the invariant part of the state."""
+    if env == "toy":
+        pos_a = torch.rand(n, 2, generator=generator)
+        pos_b = torch.rand(n, 2, generator=generator)
+        axis = AXES.index(invariant)
+        pos_b[:, axis] = pos_a[:, axis]
+        return render(pos_a, size, dtype=torch.uint8), render(pos_b, size, dtype=torch.uint8)
     raise ValueError(f"Unknown env {env!r}")
 
 
@@ -145,6 +195,15 @@ def main(argv: list[str] | None = None) -> None:
     jac = local_jacobians(hw_fit, x_fit, k=args.k, ridge=args.ridge)  # (n, p, dims)
     rotation, info = fit_rotation(jac, steps=args.steps, lr=args.lr, restarts=args.restarts, generator=torch.Generator().manual_seed(args.seed + 1))
 
+    # SplitJEPA: the pair differences of the same whitened representation give the block rotation.
+    frames_a, frames_b = sample_pairs(args.env, args.num_pairs, args.size, args.invariant, g)
+    ha = (encode(model, frames_a, cfg["img_size"], args.batch_size, device) - mean) @ W
+    hb = (encode(model, frames_b, cfg["img_size"], args.batch_size, device) - mean) @ W
+    block_rotation = fit_block_rotation(ha, hb)
+    inv = AXES.index(args.invariant)
+    order = [inv, *(i for i in range(m) if i != inv)]  # Invariant latents first.
+    zo_fit, zo_test = z_fit[:, order], z_test[:, order]
+
     metrics = {
         "lejepa/mcc": latent_mcc(z_test, hw_test),
         "dsreg/mcc": latent_mcc(z_test, hw_test @ rotation.T),
@@ -153,8 +212,13 @@ def main(argv: list[str] | None = None) -> None:
         "dsreg/criterion_before": info["criterion_before"],
         "dsreg/criterion_after": info["criterion_after"],
     }
+    for name, rot in (("lejepa", None), ("splitjepa", block_rotation)):
+        fit, test = (hw_fit, hw_test) if rot is None else (hw_fit @ rot, hw_test @ rot)
+        for k, v in block_recovery(zo_fit, fit, zo_test, test, num_invariant=1).items():
+            metrics[f"{name}/{k}"] = v
     config: dict[str, object] = {k: getattr(args, k) for k in (
-        "env", "ckpt", "num_fit", "num_test", "dims", "zca_eps", "k", "ridge", "steps", "lr", "restarts", "seed",
+        "env", "ckpt", "num_fit", "num_test", "dims", "zca_eps", "k", "ridge", "steps", "lr", "restarts", "num_pairs",
+        "invariant", "seed",
     )}  # fmt: skip
     config["model"] = {k: cfg.get(k) for k in (
         "arch", "preset", "encoder", "rep", "head", "reg", "embed_dim", "img_size", "patch_size", "epochs", "seed",
@@ -163,6 +227,7 @@ def main(argv: list[str] | None = None) -> None:
     data = {"world": f"cleanjepa.{args.env}", "size": args.size, "num_latents": m}
     result = make_result(f"latents_{args.env}", metrics, config, data, device=device)
     result["rotation"] = rotation.tolist()
+    result["block_rotation"] = block_rotation.tolist()
     for k, v in metrics.items():
         print(f"{k:28s} {v:.4f}")
     if args.out:
