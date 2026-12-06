@@ -576,6 +576,7 @@ def test_split_jepa_matches_the_official_functions():
     # A fixed nonlinear observation and a frozen random encoder, as in the official simulation.
     g = torch.Generator().manual_seed(0)
     mix = torch.randn(4, 4, generator=g) / 2
+    torch.manual_seed(0)  # The encoder's initialization draws from the global RNG.
     encoder = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Tanh(), torch.nn.Linear(4, 4))
 
     def observe(z):
@@ -595,7 +596,10 @@ def test_split_jepa_matches_the_official_functions():
         z_train, z_test = torch.randn(2000, 4), torch.randn(2000, 4)
         h_train, h_test = encoder(observe(z_train)), encoder(observe(z_test))
 
-    assert torch.allclose(mean, mean_ref[0], atol=1e-6) and torch.allclose(W, W_ref, atol=1e-4)
+    # The official whitening runs in float32 and ours in float64, so they agree up to float32
+    # rounding, which grows with the conditioning of the covariance: compare relative to W's scale.
+    assert torch.allclose(mean, mean_ref[0], atol=1e-6)
+    assert (W - W_ref).abs().max() <= 1e-3 * W_ref.abs().max()
     # The paper identifies each block up to a rotation within it, and the near-zero invariant
     # variances make the eigenvectors inside a block arbitrary, so compare the block projectors.
     for block in (slice(0, 2), slice(2, 4)):
