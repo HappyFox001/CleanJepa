@@ -43,7 +43,7 @@ Metrics, on the held-out samples:
                               leakage), `block_purity`, `global_r2`. The invariant block holds as
                               many coordinates as there are invariant latents.
 
-Differences from the official DSReg code (kunwuz/dsreg, commit b7cecd1):
+Differences from the official DSReg code (kunwuz/dsreg, commit 7e82379):
   - The encoder is a `train_wm.py` world model (SIGReg on an action-conditioned predictor) rather
     than the paper's synthetic LeJEPA encoder, and the observations are rendered frames rather
     than vector observations.
@@ -56,7 +56,7 @@ Differences from the official DSReg code (kunwuz/dsreg, commit b7cecd1):
   - Patch-token checkpoints (`--rep patches`) are scored on the mean over tokens of each frame.
   - MCC matches coordinates with a pure-Python Hungarian algorithm instead of SciPy's.
 
-Differences from the official SplitJEPA code (splitjepa/splitjepa.github.io, commit a8d65ec):
+Differences from the official SplitJEPA code (splitjepa/splitjepa.github.io, commit de705fc):
   - Only the post-hoc block recovery (`simulation/splitjepa.py`) is implemented. The two-head
     training objective (`robot/hl_maniskill`: a shared trunk with invariant and variant heads,
     action-conditioned prediction, matched-pair invariance, VICReg variance and covariance) is not,
