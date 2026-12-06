@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from cleanjepa.models.ac_predictor import ACPredictor, VJEPA2ACWorldModel
 from cleanjepa.models.dinov2 import FrozenDINOv2Encoder
+from cleanjepa.models.intact import IntentActionActor, construct_intents, intent_action_loss
 from cleanjepa.models.jepa import JEPAWorldModel
 from cleanjepa.models.lewam import LeWAM
 from cleanjepa.models.masked_predictor import MaskedPredictor
@@ -14,6 +15,7 @@ __all__ = [
     "ActionEmbedder",
     "ARPredictor",
     "FrozenDINOv2Encoder",
+    "IntentActionActor",
     "JEPAWorldModel",
     "LeWAM",
     "MaskedPredictor",
@@ -22,4 +24,6 @@ __all__ = [
     "VideoViTEncoder",
     "ViTEncoder",
     "VJEPA2ACWorldModel",
+    "construct_intents",
+    "intent_action_loss",
 ]

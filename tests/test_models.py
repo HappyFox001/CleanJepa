@@ -659,3 +659,122 @@ def test_lewam_rollout_slides_predicted_latents_into_the_history():
     assert torch.equal(model.rollout(init, other), out)
     goal = torch.zeros(2, 1, 8)
     assert torch.allclose(model.goal_cost(out[:, None], goal), out[:, None, -1].pow(2).mean(-1))
+
+
+# --- INTACT -----------------------------------------------------------------------------------
+# Official INTACT code (github.com/zju3dv/INTACT-JEPA at commit f090746; MIT License, Copyright (c)
+# 2026 the INTACT authors): `IntentActionActor` (module.py), `JEPA.action_nll` (jepa.py), and
+# `construct_intents` and `paired_intent_action_loss` (train.py), transcribed with the config object
+# replaced by the two weights.
+
+
+class _OfficialIntentActionActor(torch.nn.Module):
+    def __init__(self, *, embed_dim, action_emb_dim, action_dim, hidden_dim=1024, depth=3, dropout=0.0,
+                 min_log_std=-5.0, max_log_std=2.0):  # fmt: skip
+        super().__init__()
+        self.min_log_std, self.max_log_std, self.action_dim = min_log_std, max_log_std, action_dim
+        layers = [torch.nn.Linear(3 * embed_dim + action_emb_dim, hidden_dim), torch.nn.LayerNorm(hidden_dim), torch.nn.GELU()]
+        for _ in range(depth - 1):
+            layers.extend([torch.nn.Dropout(dropout), torch.nn.Linear(hidden_dim, hidden_dim), torch.nn.LayerNorm(hidden_dim),
+                           torch.nn.GELU()])  # fmt: skip
+        layers.append(torch.nn.Linear(hidden_dim, 2 * action_dim))
+        self.net = torch.nn.Sequential(*layers)
+
+    def forward(self, z, intent, prev_act_emb):
+        params = self.net(torch.cat([z, intent, z * intent, prev_act_emb], dim=-1))
+        mean, log_std = params.chunk(2, dim=-1)
+        return mean, log_std.clamp(self.min_log_std, self.max_log_std)
+
+
+def _official_construct_intents(embeddings, intent_mode):
+    current = embeddings[:, :-1]
+    successor = embeddings[:, 1:]
+    local = successor - current
+    goal = embeddings[:, -1:].detach().expand_as(current)
+    displacement = goal - current
+    if intent_mode == "waypoint":
+        remaining = torch.arange(current.size(1), 0, -1, device=embeddings.device, dtype=embeddings.dtype).view(1, -1, 1)
+        deployment = displacement / remaining
+    else:
+        deployment = displacement
+    return local, deployment
+
+
+class _OfficialIntactModel:
+    def __init__(self, actor, action_encoder, intent_mode):
+        self.intent_actor, self.action_encoder, self.intent_mode = actor, action_encoder, intent_mode
+
+    def action_nll(self, z, intent, previous_action, target_action, reduction="mean"):
+        mean, log_std = self.intent_actor(z, intent, self.action_encoder(previous_action))
+        nll = 0.5 * ((target_action - mean).square() * torch.exp(-2 * log_std) + 2 * log_std).mean(dim=-1)
+        return {"nll": nll, "mae": (mean - target_action).abs().mean(dim=-1)}
+
+
+def _official_paired_intent_action_loss(model, embeddings, previous_actions, target_actions, local_weight, goal_weight):
+    local_intent, goal_intent = _official_construct_intents(embeddings, model.intent_mode)
+    current = embeddings[:, :-1]
+    family_rows = [(current, local_intent, previous_actions, target_actions),
+                   (current, goal_intent, previous_actions, target_actions)]  # fmt: skip
+    counts = [current.numel() // current.size(-1)] * 2
+
+    def fold(tensor):
+        return tensor.reshape(-1, 1, tensor.size(-1))
+
+    stats = model.action_nll(
+        z=torch.cat([fold(row[0]) for row in family_rows], dim=0),
+        intent=torch.cat([fold(row[1]) for row in family_rows], dim=0),
+        previous_action=torch.cat([fold(row[2]) for row in family_rows], dim=0),
+        target_action=torch.cat([fold(row[3]) for row in family_rows], dim=0),
+        reduction="none",
+    )
+    local_nll, goal_nll = (values.mean() for values in stats["nll"].split(counts, dim=0))
+    return local_weight * local_nll + goal_weight * goal_nll, local_nll, goal_nll
+
+
+@pytest.mark.parametrize("mode", ["goal_displacement", "waypoint"])
+def test_intact_loss_and_gradients_match_official(mode):
+    from cleanjepa import IntentActionActor
+    from cleanjepa.models import ActionEmbedder, intent_action_loss
+
+    torch.manual_seed(0)
+    ours = IntentActionActor(16, 16, 4, hidden_dim=32, depth=3)
+    official = _OfficialIntentActionActor(embed_dim=16, action_emb_dim=16, action_dim=4, hidden_dim=32, depth=3)
+    official.load_state_dict(ours.state_dict())  # Same layers, same keys.
+    encoder = ActionEmbedder(4, 16)
+    emb = torch.randn(5, 4, 16)
+    prev, act = torch.randn(5, 3, 4), torch.randn(5, 3, 4)
+
+    emb_ours = emb.clone().requires_grad_(True)
+    loss, stats = intent_action_loss(ours, encoder, emb_ours, prev, act, 0.1, 0.05, mode)
+    loss.backward()
+    actor_grads = [p.grad.clone() for p in ours.parameters()]
+    encoder_grads = [p.grad.clone() for p in encoder.parameters()]
+    encoder.zero_grad()
+
+    emb_off = emb.clone().requires_grad_(True)
+    ref, local_nll, goal_nll = _official_paired_intent_action_loss(
+        _OfficialIntactModel(official, encoder, mode), emb_off, prev, act, 0.1, 0.05
+    )
+    ref.backward()
+    assert loss.item() == pytest.approx(ref.item(), rel=1e-6)
+    assert stats["intact_local_nll"].item() == pytest.approx(local_nll.item(), rel=1e-6)
+    assert stats["intact_goal_nll"].item() == pytest.approx(goal_nll.item(), rel=1e-6)
+    torch.testing.assert_close(emb_ours.grad, emb_off.grad)  # The local intent trains the encoder.
+    for a, b in zip(actor_grads, official.parameters(), strict=True):
+        torch.testing.assert_close(a, b.grad)
+    for a, b in zip(encoder_grads, encoder.parameters(), strict=True):
+        torch.testing.assert_close(a, b.grad)
+
+
+def test_intact_intents_and_nll_known_values():
+    from cleanjepa.models.intact import construct_intents, gaussian_action_nll
+
+    # Latents 0, 1, 3, 6 on one axis: local intents 1, 2, 3; goal displacements 6, 5, 3, and
+    # waypoints 6 / 3, 5 / 2, 3 / 1.
+    emb = torch.tensor([0.0, 1.0, 3.0, 6.0]).view(1, 4, 1)
+    local, goal = construct_intents(emb, "goal_displacement")
+    assert local.flatten().tolist() == [1.0, 2.0, 3.0] and goal.flatten().tolist() == [6.0, 5.0, 3.0]
+    assert construct_intents(emb, "waypoint")[1].flatten().tolist() == [2.0, 2.5, 3.0]
+    # NLL = 0.5 * ((a - mu)^2 / sigma^2 + 2 log sigma): a - mu = 2, sigma = e -> 0.5 * (4 / e^2 + 2).
+    nll = gaussian_action_nll(torch.zeros(1, 1), torch.ones(1, 1), torch.full((1, 1), 2.0))
+    assert nll.item() == pytest.approx(0.5 * (4 * math.exp(-2) + 2))

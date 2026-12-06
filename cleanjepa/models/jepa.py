@@ -33,6 +33,8 @@ class JEPAWorldModel(nn.Module):
             encoder features (DINO-WM): with a frozen encoder the targets are then fixed and cannot
             collapse, whereas a trainable projector still can. Requires embed_dim == encoder.embed_dim.
         projector_act: Hidden activation of the projector and direct head MLPs ("gelu" as in LeWM).
+        intent_actor: Optional INTACT actor (`IntentActionActor`) trained with the world model; it
+            maps a latent state and a latent intent to an action, and `DirectPlanner` uses it.
     """
 
     def __init__(
@@ -54,6 +56,7 @@ class JEPAWorldModel(nn.Module):
         factorized_predictor: bool = False,
         use_projector: bool = True,
         projector_act: str = "gelu",
+        intent_actor: nn.Module | None = None,
     ):
         super().__init__()
         if representation not in ("cls", "patches"):
@@ -84,6 +87,7 @@ class JEPAWorldModel(nn.Module):
             else nn.Identity()
         )
         self.action_encoder = ActionEmbedder(action_dim, embed_dim)
+        self.intent_actor = intent_actor
 
         if representation == "cls":
             self.predictor: nn.Module = ARPredictor(

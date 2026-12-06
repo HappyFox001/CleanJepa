@@ -40,6 +40,7 @@ from cleanjepa.models import (
     ActionEmbedder,
     ARPredictor,
     FrozenDINOv2Encoder,
+    IntentActionActor,
     JEPAWorldModel,
     LeWAM,
     MLPProjector,
@@ -52,6 +53,7 @@ from cleanjepa.models import (
 # Planners
 from cleanjepa.planners import (
     CEMSolver,
+    DirectPlanner,
     GradientPlanner,
     LeWAMPlanner,
     MPCPolicy,
@@ -107,6 +109,7 @@ __all__ = [
     "ActionEmbedder",
     "ARPredictor",
     "FrozenDINOv2Encoder",
+    "IntentActionActor",
     "JEPAWorldModel",
     "LeWAM",
     "MLPProjector",
@@ -116,6 +119,7 @@ __all__ = [
     "VJEPA2ACWorldModel",
     # Planners
     "CEMSolver",
+    "DirectPlanner",
     "GradientPlanner",
     "LeWAMPlanner",
     "MPCPolicy",

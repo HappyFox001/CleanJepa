@@ -22,8 +22,10 @@ same dynamics draws (the chance level; toy and Grid9 only); the world's final di
 Without `--ckpt` only the random baseline runs.
 
 Planners: `cem` (`--topk` elites, the best tenth by default; LeWM's 30 on swm), `mppi`, `grad`
-(JEPAWorldModel only), and `lewam` (LeWAM checkpoints only: `LeWAMPlanner` refines
-`--num-proposals` samples of LeWAM's own policy with `--n-steps` Adam steps). Toy and Grid9 show the
+(JEPAWorldModel only), `direct` (`train_wm.py --intact` checkpoints only: INTACT's search-free
+`DirectPlanner` takes the actor's mean action for the goal intent; the actor's previous action is
+the last of the history's past actions, zeros on swm), and `lewam` (LeWAM checkpoints only:
+`LeWAMPlanner` refines `--num-proposals` samples of LeWAM's own policy with `--n-steps` Adam steps). Toy and Grid9 show the
 planner the model's frame history, whose first frames repeat the start frame with the world's rest
 action between copies (`LeWAMPlanner` treats them as padding); swm shows only the newest frame, as
 LeWM's evaluation does.
@@ -83,7 +85,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Closed-loop planning evaluation in toy, Grid9, and swm worlds.")
     p.add_argument("--env", choices=ENVS, required=True)
     p.add_argument("--ckpt", type=str, default=None, help="World-model checkpoint; omit to run only the random baseline.")
-    p.add_argument("--planner", choices=["cem", "mppi", "grad", "lewam"], default="cem")
+    p.add_argument("--planner", choices=["cem", "mppi", "grad", "direct", "lewam"], default="cem")
     p.add_argument("--num-eval", type=int, default=None, help="Number of tasks (toy: 100, otherwise 50).")
     p.add_argument("--horizon", type=int, default=None, help="Planned model steps (toy: --reach-steps, Grid9: 8, swm: 5).")
     p.add_argument("--budget", type=int, default=None, help="Executed steps per task (toy: 2 * --reach-steps, Grid9: 25, swm: 50).")
@@ -180,6 +182,8 @@ def make_planner(args: argparse.Namespace, model: torch.nn.Module, cfg: dict, de
     lewam = isinstance(model, LeWAM)
     if args.planner == "lewam" and not lewam:
         raise SystemExit("--planner lewam needs a train_lewam.py checkpoint.")
+    if args.planner == "direct" and getattr(model, "intent_actor", None) is None:
+        raise SystemExit("--planner direct needs a train_wm.py --intact checkpoint.")
     if args.planner == "grad" and lewam:
         raise SystemExit("--planner grad differentiates JEPAWorldModel.predict; use lewam, cem, or mppi for LeWAM.")
     if args.planner == "lewam":
@@ -189,7 +193,10 @@ def make_planner(args: argparse.Namespace, model: torch.nn.Module, cfg: dict, de
     if args.planner == "cem":
         return CEMSolver(model, horizon=args.horizon, num_samples=args.num_samples, topk=args.topk,
                          n_steps=args.n_steps, var_scale=args.var_scale, max_batch=args.max_batch)  # fmt: skip
-    return build_planner(args.planner, model, args.horizon, args.num_samples, args.n_steps, args.max_batch)
+    return build_planner(
+        args.planner, model, args.horizon, args.num_samples, args.n_steps, args.max_batch,
+        intent_mode=cfg.get("intact_mode", "goal_displacement"),
+    )  # fmt: skip
 
 
 def main(argv: list[str] | None = None) -> None:

@@ -34,6 +34,20 @@ def test_hdf5_dataset_windows_and_actions(tmp_path):
     with pytest.raises(ValueError, match="consecutive steps"):
         HDF5TrajectoryDataset(str(path), num_steps=4, frameskip=2, img_size=8)
 
+    # prev_action: the frameskip block before the window, or raw zeros when that block is not in the
+    # window's episode (the episode starts at 0 and 10; window 11 would reach back into episode 1).
+    prev = HDF5TrajectoryDataset(str(path), **kwargs, prev_action=True)
+    assert "prev_action" not in data[0]
+
+    def normalized(rows):
+        return torch.nan_to_num((torch.from_numpy(rows) - data.act_mean) / data.act_std, nan=0.0).flatten()
+
+    zeros = np.zeros((2, 2), np.float32)
+    expected = {0: zeros, 1: zeros, 2: actions[0:2], 3: actions[1:3], 4: zeros, 5: zeros, 6: actions[10:12]}
+    for i, rows in expected.items():
+        assert torch.allclose(prev[i]["prev_action"], normalized(rows)), i
+    assert torch.equal(prev[3]["action"], data[3]["action"])
+
 
 def _frames_h5(tmp_path):
     """HDF5 file whose frame i is filled with the value i: (6, 4, 5, 3) uint8 pixels."""

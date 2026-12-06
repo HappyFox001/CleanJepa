@@ -92,11 +92,13 @@ python recipes/eval_plan.py --env grid9-l1 --ckpt runs/grid9_l1/epoch_10.pt
 </tr>
 <tr>
 <td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2611.21596">SADL</a></b><br><code>train_wm.py --preset lewm --sadl-weight 0.01</code><br><sub><code>SADL</code> (encoder bridge on top of <code>SIGReg</code>)</sub></td>
+<td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2607.26056">INTACT</a></b><br><code>train_wm.py --preset intact</code><br><sub><code>IntentActionActor</code> · <code>DirectPlanner</code> (search-free)</sub></td>
 </tr>
 </table>
 
-World models plan with `CEMSolver`, `MPPISolver`, or `GradientPlanner`; LeWAM also with
-`LeWAMPlanner`, which refines samples of its own policy. Each recipe lists its
+World models plan with `CEMSolver`, `MPPISolver`, or `GradientPlanner`; INTACT also with
+`DirectPlanner`, which needs no search, and LeWAM with `LeWAMPlanner`, which refines samples of its
+own policy. Each recipe lists its
 differences from the official code in its docstring.
 
 ## Use it as a library

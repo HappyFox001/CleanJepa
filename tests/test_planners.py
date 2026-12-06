@@ -246,3 +246,63 @@ def test_lewam_planner_refuses_terminal_goals_and_models_without_dynamics():
     model.goal_type, model.num_states_pred = "sampled", 0
     with pytest.raises(ValueError, match="dynamics"):
         LeWAMPlanner(model)
+
+
+class _AdditiveIntactModel(torch.nn.Module):
+    """World model stand-in with exact dynamics z' = z + a (A = D = 2), whose actor's mean action is
+    its intent. It records the previous action the actor sees at each call."""
+
+    history_size, representation = 3, "cls"
+
+    def __init__(self):
+        super().__init__()
+        self.prev_seen = []
+        self.intent_actor = self._actor
+
+    def _actor(self, z, intent, prev_emb):
+        self.prev_seen.append(prev_emb.clone())
+        return intent, torch.zeros_like(intent)
+
+    def encode_pixels(self, pixels):
+        return pixels.flatten(2)  # (B, T, 1, 1, 2) -> (B, T, 2)
+
+    def encode_actions(self, actions):
+        return actions
+
+    def predict(self, emb, act_emb):
+        return emb + act_emb  # The next latent after every context frame.
+
+
+@pytest.mark.parametrize(
+    "mode,expected",
+    [
+        # Goal displacement: the first action reaches the goal, after which the intent is zero.
+        ("goal_displacement", [[0.6, -0.3], [0.0, 0.0], [0.0, 0.0]]),
+        # Waypoint: one third of the remaining displacement, then half of what is left, then the rest.
+        ("waypoint", [[0.2, -0.1], [0.2, -0.1], [0.2, -0.1]]),
+    ],
+)
+def test_direct_planner_follows_the_goal_intent_without_search(mode, expected):
+    from cleanjepa import DirectPlanner, build_planner
+
+    model = _AdditiveIntactModel()
+    start, goal = torch.tensor([[[0.0, 0.0]]]), torch.tensor([[[0.6, -0.3]]])
+    history = torch.cat([start, start], dim=1)  # (1, 2, 2): two history frames.
+    past = torch.tensor([[[0.5, 0.5]]])  # (1, H - 1, A): the action that led to the newest frame.
+    planner = build_planner("direct", model, horizon=3, num_samples=0, n_steps=0, intent_mode=mode)
+    assert isinstance(planner, DirectPlanner)
+    plan = planner.plan(_pixels(history), _pixels(goal), action_dim=2, past_actions=past)
+    torch.testing.assert_close(plan, torch.tensor([expected]))
+    # The actor sees the last past action first, then each action it planned.
+    torch.testing.assert_close(torch.cat(model.prev_seen), torch.tensor([[0.5, 0.5], *expected[:2]]))
+
+
+def test_direct_planner_needs_an_actor_and_a_valid_mode():
+    from cleanjepa import DirectPlanner
+
+    model = _AdditiveIntactModel()
+    with pytest.raises(ValueError, match="intent mode"):
+        DirectPlanner(model, horizon=2, intent_mode="search")
+    model.intent_actor = None
+    with pytest.raises(ValueError, match="INTACT actor"):
+        DirectPlanner(model, horizon=2)

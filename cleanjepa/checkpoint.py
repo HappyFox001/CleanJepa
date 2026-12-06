@@ -1,4 +1,4 @@
-"""Rebuild world models (LeWM, DINO-WM, LpWM, token world models, LeWAM) from training checkpoints.
+"""Rebuild world models (LeWM, DINO-WM, LpWM, token world models, INTACT, LeWAM) from training checkpoints.
 
 A `recipes/train_wm.py` or `recipes/train_lewam.py` checkpoint is a dict saved with `torch.save`:
 
@@ -28,7 +28,13 @@ from pathlib import Path
 
 import torch
 
-from cleanjepa.models import FrozenDINOv2Encoder, JEPAWorldModel, LeWAM, ViTEncoder
+from cleanjepa.models import (
+    FrozenDINOv2Encoder,
+    IntentActionActor,
+    JEPAWorldModel,
+    LeWAM,
+    ViTEncoder,
+)
 
 CHECKPOINT_FORMAT = "cleanjepa.wm/v1"
 _KNOWN_FORMATS = {CHECKPOINT_FORMAT}
@@ -104,6 +110,11 @@ def build_world_model(
             depth=cfg["enc_depth"],
             heads=cfg["enc_heads"],
         )
+    intent_actor = None
+    if cfg.get("intact", False):  # Checkpoints from before INTACT have no actor.
+        intent_actor = IntentActionActor(
+            cfg["embed_dim"], cfg["embed_dim"], action_dim, hidden_dim=cfg["intact_hidden"], depth=cfg["intact_depth"]
+        )
     return JEPAWorldModel(
         encoder=encoder,
         action_dim=action_dim,
@@ -121,6 +132,7 @@ def build_world_model(
         use_projector=not cfg.get("no_projector", False),
         # Checkpoints from before this flag used SiLU; activations have no parameters to detect it.
         projector_act=cfg.get("projector_act", "silu"),
+        intent_actor=intent_actor,
     ).to(device)
 
 

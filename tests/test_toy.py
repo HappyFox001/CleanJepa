@@ -9,7 +9,7 @@ import pytest
 import torch
 from helpers import _load_recipe, _toy_episodes, _toy_h5, _train
 
-from cleanjepa.checkpoint import export_world_model
+from cleanjepa.checkpoint import export_world_model, load_world_model
 from cleanjepa.planners import MPCPolicy
 from cleanjepa.worlds import ToyPlanningWorld
 from cleanjepa.worlds.toy import oracle_action, render, step
@@ -320,3 +320,40 @@ def test_toy_benchmark_end_to_end(tmp_path, capsys):
     before = [log.read_text() for log in logs]
     bench.main(argv)
     assert [log.read_text() for log in logs] == before
+
+
+def test_toy_intact_trains_an_actor_and_plans_without_search(monkeypatch, tmp_path):
+    pytest.importorskip("h5py")
+    pytest.importorskip("hdf5plugin")
+    data = _write_toy(tmp_path)
+    run = tmp_path / "run"
+    args = [*TOY_MODEL_ARGS, "--data", str(data), "--preset", "intact", "--intact-hidden", "32", "--log-every", "1"]
+    _train(monkeypatch, _load_recipe("train_wm"), *args, "--epochs", "1", "--save-dir", str(run))
+    rows = [json.loads(line) for line in (run / "metrics.jsonl").read_text().splitlines()]
+    rows = [row for row in rows if "intact_loss" in row]
+    assert rows and all(math.isfinite(row["intact_local_nll"]) and math.isfinite(row["intact_goal_nll"]) for row in rows)
+    for row in rows:  # The INTACT term is added on top of the LeWM loss.
+        lewm = row["pred_loss"] + 0.09 * row["reg_loss"]
+        assert row["loss"] == pytest.approx(lewm + row["intact_loss"], rel=1e-4, abs=1e-6)
+        intact = 0.1 * row["intact_local_nll"] + 0.05 * row["intact_goal_nll"]
+        assert row["intact_loss"] == pytest.approx(intact, rel=1e-4, abs=1e-6)
+
+    # The actor is part of the checkpoint and survives the inference-only export.
+    exported = tmp_path / "toy_intact.pt"
+    export_world_model(run / "epoch_01.pt", exported)
+    model, cfg, _ = load_world_model(str(exported), torch.device("cpu"))
+    assert cfg["intact"] and model.intent_actor is not None
+
+    eval_plan = _load_recipe("eval_plan")
+    out = tmp_path / "plan_direct.json"
+    eval_plan.main(["--env", "toy", "--ckpt", str(exported), "--planner", "direct", "--num-eval", "4", "--budget", "3",
+                    "--device", "cpu", "--out", str(out)])  # fmt: skip
+    result = json.loads(out.read_text())
+    assert result["config"]["planner"] == "direct" and math.isfinite(result["metrics"]["final_dist"])
+
+    # A checkpoint without an actor cannot plan with it.
+    _train(monkeypatch, _load_recipe("train_wm"), *TOY_MODEL_ARGS, "--data", str(data), "--epochs", "1",
+           "--save-dir", str(tmp_path / "plain"))  # fmt: skip
+    with pytest.raises(SystemExit, match="--intact"):
+        eval_plan.main(["--env", "toy", "--ckpt", str(tmp_path / "plain" / "epoch_01.pt"), "--planner", "direct",
+                        "--num-eval", "2", "--device", "cpu"])  # fmt: skip

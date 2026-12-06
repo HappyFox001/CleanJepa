@@ -6,6 +6,7 @@ Supports composing any combination of:
   - Prediction head: direct | residual
   - Anti-collapse  : sigreg (LeWM) | rdmreg (LpWM) | vicreg | none (frozen targets or ablations),
                      optionally with the SADL bridge on the encoder features (--sadl-weight)
+  - Policy head    : optional INTACT intent-to-action actor (--intact), planned with eval_plan.py --planner direct
   - Experiment infra: AMP (--amp bf16|fp16), --compile, collapse diagnostics, JSONL / W&B logging, --resume
   - Multi-GPU: launch with torchrun; --batch-size is the global batch, split evenly across ranks
 
@@ -37,12 +38,26 @@ Examples:
   # LeWM with the SADL bridge (weight 0.01 as in the official runs)
   python recipes/train_wm.py --data /path/to/pusht_c1.h5 --preset lewm --sadl-weight 0.01
 
+  # INTACT: LeWM plus the intent-to-action actor, then search-free planning
+  python recipes/train_wm.py --data CleanJepa/toy-square/toy.h5 --preset toy,intact --save-dir runs/toy_intact
+  python recipes/eval_plan.py --env toy --ckpt runs/toy_intact/epoch_10.pt --planner direct
+
 SADL (`--sadl-weight`, arXiv:2611.21596) adds `sadl_weight * bridge` to the LeWM loss, where the
 bridge compares the CLS encoder features with the projected embeddings (`cleanjepa.SADL`).
 Differences from the official SADL code (github.com/zju3dv/SADL, commit 45dc31a): this LeWM
 recipe trains on windows of history_size + 1 frames, not the official INTACT-based trainer, the
 statistics pool the global batch instead of the official per-task logical groups, and its fused
 or streaming execution paths are not used.
+
+INTACT (`--intact`, arXiv:2607.26056) adds `local_weight * NLL_local + goal_weight * NLL_goal` of the
+demonstrated actions under the actor (`cleanjepa.models.intact`), stored in the checkpoint as
+`intent_actor`. Differences from the official INTACT code (github.com/zju3dv/INTACT-JEPA, commit
+f090746): windows are history_size + 1 frames (official: 8 frames, so 7 transitions per window and
+a goal up to 7 steps ahead), the prediction loss covers the history_size transitions of the
+window as in LeWM instead of every adjacent transition, the world model is CleanJepa's LeWM (its
+direct head MLP has BatchNorm where the official pred_proj has none, and its action encoder is
+Linear-SiLU-Linear where the official one adds a 4x-wide hidden layer), and the LR schedule is
+train_wm.py's warmup-cosine (official: constant 5e-4).
 """
 
 from __future__ import annotations
@@ -60,6 +75,7 @@ from torch.utils.data import DataLoader, Dataset, DistributedSampler, RandomSamp
 from cleanjepa import (
     SADL,
     FrozenDINOv2Encoder,
+    IntentActionActor,
     JEPAWorldModel,
     RDMReg,
     SIGReg,
@@ -81,6 +97,7 @@ from cleanjepa import (
 )
 from cleanjepa.checkpoint import check_format, save_world_model
 from cleanjepa.data import HDF5TrajectoryDataset, resolve_data, split_episodes
+from cleanjepa.models import intent_action_loss
 from cleanjepa.training import (
     append_jsonl,
     prepare_save_dir,
@@ -99,7 +116,9 @@ RESUME_FREE_ARGS = {
 # Values that checkpoints saved before these flags existed were trained with.
 LEGACY_ARGS = {
     "factorized": False, "no_projector": False, "sigreg_quadrature": "hermite", "val_fraction": 0.0, "val_split_seed": 0,
-    "projector_act": "silu", "vicreg_std_correction": 0, "sadl_weight": 0.0,
+    "projector_act": "silu", "vicreg_std_correction": 0, "sadl_weight": 0.0, "intact": False,
+    "intact_local_weight": 0.1, "intact_goal_weight": 0.05, "intact_mode": "goal_displacement", "intact_hidden": 1024,
+    "intact_depth": 3,
 }  # fmt: skip
 # Settings that only matter for one regularizer.
 REG_ARGS = {
@@ -114,6 +133,7 @@ PRESETS: dict[str, dict[str, object]] = {
     "lewm": {"rep": "cls", "head": "direct", "reg": "sigreg"},
     "lpwm": {"rep": "cls", "head": "direct", "reg": "rdmreg", "rdm_p": 1.0, "rdm_mu": 0.0},
     "vicreg": {"rep": "cls", "head": "direct", "reg": "vicreg"},
+    "intact": {"rep": "cls", "head": "direct", "reg": "sigreg", "intact": True},
     # DINO-WM predicts raw frozen DINOv2 patch features, which cannot collapse: no projector or regularizer.
     "dino-wm": {
         "encoder": "dinov2", "rep": "patches", "pool": 1, "no_projector": True, "embed_dim": 384, "reg": "none",
@@ -173,6 +193,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--vicreg-std-correction", type=int, choices=[0, 1], default=1, help="VICReg std: 1 = unbiased (official), 0 = biased.")
     p.add_argument("--sadl-weight", type=float, default=0.0,
                    help="Weight of the SADL bridge on the encoder features (0 = off; official 0.01). Needs --reg sigreg, --rep cls, and a projector.")
+    # INTACT actor
+    p.add_argument("--intact", action="store_true", help="Train INTACT's intent-to-action actor with the world model.")
+    p.add_argument("--intact-local-weight", type=float, default=0.1, help="Weight of the local (observed) intent NLL.")
+    p.add_argument("--intact-goal-weight", type=float, default=0.05, help="Weight of the goal intent NLL.")
+    p.add_argument("--intact-mode", choices=["goal_displacement", "waypoint"], default="goal_displacement")
+    p.add_argument("--intact-hidden", type=int, default=1024, help="Actor MLP width.")
+    p.add_argument("--intact-depth", type=int, default=3, help="Actor hidden layers.")
     # Optimization & runtime
     p.add_argument("--epochs", type=int, default=10)
     p.add_argument("--batch-size", type=int, default=128)
@@ -208,22 +235,37 @@ def parse_args() -> argparse.Namespace:
     if args.sadl_weight > 0 and (args.reg != "sigreg" or args.rep != "cls" or args.no_projector):
         # The bridge measures the encoder -> projector channel against SIGReg's collapse energy.
         p.error("--sadl-weight needs --reg sigreg, --rep cls, and a projector.")
+    if args.intact and args.rep != "cls":
+        p.error("--intact needs --rep cls: the actor acts on one latent per frame.")
     return args
 
 
 class WorldModelStep(nn.Module):
     """One training forward pass. DDP synchronizes gradients only through a module's forward()."""
 
-    def __init__(self, model: JEPAWorldModel, history_size: int):
+    def __init__(self, model: JEPAWorldModel, history_size: int, intact: dict | None = None):
         super().__init__()
-        self.model, self.history_size = model, history_size
+        self.model, self.history_size, self.intact = model, history_size, intact
 
-    def forward(self, pixels: torch.Tensor, actions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """(B, T, C, H, W), (B, T, A) -> encoder features (B, T, ...), embeddings (B, T, ...), and
-        predictions (B, history_size, ...)."""
+    def forward(
+        self, pixels: torch.Tensor, actions: torch.Tensor, prev_action: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, tuple[torch.Tensor, dict[str, torch.Tensor]] | None]:
+        """(B, T, C, H, W), (B, T, A), optional (B, A) -> encoder features (B, T, ...), embeddings
+        (B, T, ...), predictions (B, history_size, ...), and the INTACT loss and stats (or None).
+
+        The actor runs here, inside forward, so that DDP synchronizes its gradients too."""
         feat, emb = self.model.encode_features(pixels)
         act = self.model.encode_actions(actions)
-        return feat, emb, self.model.predict(emb[:, : self.history_size], act[:, : self.history_size])
+        pred = self.model.predict(emb[:, : self.history_size], act[:, : self.history_size])
+        intact = None
+        if self.intact is not None:
+            # Transition t goes from frame t to t + 1 with action t, after action t - 1 (the block
+            # before the window for t = 0).
+            prev = torch.cat([prev_action[:, None], actions[:, :-2]], dim=1)  # (B, T - 1, A)
+            intact = intent_action_loss(
+                self.model.intent_actor, self.model.encode_actions, emb, prev, actions[:, :-1], **self.intact
+            )
+        return feat, emb, pred, intact
 
 
 def make_train_loader(
@@ -345,7 +387,7 @@ def main() -> None:
     data_path, data_source = resolve_data(args.data)
     hdf5 = {
         "num_steps": args.history_size + 1, "frameskip": args.frameskip, "img_size": img_size,
-        "return_uint8": device.type == "cuda",
+        "return_uint8": device.type == "cuda", **({"prev_action": True} if args.intact else {}),
     }  # fmt: skip
     dataset = HDF5TrajectoryDataset(data_path, **hdf5)
     if args.val_fraction > 0:
@@ -400,6 +442,11 @@ def main() -> None:
         factorized_predictor=args.factorized,
         use_projector=not args.no_projector,
         projector_act=args.projector_act,
+        intent_actor=(
+            IntentActionActor(args.embed_dim, args.embed_dim, action_dim, hidden_dim=args.intact_hidden, depth=args.intact_depth)
+            if args.intact
+            else None
+        ),
     ).to(device)
 
     if args.reg == "sigreg":
@@ -457,7 +504,12 @@ def main() -> None:
         model.encoder = maybe_compile(model.encoder, mode=args.compile)
         model.predictor = maybe_compile(model.predictor, mode=args.compile)
 
-    step_module: nn.Module = WorldModelStep(model, args.history_size)
+    intact_cfg = (
+        {"local_weight": args.intact_local_weight, "goal_weight": args.intact_goal_weight, "mode": args.intact_mode}
+        if args.intact
+        else None
+    )
+    step_module: nn.Module = WorldModelStep(model, args.history_size, intact_cfg)
     if world_size > 1:
         if device.type == "cuda":
             # Projector BatchNorm statistics over the global batch, as in single-GPU training.
@@ -508,7 +560,8 @@ def main() -> None:
             last_pixels, last_actions = pixels, actions
 
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                feat, emb, pred_emb = step_module(pixels, actions)
+                prev_action = batch["prev_action"].to(device, non_blocking=True) if args.intact else None
+                feat, emb, pred_emb, intact = step_module(pixels, actions, prev_action)
                 pred_loss = (pred_emb.float() - emb[:, 1:].float()).pow(2).mean()
                 # Regularizers measure spread across the batch, so they see the global batch: with
                 # all_gather_with_grad and DDP's gradient averaging this matches single-GPU training.
@@ -526,6 +579,9 @@ def main() -> None:
                     sadl_loss, sadl_stats = sadl_fn(all_gather_with_grad(feat), emb_all, reg_loss)
                     reg_stats = {**reg_stats, "sadl_loss": sadl_loss.detach(), **sadl_stats}
                     loss = loss + args.sadl_weight * sadl_loss
+                if intact is not None:
+                    reg_stats = {**reg_stats, "intact_loss": intact[0].detach(), **intact[1]}
+                    loss = loss + intact[0]
 
             optimizer.zero_grad(set_to_none=True)
             if scaler is not None:

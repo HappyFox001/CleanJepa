@@ -35,6 +35,8 @@ class HDF5TrajectoryDataset(Dataset):
     Args:
         episodes: Optional episode ids to keep (e.g. one side of `split_episodes`). Action statistics
             are always computed over the whole file, so train and validation sets normalize alike.
+        prev_action: Also return `prev_action`, (frameskip * A,) the normalized action block before
+            the window (raw zeros at an episode start), for INTACT's actor.
 
     Requires optional `[wm]` extras (`h5py`, `hdf5plugin`, `numpy`).
     """
@@ -47,6 +49,7 @@ class HDF5TrajectoryDataset(Dataset):
         img_size: int = 224,
         return_uint8: bool = False,
         episodes: Collection[int] | None = None,
+        prev_action: bool = False,
     ):
         super().__init__()
         import h5py
@@ -58,6 +61,7 @@ class HDF5TrajectoryDataset(Dataset):
         self.frameskip = frameskip
         self.img_size = img_size
         self.return_uint8 = return_uint8
+        self.prev_action = prev_action
         self._file = None
 
         with h5py.File(path, "r") as f:
@@ -81,6 +85,10 @@ class HDF5TrajectoryDataset(Dataset):
             self.indices = idx[ok]
             if len(self.indices) == 0:
                 raise ValueError(f"{path} has no episode with {num_steps * frameskip} consecutive steps")
+            # A window has a previous action block when the frameskip steps before it are in its episode.
+            before = self.indices - frameskip
+            self.has_prev = (before >= 0) & (ep[before.clip(0)] == ep[self.indices])
+            self.has_prev &= step[before.clip(0)] == step[self.indices] - frameskip
 
         self.mean = torch.tensor(IMAGENET_MEAN).view(1, 3, 1, 1)
         self.std = torch.tensor(IMAGENET_STD).view(1, 3, 1, 1)
@@ -118,4 +126,14 @@ class HDF5TrajectoryDataset(Dataset):
         # Normalize first (as LeWM does), so a missing action becomes the mean action.
         act = torch.nan_to_num((act - self.act_mean) / self.act_std, nan=0.0)
         # Row-major reshape: step t holds the frameskip raw actions start + t * fs .. start + (t + 1) * fs - 1.
-        return {"pixels": px, "action": act.reshape(T, fs * act.size(-1))}
+        out = {"pixels": px, "action": act.reshape(T, fs * act.size(-1))}
+        if self.prev_action:
+            # The action block before the window (INTACT's previous action); at an episode start the raw
+            # action is zero, as the official INTACT loader pads, then normalized like every action.
+            if self.has_prev[i]:
+                prev = torch.from_numpy(f["action"][start - fs : start]).float()
+            else:
+                prev = torch.zeros(fs, act.size(-1))
+            prev = torch.nan_to_num((prev - self.act_mean) / self.act_std, nan=0.0)
+            out["prev_action"] = prev.reshape(fs * act.size(-1))
+        return out

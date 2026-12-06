@@ -584,3 +584,20 @@ def test_train_wm_sadl_needs_sigreg_cls_and_a_projector(monkeypatch, tmp_path):
     torch.save(ckpt, path)
     _train(monkeypatch, train_wm, *_toy_args(tmp_path), "--epochs", "2", "--resume", str(path), "--save-dir", str(tmp_path / "new"))
     assert (tmp_path / "new" / "epoch_02.pt").exists()
+
+
+def test_train_wm_intact_resumes_exactly_and_refuses_patches(monkeypatch, tmp_path):
+    pytest.importorskip("h5py")
+    train_wm = _load_recipe("train_wm")
+    args = [*_toy_args(tmp_path), "--preset", "intact", "--intact-hidden", "32", "--epochs", "2"]
+    _train(monkeypatch, train_wm, *args, "--save-dir", str(tmp_path / "full"))
+    full = torch.load(tmp_path / "full" / "epoch_02.pt", map_location="cpu")
+    assert full["args"]["intact"] and any(k.startswith("intent_actor.") for k in full["model"])
+    resume = ["--resume", str(tmp_path / "full" / "epoch_01.pt")]
+    _train(monkeypatch, train_wm, *args, *resume, "--save-dir", str(tmp_path / "resumed"))
+    again = torch.load(tmp_path / "resumed" / "epoch_02.pt", map_location="cpu")["model"]
+    assert all(torch.equal(full["model"][k], again[k]) for k in full["model"])
+    with pytest.raises(SystemExit, match="mismatch.*intact_goal_weight"):
+        _train(monkeypatch, train_wm, *args, "--intact-goal-weight", "0.2", *resume)
+    with pytest.raises(SystemExit):
+        _train(monkeypatch, train_wm, *_toy_args(tmp_path), "--intact", "--rep", "patches")
