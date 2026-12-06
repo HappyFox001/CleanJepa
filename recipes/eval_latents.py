@@ -275,8 +275,11 @@ def main(argv: list[str] | None = None) -> None:
 
     hw_fit, mean, W = whiten(h_fit, eps=args.zca_eps, dims=dims)
     hw_test = (h_test - mean) @ W
-    jac = local_jacobians(hw_fit, x_fit, k=args.k, ridge=args.ridge)  # (n, p, dims)
+    # The Jacobians and the rotation fit run on `device`: with pixel observations (p = 15552 on
+    # Grid9) every Adam step touches a (restarts, n, p, dims) tensor.
+    jac = local_jacobians(hw_fit.to(device), x_fit.to(device), k=args.k, ridge=args.ridge)  # (n, p, dims)
     rotation, info = fit_rotation(jac, steps=args.steps, lr=args.lr, restarts=args.restarts, generator=torch.Generator().manual_seed(args.seed + 1))
+    rotation = rotation.cpu()
 
     # SplitJEPA: the pair differences of the same whitened representation give the block rotation.
     frames_a, frames_b = sample_pairs(args.env, args.num_pairs, args.size, args.invariant, g)
