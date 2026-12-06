@@ -165,7 +165,7 @@ from cleanjepa.training import (
 # may move; its action statistics and number of steps per epoch are compared instead.
 RESUME_FREE_ARGS = {
     "data", "num_workers", "compile", "save_dir", "resume", "log_every", "wandb", "wandb_project", "run_name",
-    "deterministic", "val_batches", "preset",
+    "deterministic", "val_batches", "preset", "keep_last",
 }  # fmt: skip
 # Values that checkpoints saved before these flags existed were trained with.
 LEGACY_ARGS = {

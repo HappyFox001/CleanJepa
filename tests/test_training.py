@@ -10,6 +10,7 @@ from cleanjepa.training import (
     NOT_RECORDED,
     append_jsonl,
     prepare_save_dir,
+    prune_epoch_checkpoints,
     resolve_amp,
     resume_mismatches,
     seed_epoch,
@@ -47,6 +48,16 @@ def test_prepare_save_dir_truncates_on_resume_and_refuses_other_runs(tmp_path):
     (other / "epoch_02.pt").write_bytes(b"")
     with pytest.raises(SystemExit, match="another run"):
         prepare_save_dir(other, str(tmp_path / "epoch_01.pt"), 10)
+
+
+def test_prune_epoch_checkpoints_orders_by_epoch_number(tmp_path):
+    for epoch in (1, 2, 9, 10):
+        (tmp_path / f"epoch_{epoch:02d}.pt").write_text("", encoding="utf-8")
+    (tmp_path / "epoch_best.pt").write_text("", encoding="utf-8")  # Not an epoch number: never pruned.
+    assert prune_epoch_checkpoints(tmp_path, 0) == []
+    removed = prune_epoch_checkpoints(tmp_path, 2)
+    assert sorted(path.name for path in removed) == ["epoch_01.pt", "epoch_02.pt"]
+    assert sorted(path.name for path in tmp_path.glob("epoch_*.pt")) == ["epoch_09.pt", "epoch_10.pt", "epoch_best.pt"]
 
 
 def test_append_jsonl_creates_parent_and_appends(tmp_path):

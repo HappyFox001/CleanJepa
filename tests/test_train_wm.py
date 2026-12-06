@@ -116,6 +116,22 @@ def test_resume_treats_old_sigreg_checkpoints_as_hermite(monkeypatch, tmp_path):
     assert (tmp_path / "new" / "epoch_02.pt").exists()
 
 
+def test_keep_last_prunes_older_epochs_and_may_change_on_resume(monkeypatch, tmp_path):
+    train_wm = _load_recipe("train_wm")
+    monkeypatch.setattr(train_wm, "HDF5TrajectoryDataset", _NormalizedDataset)
+    args = ["--data", _placeholder_data(tmp_path), "--epochs", "4"]
+    _train(monkeypatch, train_wm, *args, "--keep-last", "2", "--save-dir", str(tmp_path / "old"))
+    assert sorted(p.name for p in (tmp_path / "old").glob("epoch_*.pt")) == ["epoch_03.pt", "epoch_04.pt"]
+    assert (tmp_path / "old" / "metrics.jsonl").exists()
+    # A checkpoint saved before --keep-last existed resumes, and the flag may change: it is not part
+    # of the experiment.
+    path = tmp_path / "old" / "epoch_03.pt"
+    ckpt = torch.load(path, map_location="cpu")
+    del ckpt["args"]["keep_last"]
+    torch.save(ckpt, path)
+    _train(monkeypatch, train_wm, *args, "--keep-last", "1", "--resume", str(path), "--save-dir", str(tmp_path / "new"))
+    assert [p.name for p in (tmp_path / "new").glob("epoch_*.pt")] == ["epoch_04.pt"]
+
 def test_resume_treats_old_vicreg_checkpoints_as_biased(monkeypatch, tmp_path):
     train_wm = _load_recipe("train_wm")
     made = []
