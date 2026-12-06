@@ -137,16 +137,6 @@ planner = CEMSolver(model, horizon=5, num_samples=300, topk=30)
 plan = planner.plan(pixels[:, :1], pixels[:, 3:], action_dim=10)  # (B, 5, A)
 ```
 
-### Export a checkpoint
-
-Training checkpoints are `torch.save` files. For an inference bundle that other runtimes can read, export standard safetensors weights plus a JSON config:
-
-```bash
-python recipes/export_safetensors.py --ckpt runs/grid9_l1/epoch_10.pt --out runs/grid9_l1/export
-```
-
-`export/model.safetensors` holds one tensor per parameter; `export/config.json` holds the training args, resolved image sizes, action statistics, provenance and tensor shapes. Needs `cleanjepa[export]` (or `pip install safetensors`).
-
 ## Repository layout
 
 ```text
