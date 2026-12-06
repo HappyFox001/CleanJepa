@@ -9,7 +9,8 @@ Supports composing any combination of:
   - Disentangling  : optional DSReg rotation head trained alongside the encoder (--dsreg);
                      SplitJEPA's invariant and variant heads on matched pairs (--splitjepa)
   - Policy head    : optional INTACT intent-to-action actor (--intact), planned with eval_plan.py --planner direct
-  - Experiment infra: AMP (--amp bf16|fp16), --compile, collapse diagnostics, JSONL / W&B logging, --resume
+  - Experiment infra: AMP (--amp bf16|fp16), --compile, collapse diagnostics, JSONL / W&B logging, --resume,
+                     --keep-last N (prune older epoch checkpoints)
   - Multi-GPU: launch with torchrun; --batch-size is the global batch, split evenly across ranks
 
 Multi-GPU example (4 GPUs, global batch 128):
