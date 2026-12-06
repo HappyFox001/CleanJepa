@@ -93,6 +93,7 @@ python recipes/eval_plan.py --env grid9-l1 --ckpt runs/grid9_l1/epoch_10.pt
 <tr>
 <td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2611.21596">SADL</a></b><br><code>train_wm.py --preset lewm --sadl-weight 0.01</code><br><sub><code>SADL</code> (encoder bridge on top of <code>SIGReg</code>)</sub></td>
 <td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2607.26056">INTACT</a></b><br><code>train_wm.py --preset intact</code><br><sub><code>IntentActionActor</code> · <code>DirectPlanner</code> (search-free)</sub></td>
+<td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2610.09457">DSReg</a></b><br><code>eval_latents.py</code><br><sub><code>local_jacobians</code> · <code>fit_rotation</code> (post hoc, on a frozen encoder)</sub></td>
 </tr>
 </table>
 

@@ -1,4 +1,4 @@
-"""Latent diagnostics, rollout error, and result files."""
+"""Latent diagnostics, rollout error, result files, and post-hoc disentanglement (DSReg)."""
 
 import math
 import sys
@@ -11,7 +11,19 @@ from helpers import (
     _tiny_encoder,
 )
 
-from cleanjepa import JEPAWorldModel, effective_rank, latent_diagnostics, rollout_mse
+from cleanjepa import (
+    JEPAWorldModel,
+    effective_rank,
+    fit_rotation,
+    l1_criterion,
+    latent_diagnostics,
+    latent_mcc,
+    linear_r2,
+    local_jacobians,
+    rollout_mse,
+    whiten,
+)
+from cleanjepa.disentangle import _max_assignment, random_rotation
 
 
 def test_latent_diagnostics_and_rollout_mse():
@@ -121,3 +133,240 @@ def test_summarize_results_planning_table(tmp_path, monkeypatch, capsys):
         "| grid | – | 0.30 ± 1.27 |\n"
         "| square | 0.50 ± 1.27 | 0.80 |\n"
     )
+
+
+# DSReg (cleanjepa.disentangle). The linear worlds below observe x = A z through h = Q z with a
+# random orthogonal Q, so the local Jacobians are A Q^T everywhere and the fitted R makes
+# dx/d(R h) = A (R Q)^T sparsest; R Q is what DSReg recovers the latents through.
+
+
+def _linear_world(A, n=256, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    z = torch.randn(n, A.size(1), generator=g, dtype=torch.float64)
+    Q = random_rotation(A.size(1), g, dtype=torch.float64)
+    return z, z @ Q.T, z @ A.T, Q  # z (n, m), h (n, m), x (n, p), Q (m, m)
+
+
+def _dsreg(h, x, seed=0):
+    jac = local_jacobians(h, x, k=16, ridge=1e-8)
+    return fit_rotation(jac, steps=600, lr=1e-2, restarts=4, generator=torch.Generator().manual_seed(seed))
+
+
+def test_whiten_identity_covariance_and_principal_directions():
+    g = torch.Generator().manual_seed(0)
+    mix = torch.tensor([[3.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 0.0, 0.1]], dtype=torch.float64)
+    h = torch.randn(500, 3, generator=g, dtype=torch.float64) @ mix.T + 5.0
+    hw, mean, W = whiten(h)
+    assert torch.allclose(hw.T @ hw / 499, torch.eye(3, dtype=torch.float64), atol=1e-10)
+    assert torch.allclose(W, W.T) and torch.allclose(mean, h.mean(0))
+    # dims=2 keeps the two largest-variance directions: the third (std 0.1) is dropped.
+    hw2, _, W2 = whiten(h, dims=2)
+    assert W2.shape == (3, 2)
+    assert torch.allclose(hw2.T @ hw2 / 499, torch.eye(2, dtype=torch.float64), atol=1e-10)
+    assert linear_r2(hw2, h[:, 2:], hw2, h[:, 2:]) < 0.05
+    assert linear_r2(hw2, h[:, :2], hw2, h[:, :2]) > 0.999
+    # Largest variance first: column 0 of W2 points along the top principal direction.
+    evecs = torch.linalg.eigh(torch.cov(h.T))[1]
+    for col, top in ((0, -1), (1, -2)):
+        assert abs(torch.nn.functional.cosine_similarity(W2[:, col], evecs[:, top], dim=0)) > 0.999
+
+
+def test_local_jacobians_recover_a_linear_map():
+    A = torch.tensor([[1.0, 0.0], [2.0, -1.0], [0.0, 3.0]], dtype=torch.float64)
+    _, h, x, Q = _linear_world(A)
+    jac = local_jacobians(h, x, k=8, ridge=1e-10, chunk_size=100)  # Several chunks.
+    assert jac.shape == (256, 3, 2)
+    assert torch.allclose(jac, (A @ Q.T).expand(256, 3, 2), atol=1e-6)
+
+
+def test_max_assignment_matches_brute_force():
+    from itertools import permutations
+
+    g = torch.Generator().manual_seed(0)
+    for n, m in ((3, 3), (3, 5), (4, 6), (1, 4)):
+        score = torch.rand(n, m, generator=g).tolist()
+        cols = _max_assignment(score)
+        best = max(sum(score[i][p[i]] for i in range(n)) for p in permutations(range(m), n))
+        assert len(set(cols)) == n
+        assert sum(score[i][c] for i, c in enumerate(cols)) == pytest.approx(best)
+
+
+def test_latent_mcc_known_answers():
+    g = torch.Generator().manual_seed(0)
+    z = torch.randn(400, 3, generator=g)
+    noise = torch.randn(400, 2, generator=g)
+    # Each latent has its own coordinate up to sign, scale, offset, and order: MCC = 1.
+    h = torch.cat([noise[:, :1], -2 * z[:, 2:3] + 1, 0.5 * z[:, 0:1], noise[:, 1:], 3 * z[:, 1:2]], dim=1)
+    assert latent_mcc(z, h) == pytest.approx(1.0, abs=1e-6)
+    # A 45-degree mix of two latents correlates 1/sqrt(2) with each of them.
+    mixed = torch.stack([z[:, 0] + z[:, 1], z[:, 0] - z[:, 1]], dim=1)
+    assert latent_mcc(z[:, :2], mixed) == pytest.approx(1 / math.sqrt(2), abs=0.05)
+    with pytest.raises(ValueError):
+        latent_mcc(z, h[:, :2])
+
+
+def test_fit_rotation_keeps_the_identity_when_it_is_optimal():
+    jac = torch.zeros(10, 4, 2)
+    jac[:, 0, 0], jac[:, 2, 1] = 1.0, -2.0  # Already one latent per coordinate.
+    rotation, info = fit_rotation(jac, steps=50, restarts=3, generator=torch.Generator().manual_seed(0))
+    assert torch.equal(rotation, torch.eye(2))
+    assert info["criterion_after"] == info["criterion_before"] == pytest.approx(3.0 / 8)
+
+
+def test_fit_rotation_picks_the_lowest_criterion_restart():
+    # With lr = 1e-12 every restart ends at its start, so which start is picked is a known answer.
+    Q = random_rotation(3, torch.Generator().manual_seed(1), dtype=torch.float64)
+    A = torch.tensor([[1.0, 0, 0], [0, 2.0, 0], [0, 0, -1.0], [1.0, 0, 0]], dtype=torch.float64)
+    jac = (A @ Q.T).expand(5, 4, 3)
+    gs = torch.Generator().manual_seed(0)
+    starts = [torch.eye(3, dtype=torch.float64)] + [random_rotation(3, gs, dtype=torch.float64) for _ in range(7)]
+    scores = torch.stack([l1_criterion(jac, s) for s in starts])
+    assert int(scores.argmin()) != 0
+    rotation, info = fit_rotation(jac, steps=1, lr=1e-12, restarts=8, generator=torch.Generator().manual_seed(0))
+    assert torch.allclose(rotation, starts[int(scores.argmin())], atol=1e-8)
+    assert info["criterion_after"] == pytest.approx(l1_criterion(jac, rotation).item())
+    assert info["criterion_after"] < info["criterion_before"]
+
+
+def test_fit_rotation_falls_back_to_the_identity():
+    # One large Adam step from a near-optimal identity overshoots, so the identity is kept.
+    jac = torch.tensor([[1.0, 0.0], [0.0, 1.0], [0.1, 0.05]], dtype=torch.float64).expand(4, 3, 2)
+    rotation, info = fit_rotation(jac, steps=1, lr=0.5, restarts=1)
+    assert torch.equal(rotation, torch.eye(2, dtype=torch.float64))
+    assert info["criterion_after"] == info["criterion_before"]
+
+
+def test_dsreg_recovers_latents_with_distinct_footprints():
+    # Footprints {0, 1, 2}, {2, 3}, {3, 4, 5}: they overlap, but no two coincide.
+    A = torch.tensor([
+        [1.0, 0.0, 0.0], [0.7, 0.0, 0.0], [-0.5, 1.2, 0.0],
+        [0.0, 0.8, 0.6], [0.0, 0.0, -1.1], [0.0, 0.0, 0.9],
+    ], dtype=torch.float64)  # fmt: skip
+    z, h, x, Q = _linear_world(A)
+    rotation, info = _dsreg(h, x)
+    M = (rotation @ Q).abs()  # Recovered coordinates = M-mix of the latents.
+    assert info["criterion_after"] < info["criterion_before"]
+    # A signed permutation: one entry near 1 in every row and column, the rest near 0. The
+    # tolerance allows for Adam's constant-step oscillation around the l1 minimum.
+    assert torch.equal(M.argmax(0).sort().values, torch.arange(3))
+    assert (M.max(dim=1).values > 0.995).all()
+    assert (M.sum(dim=1) - M.max(dim=1).values < 0.05).all()
+    assert latent_mcc(z, h @ rotation.T) > 0.995
+    assert latent_mcc(z, h) < 0.95  # Before the rotation, h = Q z mixes the latents.
+
+
+def test_dsreg_coinciding_footprints_leave_a_rotation_within_the_pair():
+    # Latents 0 and 1 both affect exactly rows {0, 1, 2, 3}: their footprints coincide, which
+    # Structural Diversity excludes. Their columns are S R^T for a 45-degree rotation R and a
+    # matrix S with disjoint footprints, so the sparsest coordinates are R^T (z0, z1), a 45-degree
+    # mix of the pair, and not the latents themselves: the pair is recovered only up to a rotation
+    # within it. Latent 2 has a footprint of its own and is still recovered.
+    c = math.cos(math.pi / 4)
+    rot45 = torch.tensor([[c, -c], [c, c]], dtype=torch.float64)
+    S = torch.tensor([[1.0, 0.0], [0.6, 0.0], [0.0, 1.0], [0.0, -0.8], [0.0, 0.0]], dtype=torch.float64)
+    A = torch.cat([S @ rot45.T, torch.tensor([[0.0], [0.0], [0.0], [0.0], [1.0]], dtype=torch.float64)], dim=1)
+    assert (A[:4, :2] != 0).all()  # Coinciding footprints.
+    z, h, x, Q = _linear_world(A)
+    rotation, _ = _dsreg(h, x)
+    M = (rotation @ Q).abs()
+    pair_rows = M[:, 2] < 0.5
+    assert pair_rows.sum() == 2
+    assert M[~pair_rows, 2].item() > 0.995  # Latent 2: its own coordinate.
+    pair = M[pair_rows][:, :2]
+    assert torch.allclose(pair, torch.full((2, 2), c, dtype=torch.float64), atol=0.03)  # 45-degree mix.
+    assert latent_mcc(z[:, :2], (h @ rotation.T)[:, pair_rows]) < 0.75
+
+
+# The official DSReg functions, copied verbatim from kunwuz/dsreg at commit 7e82379
+# (dsreg/jacobian.py, dsreg/rotation.py, and `whiten` from dsreg/fit.py; all unchanged since b7cecd1),
+# under its MIT license:
+#
+#   MIT License
+#
+#   Copyright (c) 2026 Yujia Zheng
+#
+#   Permission is hereby granted, free of charge, to any person obtaining a copy
+#   of this software and associated documentation files (the "Software"), to deal
+#   in the Software without restriction, including without limitation the rights
+#   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+#   copies of the Software, and to permit persons to whom the Software is
+#   furnished to do so, subject to the following conditions:
+#
+#   The above copyright notice and this permission notice shall be included in all
+#   copies or substantial portions of the Software.
+#
+#   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+#   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+#   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+#   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+#   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+#   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+#   SOFTWARE.
+
+
+def _official_local_decoder_jacobians(h, x, *, k=32, ridge=1e-3, chunk_size=256):
+    h = h.detach()
+    x = x.detach()
+    n, d_h = h.shape
+    d_x = x.shape[-1]
+    eye = torch.eye(d_h, device=h.device)
+    jacobians = []
+
+    for start in range(0, n, chunk_size):
+        stop = min(start + chunk_size, n)
+        anchors_h = h[start:stop]
+        anchors_x = x[start:stop]
+        dist = torch.cdist(anchors_h, h)
+        row = torch.arange(stop - start, device=h.device)
+        dist[row, start + row] = float("inf")
+        nn_idx = torch.topk(dist, k=min(k, n - 1), largest=False).indices
+
+        dh = h[nn_idx] - anchors_h[:, None, :]
+        dx = x[nn_idx] - anchors_x[:, None, :]
+        gram = torch.einsum("bki,bkj->bij", dh, dh)
+        cross = torch.einsum("bki,bkj->bij", dx, dh)
+        coef_t = torch.linalg.solve(
+            gram + ridge * eye.expand(stop - start, d_h, d_h),
+            cross.transpose(-1, -2),
+        )
+        jacobians.append(coef_t.transpose(-1, -2).reshape(stop - start, d_x, d_h))
+
+    return torch.cat(jacobians, dim=0)
+
+
+def _official_l1_criterion(b_xh, rotation):
+    return torch.einsum("bij,kj->bik", b_xh, rotation).abs().mean()
+
+
+def _official_whiten(h, eps=1e-6):
+    h = torch.as_tensor(h)
+    dtype = torch.get_default_dtype()
+    h64 = h.to(torch.float64)
+    mean = h64.mean(dim=0)
+    centered = h64 - mean
+    cov = centered.T @ centered / (len(h64) - 1)
+    evals, evecs = torch.linalg.eigh(cov)
+    W = evecs @ torch.diag(evals.clamp_min(eps).rsqrt()) @ evecs.T
+    return (centered @ W).to(dtype), mean.to(dtype), W.to(dtype)
+
+
+def test_dsreg_matches_the_official_functions():
+    g = torch.Generator().manual_seed(0)
+    z = torch.randn(300, 3, generator=g)
+    h = torch.tanh(z @ torch.randn(3, 4, generator=g)) + 0.1 * torch.randn(300, 4, generator=g)  # Nonlinear.
+    x = torch.sin(z @ torch.randn(3, 7, generator=g))
+
+    hw, mean, W = whiten(h)
+    ref_hw, ref_mean, ref_W = _official_whiten(h)
+    assert torch.allclose(hw, ref_hw, atol=1e-5) and torch.allclose(W, ref_W, atol=1e-5)
+    assert torch.allclose(mean, ref_mean)
+
+    jac = local_jacobians(hw, x, k=12, ridge=1e-3, chunk_size=128)
+    ref_jac = _official_local_decoder_jacobians(ref_hw, x, k=12, ridge=1e-3, chunk_size=128)
+    assert torch.allclose(jac, ref_jac, rtol=1e-4, atol=1e-5)
+
+    rotations = torch.stack([random_rotation(4, g) for _ in range(3)])
+    for rotation in rotations:
+        assert l1_criterion(jac, rotation).item() == pytest.approx(_official_l1_criterion(ref_jac, rotation).item(), rel=1e-5)
+    batched = l1_criterion(jac, rotations)
+    assert torch.allclose(batched, torch.stack([_official_l1_criterion(ref_jac, r) for r in rotations]), rtol=1e-5)

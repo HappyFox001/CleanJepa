@@ -24,6 +24,16 @@ from cleanjepa.checkpoint import (
 # Data
 from cleanjepa.data import HDF5TrajectoryDataset, resolve_data, split_episodes
 
+# Disentanglement
+from cleanjepa.disentangle import (
+    fit_rotation,
+    l1_criterion,
+    latent_mcc,
+    linear_r2,
+    local_jacobians,
+    whiten,
+)
+
 # Distributed training
 from cleanjepa.distributed import all_gather_with_grad, cleanup_distributed, init_distributed
 
@@ -96,6 +106,13 @@ __all__ = [
     "HDF5TrajectoryDataset",
     "resolve_data",
     "split_episodes",
+    # Disentanglement
+    "fit_rotation",
+    "l1_criterion",
+    "latent_mcc",
+    "linear_r2",
+    "local_jacobians",
+    "whiten",
     # Distributed training
     "all_gather_with_grad",
     "cleanup_distributed",

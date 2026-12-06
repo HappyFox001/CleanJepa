@@ -17,6 +17,7 @@ cleanjepa/            # Library: depends only on torch
   worlds/             # Planning worlds behind one interface (toy square, Grid9, swm adapter)
   accel.py            # Fast math, determinism, compile, fused AdamW, GPU pixel normalization
   checkpoint.py       # cleanjepa.wm/v1 checkpoints: build_world_model, load_world_model
+  disentangle.py      # Post-hoc rotations of a frozen representation (DSReg), latent recovery scores
   distributed.py      # DDP setup and the differentiable all-gather
   evaluation.py       # Collapse diagnostics, rollout error
   provenance.py       # Run metadata, dataset fingerprints
@@ -146,7 +147,8 @@ PyTorch 2.1 (`test-min-versions`). CI is CPU-only.
 
 - Add or update tests for every change, in the file for its area:
   - `test_models.py`, `test_regularizers.py`, `test_planners.py`, `test_data.py`
-  - `test_evaluation.py`, `test_train_wm.py`, `test_eval_wm.py`, `test_masked_recipes.py`, `test_infra.py`
+  - `test_evaluation.py`, `test_train_wm.py`, `test_eval_wm.py`, `test_eval_latents.py`, `test_masked_recipes.py`,
+    `test_infra.py`
   - `test_train_lewam.py`
   - `test_training.py`, `test_toy.py`
 - Prefer known-answer tests (closed forms, exact dynamics, hand-computed values) over shape and

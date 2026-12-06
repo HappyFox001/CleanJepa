@@ -1,0 +1,308 @@
+"""Post-hoc disentanglement of a frozen JEPA representation: DSReg.
+
+LeJEPA's SIGReg makes a representation of a Gaussian latent world identifiable only up to a
+rotation, `h(z) = Q z`. The functions here pick a rotation of a frozen, whitened representation
+with no decoder, reconstruction, or labels.
+
+- DSReg (Dependency-Sparsity Regularization; Zheng, Klindt, Balestriero, Schoelkopf, "DSReg:
+  Provably Recovering Individual World Latents without Reconstruction", arXiv:2610.09457):
+  estimate the local Jacobians `dx/dh` of the observations with respect to the representation
+  (`local_jacobians`), and choose the rotation `R` that makes the rotated Jacobians `B R^T`
+  sparsest in the l1 sense (`l1_criterion`, `fit_rotation`). When no two latents affect exactly
+  the same observed variables (Structural Diversity), `z_tilde = R h` recovers each latent up to
+  sign and permutation; latents whose footprints coincide are recovered only up to a rotation
+  among themselves.
+
+`latent_mcc` scores recovery against known latents, as both papers do. Samples are rows
+throughout: `h: (n, d)`, `x: (n, p)`, and a rotation `R: (d, d)` maps `h` to `h @ R.T`.
+"""
+
+from __future__ import annotations
+
+import math
+
+import torch
+
+
+def whiten(
+    h: torch.Tensor, eps: float = 1e-6, dims: int | None = None
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Centre and whiten a representation with its sample covariance, in float64.
+
+    With `dims=None` this is ZCA whitening, `W = Cov(h)^{-1/2}` (symmetric), so the whitened
+    coordinates stay as close as possible to the original ones. With `dims=m` it keeps only the
+    top-`m` principal directions, `W = V_m diag(lambda_m)^{-1/2}` of shape `(d, m)`: use it when
+    `d` exceeds the number of latents, so that directions carrying no state are not amplified to
+    unit variance. Eigenvalues below `eps` are raised to `eps` in both cases.
+
+    Args:
+        h: (n, d) samples of the representation, n >= 2.
+        eps: Floor for the covariance eigenvalues.
+        dims: Number of principal directions to keep (1 <= dims <= d), or None for all (ZCA).
+
+    Returns:
+        h_white: (n, d') whitened samples, `(h - mean) @ W`, with d' = dims or d.
+        mean: (d,) sample mean.
+        W: (d, d') whitening matrix; map new samples with `(h_new - mean) @ W`.
+        All three are in the dtype and on the device of `h`.
+    """
+    if h.ndim != 2 or h.size(0) < 2:
+        raise ValueError(f"Expected h of shape (n, d) with n >= 2, got {tuple(h.shape)}")
+    d = h.size(1)
+    if dims is not None and not 1 <= dims <= d:
+        raise ValueError(f"dims={dims} must be in [1, {d}]")
+    h64 = h.detach().to(torch.float64)
+    mean = h64.mean(dim=0)
+    centered = h64 - mean
+    cov = centered.T @ centered / (h64.size(0) - 1)
+    evals, evecs = torch.linalg.eigh(cov)  # Ascending eigenvalues.
+    inv_sqrt = evals.clamp_min(eps).rsqrt()
+    if dims is None:
+        W = (evecs * inv_sqrt) @ evecs.T
+    else:
+        # Top-`dims` directions, largest variance first.
+        W = (evecs * inv_sqrt)[:, -dims:].flip(-1)
+    return (centered @ W).to(h.dtype), mean.to(h.dtype), W.to(h.dtype)
+
+
+def local_jacobians(
+    h: torch.Tensor, x: torch.Tensor, k: int = 32, ridge: float = 1e-3, chunk_size: int = 256
+) -> torch.Tensor:
+    """Local Jacobians `dx/dh`, one per sample, by ridge regression over nearest neighbours.
+
+    For each anchor `i`, regress `x_j - x_i` on `h_j - h_i` over the `k` nearest neighbours `j`
+    of `h_i` in representation space (the anchor itself excluded). The neighbourhood must hold
+    more than `d` points for the regression to be determined without the ridge.
+
+    Args:
+        h: (n, d) whitened representation.
+        x: (n, p) observations `h` was computed from.
+        k: Neighbours per anchor (capped at n - 1).
+        ridge: Ridge penalty on the regression coefficients.
+        chunk_size: Anchors per batch; bounds the (chunk, n) distance matrix.
+
+    Returns:
+        (n, p, d) Jacobians `B_i`, with `x_j - x_i ~= B_i (h_j - h_i)`.
+    """
+    if h.ndim != 2 or x.ndim != 2 or h.size(0) != x.size(0):
+        raise ValueError(f"Expected h (n, d) and x (n, p), got {tuple(h.shape)} and {tuple(x.shape)}")
+    h = h.detach()
+    x = x.detach().to(device=h.device, dtype=h.dtype)
+    n, d = h.shape
+    if k < 1:
+        raise ValueError(f"k={k} must be >= 1")
+    k = min(k, n - 1)
+    eye = torch.eye(d, device=h.device, dtype=h.dtype)
+    out = []
+    for start in range(0, n, chunk_size):
+        stop = min(start + chunk_size, n)
+        dist = torch.cdist(h[start:stop], h)  # (c, n)
+        rows = torch.arange(stop - start, device=h.device)
+        dist[rows, start + rows] = math.inf  # Exclude the anchor; duplicates of it stay eligible.
+        idx = dist.topk(k, dim=1, largest=False).indices  # (c, k)
+        dh = h[idx] - h[start:stop, None]  # (c, k, d)
+        dx = x[idx] - x[start:stop, None]  # (c, k, p)
+        gram = dh.transpose(1, 2) @ dh + ridge * eye  # (c, d, d)
+        coef = torch.linalg.solve(gram, dh.transpose(1, 2) @ dx)  # (c, d, p)
+        out.append(coef.transpose(1, 2))  # (c, p, d)
+    return torch.cat(out, dim=0)
+
+
+def l1_criterion(jacobians: torch.Tensor, rotation: torch.Tensor) -> torch.Tensor:
+    """DSReg's sparsity criterion: the mean absolute entry of `dx/d(R h) = B R^T`.
+
+    Args:
+        jacobians: (n, p, d) local Jacobians `dx/dh` (`local_jacobians`).
+        rotation: (d, d) orthogonal `R`, or (r, d, d) for r rotations at once.
+
+    Returns:
+        Scalar, or (r,) for a batch of rotations.
+    """
+    if rotation.ndim == 2:
+        return (jacobians @ rotation.T).abs().mean()
+    rotated = jacobians.unsqueeze(0) @ rotation.transpose(1, 2).unsqueeze(1)  # (r, n, p, d)
+    return rotated.abs().flatten(1).mean(dim=1)
+
+
+def random_rotation(
+    d: int,
+    generator: torch.Generator | None = None,
+    dtype: torch.dtype | None = None,
+    device: torch.device | str | None = None,
+) -> torch.Tensor:
+    """Haar-distributed orthogonal matrix: QR of a Gaussian matrix with sign correction.
+
+    Args:
+        d: Matrix size.
+        generator: Optional generator for the Gaussian draw; it must be on `device`.
+        dtype: Output dtype (default: torch's default dtype).
+        device: Output device (default: CPU).
+
+    Returns:
+        (d, d) orthogonal matrix.
+    """
+    q, r = torch.linalg.qr(torch.randn(d, d, generator=generator, dtype=dtype, device=device))
+    # Fixing the signs of R's diagonal makes the distribution of Q exactly Haar.
+    signs = torch.sign(r.diagonal())
+    signs[signs == 0] = 1.0
+    return q * signs
+
+
+def fit_rotation(
+    jacobians: torch.Tensor,
+    steps: int = 3000,
+    lr: float = 1e-2,
+    restarts: int = 12,
+    max_grad_norm: float = 10.0,
+    generator: torch.Generator | None = None,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Fit the DSReg rotation: minimise `l1_criterion` over the orthogonal group.
+
+    Each restart parametrises `R = exp(A - A^T) R_0` with `A` starting at zero and runs Adam on
+    `A`, clipping each restart's gradient norm at `max_grad_norm`. The first restart starts at
+    `R_0 = I`, the others at Haar-random rotations drawn from `generator`. All restarts run as one
+    batch; Adam is elementwise and the clipping is per restart, so each follows the same path it
+    would alone. The identity is kept unless a restart ends with a lower criterion.
+
+    Args:
+        jacobians: (n, p, d) local Jacobians `dx/dh` (`local_jacobians`).
+        steps: Adam steps per restart.
+        lr: Adam learning rate.
+        restarts: Number of starts, the identity included (>= 1).
+        max_grad_norm: Gradient-norm clip, per restart.
+        generator: Seeds the random starts; the starts are drawn on its device (CPU if None)
+            and moved to the Jacobians' device.
+
+    Returns:
+        rotation: (d, d) orthogonal `R`; the DSReg representation is `h @ R.T`.
+        info: `criterion_before` (at the identity) and `criterion_after` (at `R`).
+    """
+    if restarts < 1:
+        raise ValueError(f"restarts={restarts} must be >= 1")
+    jac = jacobians.detach()
+    d = jac.size(-1)
+    kw = {"dtype": jac.dtype, "device": jac.device}
+    eye = torch.eye(d, **kw)
+    with torch.no_grad():
+        before = l1_criterion(jac, eye).item()
+    starts = [eye]
+    start_device = generator.device if generator is not None else torch.device("cpu")
+    for _ in range(restarts - 1):
+        starts.append(random_rotation(d, generator, dtype=jac.dtype, device=start_device).to(jac.device))
+    start = torch.stack(starts)  # (r, d, d)
+
+    raw = torch.zeros(restarts, d, d, **kw, requires_grad=True)
+    opt = torch.optim.Adam([raw], lr=lr)
+    for _ in range(steps):
+        rotation = torch.linalg.matrix_exp(raw - raw.transpose(1, 2)) @ start
+        loss = l1_criterion(jac, rotation)  # (r,)
+        opt.zero_grad(set_to_none=False)
+        # Restarts do not interact, so the gradient of the sum is each restart's own gradient.
+        loss.sum().backward()
+        with torch.no_grad():
+            grad = torch.nan_to_num(raw.grad, nan=0.0, posinf=0.0, neginf=0.0)
+            norm = grad.flatten(1).norm(dim=1)  # (r,)
+            scale = (max_grad_norm / (norm + 1e-6)).clamp(max=1.0)
+            raw.grad.copy_(grad * scale[:, None, None])
+        opt.step()
+
+    with torch.no_grad():
+        rotation = torch.linalg.matrix_exp(raw - raw.transpose(1, 2)) @ start
+        scores = l1_criterion(jac, rotation)
+        scores = torch.where(torch.isfinite(scores), scores, math.inf)
+        best = int(scores.argmin())
+        if scores[best].item() < before:
+            return rotation[best].clone(), {"criterion_before": before, "criterion_after": scores[best].item()}
+    return eye, {"criterion_before": before, "criterion_after": before}
+
+
+def _max_assignment(score: list[list[float]]) -> list[int]:
+    """Columns maximising the total score with each row matched to a distinct column.
+
+    The Hungarian algorithm (shortest augmenting paths with potentials), O(n^2 m), for an n x m
+    score with n <= m. Returns the column of each row. Keeps the library free of SciPy.
+    """
+    n, m = len(score), len(score[0])
+    u, v = [0.0] * (n + 1), [0.0] * (m + 1)
+    match, way = [0] * (m + 1), [0] * (m + 1)  # match[j]: row (1-based) on column j; 0 = free.
+    for i in range(1, n + 1):
+        match[0], j0 = i, 0
+        minv, used = [math.inf] * (m + 1), [False] * (m + 1)
+        while True:
+            used[j0] = True
+            i0, delta, j1 = match[j0], math.inf, 0
+            for j in range(1, m + 1):
+                if not used[j]:
+                    cur = -score[i0 - 1][j - 1] - u[i0] - v[j]
+                    if cur < minv[j]:
+                        minv[j], way[j] = cur, j0
+                    if minv[j] < delta:
+                        delta, j1 = minv[j], j
+            for j in range(m + 1):
+                if used[j]:
+                    u[match[j]] += delta
+                    v[j] -= delta
+                else:
+                    minv[j] -= delta
+            j0 = j1
+            if match[j0] == 0:
+                break
+        while j0:
+            j1 = way[j0]
+            match[j0] = match[j1]
+            j0 = j1
+    cols = [0] * n
+    for j in range(1, m + 1):
+        if match[j]:
+            cols[match[j] - 1] = j - 1
+    return cols
+
+
+@torch.no_grad()
+def latent_mcc(z: torch.Tensor, h: torch.Tensor, eps: float = 1e-8) -> float:
+    """Mean correlation coefficient: mean |Pearson r| after matching latents to coordinates.
+
+    Each latent (column of `z`) is matched to a distinct coordinate (column of `h`) so the summed
+    absolute correlation is largest (Hungarian algorithm), and the matched absolute correlations
+    are averaged over the latents. It is 1 exactly when every latent is an affine function of its
+    own coordinate. With d > m the unmatched coordinates are ignored, so it scores whether each
+    latent has a coordinate of its own, not whether the other coordinates are free of state.
+
+    Args:
+        z: (n, m) true latents.
+        h: (n, d) representation, d >= m.
+
+    Returns:
+        MCC in [0, 1].
+    """
+    if z.ndim != 2 or h.ndim != 2 or z.size(0) != h.size(0) or h.size(1) < z.size(1):
+        raise ValueError(f"Expected z (n, m) and h (n, d) with d >= m, got {tuple(z.shape)} and {tuple(h.shape)}")
+    z = z.to(torch.float64)
+    h = h.to(device=z.device, dtype=torch.float64)
+    zs = (z - z.mean(0)) / z.std(0).clamp_min(eps)
+    hs = (h - h.mean(0)) / h.std(0).clamp_min(eps)
+    corr = (zs.T @ hs / (z.size(0) - 1)).abs().clamp(max=1.0)  # (m, d)
+    cols = _max_assignment(corr.tolist())
+    return corr[torch.arange(z.size(1)), torch.tensor(cols)].mean().item()
+
+
+@torch.no_grad()
+def linear_r2(x_train: torch.Tensor, y_train: torch.Tensor, x_test: torch.Tensor, y_test: torch.Tensor) -> float:
+    """Held-out R^2 of the least-squares affine map from `x` to `y`, pooled over the outputs.
+
+    Args:
+        x_train, x_test: (n, a) and (n', a) inputs.
+        y_train, y_test: (n, b) and (n', b) targets.
+
+    Returns:
+        `1 - SS_res / SS_tot` on the test set, with `SS_tot` around the test mean.
+    """
+    def design(x: torch.Tensor) -> torch.Tensor:
+        x = x.to(torch.float64)
+        return torch.cat([x, torch.ones(x.size(0), 1, dtype=x.dtype, device=x.device)], dim=1)
+
+    coef = torch.linalg.lstsq(design(x_train), y_train.to(torch.float64)).solution
+    y = y_test.to(torch.float64)
+    residual = (y - design(x_test) @ coef).square().sum()
+    total = (y - y.mean(0)).square().sum().clamp_min(1e-12)
+    return (1 - residual / total).item()
