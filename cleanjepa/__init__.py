@@ -18,6 +18,7 @@ from cleanjepa.checkpoint import (
     CHECKPOINT_FORMAT,
     build_world_model,
     export_world_model,
+    export_world_model_safetensors,
     load_world_model,
 )
 
@@ -104,6 +105,7 @@ __all__ = [
     "CHECKPOINT_FORMAT",
     "build_world_model",
     "export_world_model",
+    "export_world_model_safetensors",
     "load_world_model",
     # Data
     "HDF5TrajectoryDataset",

@@ -22,6 +22,7 @@ trained at (56, 7).
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Mapping
 from pathlib import Path
@@ -278,6 +279,11 @@ def export_world_model(src: str | Path, dst: str | Path) -> None:
     Raises:
         ValueError: `src` is in an unknown checkpoint format.
     """
+    _atomic_save(_inference_payload(src), Path(dst))
+
+
+def _inference_payload(src: str | Path) -> dict:
+    """The inference-only part of a checkpoint, with compile prefixes stripped and args resolved."""
     payload = torch.load(src, map_location="cpu")
     check_format(payload)
     out = {k: payload[k] for k in _INFERENCE_KEYS if k in payload}
@@ -285,7 +291,61 @@ def export_world_model(src: str | Path, dst: str | Path) -> None:
     out["model"] = {k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v for k, v in payload["model"].items()}
     # Older checkpoints stored the unresolved synthetic image sizes; record the resolved ones.
     out["args"], out["args_resolved"] = resolve_config(payload), True
-    _atomic_save(out, Path(dst))
+    return out
+
+
+def export_world_model_safetensors(src: str | Path, dst: str | Path) -> None:
+    """Write an inference bundle other runtimes can read: safetensors weights plus JSON config.
+
+    The tensors are the same inference-only state as `export_world_model` (compiled prefixes
+    stripped, optimizer and scaler dropped). `dst` is a directory that receives:
+
+    - ``model.safetensors``: one tensor per parameter, standard safetensors;
+    - ``config.json``: format, training args, resolved sizes, action statistics, provenance and
+      the tensor names, so a non-PyTorch loader can rebuild the model without torch.
+
+    ``safetensors`` is an optional dependency; install ``cleanjepa[export]`` or ``pip install
+    safetensors``.
+
+    Raises:
+        ValueError: `src` is not a known checkpoint format.
+        ImportError: `safetensors` is not installed.
+    """
+    try:
+        from safetensors.torch import save_file
+    except ImportError as error:  # pragma: no cover - exercised by the optional-deps path
+        raise ImportError(
+            "export_world_model_safetensors needs the optional 'safetensors' package; "
+            "install cleanjepa[export] or pip install safetensors"
+        ) from error
+
+    out = _inference_payload(src)
+    state = {key: value.detach().contiguous() for key, value in out["model"].items()}
+    directory = Path(dst)
+    directory.mkdir(parents=True, exist_ok=True)
+    weights = directory / "model.safetensors"
+    temp = weights.with_name(weights.name + ".tmp")
+    try:
+        save_file(state, temp, metadata={"format": CHECKPOINT_FORMAT})
+        os.replace(temp, weights)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
+
+    def plain(value):
+        if isinstance(value, torch.Tensor):
+            return value.detach().cpu().tolist()
+        if isinstance(value, Mapping):
+            return {key: plain(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [plain(item) for item in value]
+        return value
+
+    config = {key: plain(value) for key, value in out.items() if key != "model"}
+    config["tensors"] = {key: list(value.shape) for key, value in state.items()}
+    (directory / "config.json").write_text(
+        json.dumps(config, indent=1, sort_keys=True) + "\n", encoding="utf-8"
+    )
 
 
 def _atomic_save(payload: dict, path: Path) -> None:

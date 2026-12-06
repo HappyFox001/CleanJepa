@@ -24,7 +24,13 @@ from helpers import (
 )
 
 from cleanjepa import SIGReg, VICReg, file_fingerprint, gpu_normalize_pixels, make_adamw
-from cleanjepa.checkpoint import CHECKPOINT_FORMAT, export_world_model, load_world_model
+from cleanjepa.checkpoint import (
+    CHECKPOINT_FORMAT,
+    build_world_model,
+    export_world_model,
+    export_world_model_safetensors,
+    load_world_model,
+)
 
 
 def test_train_resume_compiled_and_save_action_stats(monkeypatch, tmp_path):
@@ -63,6 +69,31 @@ def test_resume_matches_uninterrupted_run(monkeypatch, tmp_path, num_workers):
 
     full, resumed = (torch.load(tmp_path / d / "epoch_03.pt", map_location="cpu")["model"] for d in ("full", "resumed"))
     assert all(torch.equal(full[k], resumed[k]) for k in full)
+
+
+def test_safetensors_export_matches_the_checkpoint(monkeypatch, tmp_path):
+    from safetensors.torch import load_file
+
+    train_wm = _load_recipe("train_wm")
+    monkeypatch.setattr(train_wm, "HDF5TrajectoryDataset", _NormalizedDataset)
+    _train(monkeypatch, train_wm, "--data", _placeholder_data(tmp_path), "--epochs", "1", "--save-dir", str(tmp_path / "run"))
+    source = tmp_path / "run" / "epoch_01.pt"
+    export = tmp_path / "export"
+    export_world_model_safetensors(source, export)
+
+    config = json.loads((export / "config.json").read_text())
+    assert config["format"] == CHECKPOINT_FORMAT
+    assert config["args_resolved"] is True
+    tensors = load_file(export / "model.safetensors")
+    trained = torch.load(source, map_location="cpu")["model"]
+    assert set(tensors) == set(trained)
+    assert all(torch.equal(tensors[key], trained[key]) for key in tensors)
+    assert all(list(tensors[key].shape) == config["tensors"][key] for key in tensors)
+    # The config alone rebuilds the architecture: the exported weights load strictly into it.
+    rebuilt = build_world_model(config["args"], config["tensors"]["action_encoder.net.0.weight"][1])
+    rebuilt.load_state_dict(tensors)
+    loaded, _, _ = load_world_model(source)
+    assert all(torch.equal(v, loaded.state_dict()[k]) for k, v in rebuilt.state_dict().items())
 
 
 def test_resume_refuses_an_inference_only_export(monkeypatch, tmp_path):
