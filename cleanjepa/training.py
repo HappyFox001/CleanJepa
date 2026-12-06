@@ -97,8 +97,9 @@ def prune_epoch_checkpoints(save_dir: Path, keep_last: int) -> list[Path]:
         except (IndexError, ValueError):
             return None
 
-    numbered = [(number(path), path) for path in save_dir.glob("epoch_*.pt")]
-    checkpoints = [path for n, path in sorted(numbered, key=lambda item: item[0]) if n is not None]
+    # Drop unnumbered names (e.g. epoch_best.pt) before sorting: None does not compare with int.
+    numbered = [(n, path) for path in save_dir.glob("epoch_*.pt") if (n := number(path)) is not None]
+    checkpoints = [path for _, path in sorted(numbered, key=lambda item: item[0])]
     removed = []
     for path in checkpoints[:-keep_last]:
         path.unlink(missing_ok=True)
