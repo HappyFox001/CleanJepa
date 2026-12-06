@@ -5,7 +5,13 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from cleanjepa.models.predictor import ActionEmbedder, ARPredictor, MLPProjector, TokenPredictor
+from cleanjepa.models.predictor import (
+    ActionEmbedder,
+    ARPredictor,
+    MLPProjector,
+    SplitProjector,
+    TokenPredictor,
+)
 from cleanjepa.models.vit import ViTEncoder
 
 
@@ -35,6 +41,9 @@ class JEPAWorldModel(nn.Module):
         projector_act: Hidden activation of the projector and direct head MLPs ("gelu" as in LeWM).
         intent_actor: Optional INTACT actor (`IntentActionActor`) trained with the world model; it
             maps a latent state and a latent intent to an action, and `DirectPlanner` uses it.
+        split_invariant: d_H > 0 replaces the projector by SplitJEPA's two heads (`SplitProjector`):
+            the first d_H embedding dimensions are the invariant block, the rest the variant block.
+            Needs use_projector=True and relu_out=False.
         dsreg_head: Optional DSReg rotation head (`cleanjepa.DSReg`) trained alongside the world
             model on detached embeddings. It is stored with the model but never used by encode,
             predict, or the planners.
@@ -61,6 +70,7 @@ class JEPAWorldModel(nn.Module):
         projector_act: str = "gelu",
         intent_actor: nn.Module | None = None,
         dsreg_head: nn.Module | None = None,
+        split_invariant: int = 0,
     ):
         super().__init__()
         if representation not in ("cls", "patches"):
@@ -75,6 +85,8 @@ class JEPAWorldModel(nn.Module):
             )
         if not use_projector and relu_out:
             raise ValueError("relu_out=True needs use_projector=True to make the targets non-negative")
+        if split_invariant and not (use_projector and not relu_out and 0 < split_invariant < embed_dim):
+            raise ValueError(f"split_invariant={split_invariant} needs a projector, relu_out=False, and 0 < d_H < embed_dim")
         if relu_out and head_mode == "residual":
             raise ValueError('relu_out=True needs head_mode="direct": residual updates can make latents negative')
 
@@ -85,11 +97,15 @@ class JEPAWorldModel(nn.Module):
         self.history_size = history_size
         self.embed_dim = embed_dim
 
-        self.projector: nn.Module = (
-            MLPProjector(encoder.embed_dim, embed_dim, projector_hidden_dim, relu_out=relu_out, act=projector_act)
-            if use_projector
-            else nn.Identity()
-        )
+        self.split_invariant = split_invariant
+        if split_invariant:
+            self.projector: nn.Module = SplitProjector(
+                encoder.embed_dim, split_invariant, embed_dim - split_invariant, projector_hidden_dim, act=projector_act
+            )
+        elif use_projector:
+            self.projector = MLPProjector(encoder.embed_dim, embed_dim, projector_hidden_dim, relu_out=relu_out, act=projector_act)
+        else:
+            self.projector = nn.Identity()
         self.action_encoder = ActionEmbedder(action_dim, embed_dim)
         self.intent_actor = intent_actor
         self.dsreg_head = dsreg_head

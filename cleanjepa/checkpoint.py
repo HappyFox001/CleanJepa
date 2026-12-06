@@ -141,6 +141,8 @@ def build_world_model(
         projector_act=cfg.get("projector_act", "silu"),
         intent_actor=intent_actor,
         dsreg_head=dsreg_head,
+        # Checkpoints from before SplitJEPA training have one projector.
+        split_invariant=cfg.get("split_invariant", 0),
     ).to(device)
 
 

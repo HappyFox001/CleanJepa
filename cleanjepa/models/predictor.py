@@ -45,6 +45,35 @@ class MLPProjector(nn.Module):
         return rep_relu(y) if self.relu_out else y
 
 
+class SplitProjector(nn.Module):
+    """SplitJEPA's two projection heads on shared encoder features (arXiv:2610.12349).
+
+    An invariant head and a variant head, each an `MLPProjector`, map the same features to the
+    invariant block `z_H` and the variant block `z_L`; the output is their concatenation
+    `[z_H, z_L]`, so the predictor and planners see one embedding. Each head is an `MLPProjector`
+    (Linear, BatchNorm, activation, Linear); the official heads are Linear-ReLU-Linear MLPs of width
+    512 without normalization.
+
+    Args:
+        input_dim: Encoder feature width.
+        invariant_dim: d_H, width of the invariant block (the first d_H output dimensions).
+        variant_dim: d_L, width of the variant block.
+        hidden_dim, act: As in `MLPProjector`, for each head.
+    """
+
+    def __init__(self, input_dim: int, invariant_dim: int, variant_dim: int, hidden_dim: int = 2048, act: str = "gelu"):
+        super().__init__()
+        if invariant_dim < 1 or variant_dim < 1:
+            raise ValueError(f"Both blocks need at least one dimension, got {invariant_dim} and {variant_dim}")
+        self.invariant_dim = invariant_dim
+        self.invariant_head = MLPProjector(input_dim, invariant_dim, hidden_dim, act=act)
+        self.variant_head = MLPProjector(input_dim, variant_dim, hidden_dim, act=act)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """(..., input_dim) -> (..., d_H + d_L) = [z_H, z_L]."""
+        return torch.cat([self.invariant_head(x), self.variant_head(x)], dim=-1)
+
+
 class ActionEmbedder(nn.Module):
     """Maps continuous action vectors to predictor conditioning embeddings."""
 

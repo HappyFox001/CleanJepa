@@ -224,3 +224,21 @@ def test_eval_latents_scores_a_trained_dsreg_head(monkeypatch, tmp_path):
         expected = latent_mcc(z_test, head.whiten(h_test) @ head.rotation().T)
     assert result["metrics"]["dsreg_trained/mcc"] == pytest.approx(expected, abs=1e-6)
     assert result["config"]["model"]["dsreg"] is True
+
+
+def test_eval_latents_scores_trained_splitjepa_heads_on_their_training_axis(monkeypatch, tmp_path):
+    from cleanjepa import block_recovery
+
+    split = {"splitjepa": True, "split_invariant": 12, "split_pair_axis": 1}
+    recipe = _load_recipe("eval_latents")
+    record = _recording(monkeypatch, recipe)
+    out = tmp_path / "latents.json"
+    recipe.main(["--ckpt", _toy_checkpoint(tmp_path, **split), *FAST, "--out", str(out)])
+    result = json.loads(out.read_text())
+    assert result["config"]["invariant"] == "y" and result["config"]["model"]["split_invariant"] == 12
+    (z_fit, *_), (z_test, *_) = record["world"][:2]
+    h_fit, h_test = record["encode"][:2]
+    order = [1, 0]  # Training matched the row (y), so y is the invariant latent.
+    expected = block_recovery(z_fit[:, order], h_fit, z_test[:, order], h_test, num_invariant=1, h_invariant=12)
+    for key, value in expected.items():
+        assert result["metrics"][f"splitjepa_trained/{key}"] == pytest.approx(value, abs=1e-6), key

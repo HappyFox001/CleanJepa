@@ -778,3 +778,22 @@ def test_intact_intents_and_nll_known_values():
     # NLL = 0.5 * ((a - mu)^2 / sigma^2 + 2 log sigma): a - mu = 2, sigma = e -> 0.5 * (4 / e^2 + 2).
     nll = gaussian_action_nll(torch.zeros(1, 1), torch.ones(1, 1), torch.full((1, 1), 2.0))
     assert nll.item() == pytest.approx(0.5 * (4 * math.exp(-2) + 2))
+
+
+def test_split_projector_concatenates_two_independent_heads():
+    from cleanjepa.models import MLPProjector, SplitProjector
+
+    torch.manual_seed(0)
+    proj = SplitProjector(8, 3, 5, hidden_dim=16).eval()
+    x = torch.randn(4, 2, 8)
+    out = proj(x)
+    assert out.shape == (4, 2, 8)
+    assert torch.equal(out[..., :3], proj.invariant_head(x)) and torch.equal(out[..., 3:], proj.variant_head(x))
+    assert isinstance(proj.invariant_head, MLPProjector) and isinstance(proj.variant_head, MLPProjector)
+    # The world model's embedding is [z_H, z_L]; invalid splits are refused.
+    with pytest.raises(ValueError):
+        JEPAWorldModel(ViTEncoder(img_size=28, patch_size=7, embed_dim=32, depth=1, heads=4), 2, embed_dim=32, split_invariant=32)
+    model = JEPAWorldModel(
+        ViTEncoder(img_size=28, patch_size=7, embed_dim=32, depth=1, heads=4), 2, embed_dim=32, split_invariant=12, **TINY_MODEL
+    )
+    assert isinstance(model.projector, SplitProjector) and model.projector.invariant_dim == 12

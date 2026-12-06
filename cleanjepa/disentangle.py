@@ -23,6 +23,7 @@ with no decoder, reconstruction, or labels.
 
 `cleanjepa.DSReg` trains the DSReg rotation alongside the encoder instead (the paper's joint
 schedule, `train_wm.py --dsreg`); it reuses `local_jacobians`, `l1_criterion`, and `fit_rotation`.
+SplitJEPA's training objective, with invariant and variant heads, is `train_wm.py --splitjepa`.
 `latent_mcc` and `block_recovery` score recovery against known latents, as the papers do. Samples are rows
 throughout: `h: (n, d)`, `x: (n, p)`, and a rotation `R: (d, d)` maps `h` to `h @ R.T`.
 """
@@ -359,38 +360,40 @@ def block_recovery(
     z_test: torch.Tensor,
     h_test: torch.Tensor,
     num_invariant: int,
+    h_invariant: int | None = None,
 ) -> dict[str, float]:
     """SplitJEPA's block-recovery metrics on held-out samples.
 
-    The first `num_invariant` columns of `z` are the invariant latents and the first
-    `num_invariant` columns of `h` the invariant block (e.g. `h @ fit_block_rotation(...)`); the
-    rest are the variant latents and block. The affine map `h ~= A z + b` is fitted on the
-    training samples.
+    The first `num_invariant` columns of `z` are the invariant latents and the first `h_invariant`
+    columns of `h` the invariant block (e.g. `h @ fit_block_rotation(...)`, or the `z_H` head of
+    a SplitJEPA model); the rest are the variant latents and block. The affine map `h ~= A z + b`
+    is fitted on the training samples.
 
     Args:
         z_train, z_test: (n, m) and (n', m) true latents.
         h_train, h_test: (n, d) and (n', d) representation, d >= m.
         num_invariant: m_H, with 1 <= m_H < m.
+        h_invariant: d_H, width of the invariant block of `h`, with 1 <= d_H < d (default m_H).
 
     Returns:
         `global_r2`: held-out R^2 of `A z + b` for `h`.
         `invariant_r2`, `variant_r2`: held-out R^2 of each latent block from its own block of `h`.
-        `a12_fro`: Frobenius norm of `A[:m_H, m_H:]`, the variant latents leaking into the
-            invariant block; `a21_fro`: of `A[m_H:, :m_H]`, the reverse. Lower is better.
+        `a12_fro`: Frobenius norm of `A[:d_H, m_H:]`, the variant latents leaking into the
+            invariant block; `a21_fro`: of `A[d_H:, :m_H]`, the reverse. Lower is better.
         `block_purity`: share of `A`'s squared norm outside those two blocks. Higher is better.
     """
-    k = num_invariant
-    if not 1 <= k < z_train.size(1):
-        raise ValueError(f"num_invariant={k} must be in [1, {z_train.size(1) - 1}]")
+    k, kh = num_invariant, num_invariant if h_invariant is None else h_invariant
+    if not 1 <= k < z_train.size(1) or not 1 <= kh < h_train.size(1):
+        raise ValueError(f"num_invariant={k} and h_invariant={kh} must leave both blocks non-empty")
     z_tr, h_tr = z_train.to(torch.float64), h_train.to(torch.float64)
     ones = torch.ones(z_tr.size(0), 1, dtype=torch.float64, device=z_tr.device)
     A = torch.linalg.lstsq(torch.cat([z_tr, ones], dim=1), h_tr).solution[:-1].T  # (d, m)
-    a12, a21 = A[:k, k:], A[k:, :k]
+    a12, a21 = A[:kh, k:], A[kh:, :k]
     cross = a12.square().sum() + a21.square().sum()
     return {
         "global_r2": linear_r2(z_train, h_train, z_test, h_test),
-        "invariant_r2": linear_r2(h_train[:, :k], z_train[:, :k], h_test[:, :k], z_test[:, :k]),
-        "variant_r2": linear_r2(h_train[:, k:], z_train[:, k:], h_test[:, k:], z_test[:, k:]),
+        "invariant_r2": linear_r2(h_train[:, :kh], z_train[:, :k], h_test[:, :kh], z_test[:, :k]),
+        "variant_r2": linear_r2(h_train[:, kh:], z_train[:, k:], h_test[:, kh:], z_test[:, k:]),
         "a12_fro": a12.norm().item(),
         "a21_fro": a21.norm().item(),
         "block_purity": (1 - cross / A.square().sum().clamp_min(1e-12)).item(),

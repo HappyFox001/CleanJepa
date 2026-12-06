@@ -618,3 +618,19 @@ def test_local_jacobians_at_chosen_anchors_match_the_full_estimate():
     anchors = torch.tensor([3, 41, 0, 79])
     full = local_jacobians(h, x, k=10)
     assert torch.allclose(local_jacobians(h, x, k=10, anchors=anchors, chunk_size=3), full[anchors], atol=1e-6)
+
+
+def test_block_recovery_with_a_wider_invariant_block_of_h():
+    # h holds z_H in its first two columns (two scaled copies) and z_L in the third: with d_H = 2
+    # the blocks are pure, while splitting h after one column puts z_H's copy in the variant block.
+    g = torch.Generator().manual_seed(0)
+    z_train, z_test = torch.randn(500, 2, generator=g), torch.randn(500, 2, generator=g)
+
+    def embed(z):
+        return torch.stack([z[:, 0], -2 * z[:, 0], 3 * z[:, 1]], dim=1)
+
+    pure = block_recovery(z_train, embed(z_train), z_test, embed(z_test), num_invariant=1, h_invariant=2)
+    assert pure["a12_fro"] < 1e-6 and pure["a21_fro"] < 1e-6 and pure["block_purity"] == pytest.approx(1.0)
+    assert pure["invariant_r2"] == pytest.approx(1.0) and pure["variant_r2"] == pytest.approx(1.0)
+    cut = block_recovery(z_train, embed(z_train), z_test, embed(z_test), num_invariant=1)
+    assert cut["a21_fro"] == pytest.approx(2.0, abs=1e-4)  # The -2 z_H copy leaks into the variant block.

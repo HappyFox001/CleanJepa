@@ -274,3 +274,44 @@ def test_resolve_data_reads_local_files_and_downloads_hub_files(monkeypatch, tmp
     _, source = resolve_data("owner/repo/train/part0.h5")
     assert source == {"repo_id": "owner/repo", "filename": "train/part0.h5", "revision": "0123abc"}
     assert calls == [("CleanJepa/grid9-l1-maze", "grid_l1.h5", "dataset"), ("owner/repo", "train/part0.h5", "dataset")]
+
+
+def test_hdf5_pair_dataset_matches_frames_from_other_episodes(tmp_path):
+    pytest.importorskip("h5py")
+    import h5py
+    import numpy as np
+    from helpers import _toy_h5
+
+    from cleanjepa.data import HDF5PairDataset, PairEpochSampler
+    from cleanjepa.worlds.toy import square_corner
+
+    path = _toy_h5(tmp_path / "toy.h5", episodes=40, steps=6, size=16)
+    with h5py.File(path, "r") as f:
+        pos, ep, pixels = f["pos"][:], f["episode_idx"][:], f["pixels"][:]
+    kw = {"num_steps": 2, "frameskip": 1, "img_size": 16, "return_uint8": True, "episodes": list(range(30))}
+    data = HDF5PairDataset(path, pair_axis=0, pair_bins=13, **kw)  # 16 - 4 + 1 pixel columns.
+    column = square_corner(torch.from_numpy(pos)).numpy()[:, 0]
+    assert np.array_equal(data.group, column)  # The bins are the square's pixel columns.
+    for i in range(len(data)):
+        anchor, row = int(data.indices[i]), data.partner_row(i, epoch=0)
+        assert column[row] == column[anchor] and ep[row] != ep[anchor] and ep[row] < 30
+    item = data[3]
+    assert torch.equal(item["pair_pixels"], torch.from_numpy(pixels[data.partner_row(3, 0)]).permute(2, 0, 1))
+    assert torch.equal(item["pixels"], HDF5TrajectoryDataset(path, **kw)[3]["pixels"])
+    # The float path (CPU training) normalizes the matched frame exactly like the window's frames.
+    flt = HDF5PairDataset(path, pair_axis=0, pair_bins=13, **{**kw, "return_uint8": False})
+    expected = (item["pair_pixels"].float() / 255 - flt.mean[0]) / flt.std[0]
+    assert torch.allclose(flt[3]["pair_pixels"], expected, atol=1e-6)
+    assert torch.allclose(flt[3]["pixels"], HDF5TrajectoryDataset(path, **{**kw, "return_uint8": False})[3]["pixels"])
+    # Index j carries the epoch: the same window gets a fresh, reproducible partner each epoch.
+    n = len(data)
+    rows = [data.partner_row(i, 1) for i in range(n)]
+    assert rows != [data.partner_row(i, 0) for i in range(n)] and rows == [data.partner_row(i, 1) for i in range(n)]
+    assert torch.equal(data[n + 3]["pair_pixels"], torch.from_numpy(pixels[rows[3]]).permute(2, 0, 1))
+    sampler = PairEpochSampler(range(4), n)
+    sampler.set_epoch(2)
+    assert list(sampler) == [2 * n + i for i in range(4)] and len(sampler) == 4
+    with pytest.raises(ValueError, match="size'/'square"):
+        HDF5PairDataset(path, **kw)  # The helper's file records no square size.
+    with pytest.raises(ValueError, match="no per-frame 'state'"):
+        HDF5PairDataset(path, pair_key="state", pair_bins=13, **kw)

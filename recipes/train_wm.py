@@ -6,7 +6,8 @@ Supports composing any combination of:
   - Prediction head: direct | residual
   - Anti-collapse  : sigreg (LeWM) | rdmreg (LpWM) | vicreg | none (frozen targets or ablations),
                      optionally with the SADL bridge on the encoder features (--sadl-weight)
-  - Disentangling  : optional DSReg rotation head trained alongside the encoder (--dsreg)
+  - Disentangling  : optional DSReg rotation head trained alongside the encoder (--dsreg);
+                     SplitJEPA's invariant and variant heads on matched pairs (--splitjepa)
   - Policy head    : optional INTACT intent-to-action actor (--intact), planned with eval_plan.py --planner direct
   - Experiment infra: AMP (--amp bf16|fp16), --compile, collapse diagnostics, JSONL / W&B logging, --resume
   - Multi-GPU: launch with torchrun; --batch-size is the global batch, split evenly across ranks
@@ -43,6 +44,10 @@ Examples:
   python recipes/train_wm.py --data CleanJepa/toy-square/toy.h5 --preset toy,lewm --dsreg --save-dir runs/toy_dsreg
   python recipes/eval_latents.py --env toy --ckpt runs/toy_dsreg/epoch_10.pt
 
+  # SplitJEPA: invariant and variant heads trained on matched pairs (frames sharing the square's column)
+  python recipes/train_wm.py --data CleanJepa/toy-square/toy.h5 --preset toy,splitjepa --save-dir runs/toy_splitjepa
+  python recipes/eval_latents.py --env toy --ckpt runs/toy_splitjepa/epoch_10.pt
+
   # INTACT: LeWM plus the intent-to-action actor, then search-free planning
   python recipes/train_wm.py --data CleanJepa/toy-square/toy.h5 --preset toy,intact --save-dir runs/toy_intact
   python recipes/eval_plan.py --env toy --ckpt runs/toy_intact/epoch_10.pt --planner direct
@@ -66,6 +71,27 @@ statistics are running averages over training batches, and the head's Adam step 
 post-hoc settings (learning rate 1e-2, gradient clipping at 10), and the refit defaults to 1000 steps
 and 4 restarts (the post-hoc fit's 3000 and 12), since its first start is the trained rotation. The official code
 (github.com/kunwuz/dsreg, commit 7e82379) implements only the post-hoc fit.
+
+SplitJEPA (`--splitjepa`, arXiv:2610.12349) splits the projector into an invariant head and a variant
+head (`cleanjepa.SplitProjector`; the embedding is `[z_H, z_L]` with `--split-invariant` = d_H
+dimensions in z_H, half of `--embed-dim` by default) and adds `split_inv_weight * MSE(z_H(a), z_H(b))`
+on matched pairs. Each training window's first frame `a` is matched with a frame `b` from another
+training episode whose stored label (`--split-pair-key`, column `--split-pair-axis`, binned) is the
+same (`cleanjepa.data.HDF5PairDataset`): in the toy world, a frame with the square in the same
+column. The `splitjepa` preset sets the official VICReg coefficients (`--reg vicreg --reg-weight
+0.04` equals the official 1.0 variance and 0.04 covariance weights), and the matched frames also
+enter the regularizer's batch. Differences from the official SplitJEPA code
+(github.com/splitjepa/splitjepa.github.io, commit de705fc, `robot/hl_maniskill/train_splitjepa.py`):
+the pairs are mined from a stored label of the trajectory file (official: a prepared `pairs.h5` of
+cross-trajectory and viewpoint pairs), there is one pair per window instead of a separate pair loader
+with its own batch, the encoder, predictor, and optimizer are train_wm.py's (official: an
+ImageNet-pretrained ResNet-50 with one-step MLP predictor, AdamW 3e-4, cosine per epoch, batch 32,
+gradient clipping at 10; here `--grad-clip`, 1.0 by default), each head is train_wm.py's projector MLP
+(Linear to `--projector-hidden-dim`, BatchNorm, GELU, Linear; official: Linear to 512, ReLU, Linear,
+without normalization), the matched frames are encoded in the same call as the window, so they share its
+BatchNorm batch, the prediction target is not detached (official: stop-gradient), and VICReg runs per
+frame position over the window and the matched frames (official: on one pooled batch of both views and
+both pair sides). `--splitjepa` cannot be combined with `--sadl-weight`.
 
 INTACT (`--intact`, arXiv:2607.26056) adds `local_weight * NLL_local + goal_weight * NLL_goal` of the
 demonstrated actions under the actor (`cleanjepa.models.intact`), stored in the checkpoint as
@@ -116,7 +142,13 @@ from cleanjepa import (
     run_metadata,
 )
 from cleanjepa.checkpoint import check_format, save_world_model
-from cleanjepa.data import HDF5TrajectoryDataset, resolve_data, split_episodes
+from cleanjepa.data import (
+    HDF5PairDataset,
+    HDF5TrajectoryDataset,
+    PairEpochSampler,
+    resolve_data,
+    split_episodes,
+)
 from cleanjepa.models import intent_action_loss
 from cleanjepa.training import (
     append_jsonl,
@@ -140,6 +172,8 @@ LEGACY_ARGS = {
     "intact_local_weight": 0.1, "intact_goal_weight": 0.05, "intact_mode": "goal_displacement", "intact_hidden": 1024,
     "intact_depth": 3, "dsreg": False, "dsreg_lr": 1e-2, "dsreg_k": 32, "dsreg_ridge": 1e-3, "dsreg_anchors": 256,
     "dsreg_obs_size": 16, "dsreg_momentum": 0.99, "dsreg_refit": 512, "dsreg_refit_steps": 1000, "dsreg_refit_restarts": 4,
+    "splitjepa": False, "split_invariant": 0, "split_inv_weight": 1.0, "split_pair_key": "pos", "split_pair_axis": 0,
+    "split_pair_bins": 0,
 }  # fmt: skip
 # Settings that only matter for one regularizer.
 REG_ARGS = {
@@ -155,6 +189,8 @@ PRESETS: dict[str, dict[str, object]] = {
     "lpwm": {"rep": "cls", "head": "direct", "reg": "rdmreg", "rdm_p": 1.0, "rdm_mu": 0.0},
     "vicreg": {"rep": "cls", "head": "direct", "reg": "vicreg"},
     "intact": {"rep": "cls", "head": "direct", "reg": "sigreg", "intact": True},
+    # SplitJEPA's official representation loss uses VICReg with variance 1.0 and covariance 0.04.
+    "splitjepa": {"rep": "cls", "head": "direct", "reg": "vicreg", "reg_weight": 0.04, "splitjepa": True},
     # DINO-WM predicts raw frozen DINOv2 patch features, which cannot collapse: no projector or regularizer.
     "dino-wm": {
         "encoder": "dinov2", "rep": "patches", "pool": 1, "no_projector": True, "embed_dim": 384, "reg": "none",
@@ -233,6 +269,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--dsreg-refit-steps", type=int, default=1000, help="Adam steps per restart of the refit (post-hoc default: 3000).")
     p.add_argument("--dsreg-refit-restarts", type=int, default=4,
                    help="Restarts of the refit, the trained rotation first (post-hoc default: 12).")
+    # SplitJEPA heads
+    p.add_argument("--splitjepa", action="store_true", help="Train SplitJEPA's invariant and variant heads on matched pairs.")
+    p.add_argument("--split-invariant", type=int, default=None, help="d_H, invariant block width (default: half of --embed-dim).")
+    p.add_argument("--split-inv-weight", type=float, default=1.0, help="Weight of MSE(z_H(a), z_H(b)) on matched pairs.")
+    p.add_argument("--split-pair-key", type=str, default="pos", help="Per-frame label in the data file that pairs share.")
+    p.add_argument("--split-pair-axis", type=int, default=0, help="Label column the pairs share (toy: 0 = column x, 1 = row y).")
+    p.add_argument("--split-pair-bins", type=int, default=0, help="Label bins over [0, 1] (0 = from the file's size/square attributes).")
     # Optimization & runtime
     p.add_argument("--epochs", type=int, default=10)
     p.add_argument("--batch-size", type=int, default=128)
@@ -277,6 +320,19 @@ def parse_args() -> argparse.Namespace:
             p.error("--dsreg-k, --dsreg-obs-size, and --dsreg-refit-restarts must be >= 1; the other --dsreg counts >= 0.")
         if not 0.0 <= args.dsreg_momentum < 1.0:
             p.error("--dsreg-momentum must be in [0, 1).")
+    if args.splitjepa:
+        if args.rep != "cls" or args.no_projector or args.reg == "rdmreg":
+            p.error("--splitjepa needs --rep cls, a projector, and no rdmreg: the heads split one projected latent per frame.")
+        if args.split_invariant is None:
+            args.split_invariant = args.embed_dim // 2
+        if not 0 < args.split_invariant < args.embed_dim:
+            p.error(f"--split-invariant must be in [1, {args.embed_dim - 1}].")
+        if args.sadl_weight > 0:
+            p.error("--splitjepa cannot be combined with --sadl-weight: the matched frames have no encoder features in SADL's batch.")
+        if args.split_inv_weight < 0 or args.split_pair_bins < 0:
+            p.error("--split-inv-weight and --split-pair-bins must be non-negative.")
+    else:
+        args.split_invariant = 0
     return args
 
 
@@ -288,13 +344,29 @@ class WorldModelStep(nn.Module):
         self.model, self.history_size, self.intact = model, history_size, intact
 
     def forward(
-        self, pixels: torch.Tensor, actions: torch.Tensor, prev_action: torch.Tensor | None = None
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, tuple[torch.Tensor, dict[str, torch.Tensor]] | None]:
-        """(B, T, C, H, W), (B, T, A), optional (B, A) -> encoder features (B, T, ...), embeddings
-        (B, T, ...), predictions (B, history_size, ...), and the INTACT loss and stats (or None).
+        self,
+        pixels: torch.Tensor,
+        actions: torch.Tensor,
+        prev_action: torch.Tensor | None = None,
+        pair_pixels: torch.Tensor | None = None,
+    ) -> tuple[
+        torch.Tensor, torch.Tensor, torch.Tensor, tuple[torch.Tensor, dict[str, torch.Tensor]] | None, torch.Tensor | None
+    ]:
+        """(B, T, C, H, W), (B, T, A), optional (B, A), optional (B, C, H, W) -> encoder features
+        (B, T, ...), embeddings (B, T, ...), predictions (B, history_size, ...), the INTACT loss and
+        stats (or None), and the embeddings (B, 1, D) of SplitJEPA's matched frames (or None).
 
-        The actor runs here, inside forward, so that DDP synchronizes its gradients too."""
-        feat, emb = self.model.encode_features(pixels)
+        The actor and the matched frames run here, inside forward, so that DDP synchronizes their
+        gradients too."""
+        pair_emb = None
+        if pair_pixels is None:
+            feat, emb = self.model.encode_features(pixels)
+        else:
+            # One encoder call for the window and its matched frames, so the projector's BatchNorm
+            # normalizes both with the same batch statistics (and updates them once per step).
+            T = pixels.size(1)
+            feat, emb = self.model.encode_features(torch.cat([pixels, pair_pixels[:, None]], dim=1))  # (B, T + 1, ...)
+            feat, emb, pair_emb = feat[:, :T], emb[:, :T], emb[:, T:]
         act = self.model.encode_actions(actions)
         pred = self.model.predict(emb[:, : self.history_size], act[:, : self.history_size])
         intact = None
@@ -305,7 +377,13 @@ class WorldModelStep(nn.Module):
             intact = intent_action_loss(
                 self.model.intent_actor, self.model.encode_actions, emb, prev, actions[:, :-1], **self.intact
             )
-        return feat, emb, pred, intact
+        return feat, emb, pred, intact, pair_emb
+
+
+def splitjepa_invariance(emb: torch.Tensor, pair_emb: torch.Tensor, d_h: int) -> torch.Tensor:
+    """(B, T, D) window and (B, 1, D) matched-frame embeddings -> FP32 MSE between the invariant
+    blocks z_H (the first d_h dimensions) of each window's first frame and its matched frame."""
+    return (emb[:, 0, :d_h].float() - pair_emb[:, 0, :d_h].float()).pow(2).mean()
 
 
 def dsreg_observations(pixels: torch.Tensor, size: int) -> torch.Tensor:
@@ -342,6 +420,7 @@ def make_train_loader(
     shuffle_rng: torch.Generator,
     num_workers: int,
     pin_memory: bool,
+    pair_epochs: bool = False,
 ) -> DataLoader:
     """Training loader that yields at least one full batch on every rank.
 
@@ -350,6 +429,9 @@ def make_train_loader(
     batch by the dataset rather than by the rank's shard left every rank with zero batches (100
     windows over 2 ranks at batch 128 gives 50 per rank, below the 64 each asks for), and the epoch
     then "finished" and saved a checkpoint without a single update.
+
+    With `pair_epochs` the sampler is wrapped in `PairEpochSampler`, so an `HDF5PairDataset` draws
+    each epoch's matched frames from (seed, epoch, window).
 
     Raises:
         SystemExit: there are fewer windows than ranks, so some rank would get none.
@@ -360,6 +442,8 @@ def make_train_loader(
         sampler = RandomSampler(dataset, generator=shuffle_rng)
     if len(sampler) == 0:
         raise SystemExit(f"{len(dataset)} training windows cannot be split over {world_size} ranks.")
+    if pair_epochs:
+        sampler = PairEpochSampler(sampler, len(dataset))
     return DataLoader(
         dataset,
         batch_size=min(rank_batch, len(sampler)),
@@ -456,10 +540,20 @@ def main() -> None:
         "return_uint8": device.type == "cuda", **({"prev_action": True} if args.intact else {}),
     }  # fmt: skip
     dataset = HDF5TrajectoryDataset(data_path, **hdf5)
+    train_eps = None
     if args.val_fraction > 0:
         train_eps, val_eps = split_episodes(dataset.all_episodes, args.val_fraction, args.val_split_seed)
         dataset = HDF5TrajectoryDataset(data_path, episodes=train_eps, **hdf5)
         val_dataset = HDF5TrajectoryDataset(data_path, episodes=val_eps, **hdf5)
+    if args.splitjepa:
+        # Matched frames come from the training episodes only, so validation episodes stay unseen.
+        try:
+            dataset = HDF5PairDataset(
+                data_path, pair_key=args.split_pair_key, pair_axis=args.split_pair_axis,
+                pair_bins=args.split_pair_bins or None, pair_seed=args.seed, episodes=train_eps, **hdf5,
+            )  # fmt: skip
+        except ValueError as exc:
+            raise SystemExit(f"--splitjepa: {exc}") from exc
     action_dim = dataset.action_dim
     # Planners output normalized actions; evaluation needs these (A_raw,) stats to undo that.
     action_stats = {"mean": dataset.act_mean, "std": dataset.act_std}
@@ -469,7 +563,9 @@ def main() -> None:
     # Shuffling and worker seeding get their own generators so that neither depends on how much
     # global randomness (dropout, SIGReg projections) was used before. See the per-epoch seeding below.
     shuffle_rng = torch.Generator()
-    loader = make_train_loader(dataset, rank_batch, rank, world_size, shuffle_rng, args.num_workers, device.type == "cuda")
+    loader = make_train_loader(
+        dataset, rank_batch, rank, world_size, shuffle_rng, args.num_workers, device.type == "cuda", args.splitjepa
+    )  # fmt: skip
     sampler = loader.sampler
     if main_rank and loader.batch_size < rank_batch:
         print(
@@ -518,6 +614,7 @@ def main() -> None:
             if args.dsreg
             else None
         ),
+        split_invariant=args.split_invariant,
     ).to(device)
 
     if args.reg == "sigreg":
@@ -628,8 +725,11 @@ def main() -> None:
         # Seed each epoch from (seed, epoch) so a resumed run repeats the same shuffling, dropout, and
         # SIGReg projections as an uninterrupted one.
         epoch_seed = seed_epoch(args.seed, epoch, shuffle_rng)
-        if isinstance(sampler, DistributedSampler):
-            sampler.set_epoch(epoch_seed)
+        if isinstance(sampler, PairEpochSampler):
+            sampler.set_epoch(epoch)
+        base_sampler = sampler.sampler if isinstance(sampler, PairEpochSampler) else sampler
+        if isinstance(base_sampler, DistributedSampler):
+            base_sampler.set_epoch(epoch_seed)
         model.train()
         t0 = time.time()
         last_pixels: torch.Tensor | None = None
@@ -645,11 +745,17 @@ def main() -> None:
 
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                 prev_action = batch["prev_action"].to(device, non_blocking=True) if args.intact else None
-                feat, emb, pred_emb, intact = step_module(pixels, actions, prev_action)
+                pair_pixels = None
+                if args.splitjepa:
+                    pair_pixels = batch["pair_pixels"].to(device, non_blocking=True)
+                    if pair_pixels.dtype == torch.uint8:
+                        pair_pixels = gpu_normalize_pixels(pair_pixels, img_size=img_size)
+                feat, emb, pred_emb, intact, pair_emb = step_module(pixels, actions, prev_action, pair_pixels)
                 pred_loss = (pred_emb.float() - emb[:, 1:].float()).pow(2).mean()
                 # Regularizers measure spread across the batch, so they see the global batch: with
                 # all_gather_with_grad and DDP's gradient averaging this matches single-GPU training.
-                emb_all = all_gather_with_grad(emb)
+                # SplitJEPA's matched frames join the regularized batch as one more frame position.
+                emb_all = all_gather_with_grad(emb if pair_emb is None else torch.cat([emb, pair_emb], dim=1))
                 reg_stats: dict[str, torch.Tensor] = {}
                 if reg_fn is None:
                     reg_loss = pred_loss.new_zeros(())
@@ -666,6 +772,10 @@ def main() -> None:
                 if intact is not None:
                     reg_stats = {**reg_stats, "intact_loss": intact[0].detach(), **intact[1]}
                     loss = loss + intact[0]
+                if pair_emb is not None:
+                    split_inv = splitjepa_invariance(emb, pair_emb, args.split_invariant)
+                    reg_stats = {**reg_stats, "split_inv_loss": split_inv.detach()}
+                    loss = loss + args.split_inv_weight * split_inv
 
             optimizer.zero_grad(set_to_none=True)
             if scaler is not None:

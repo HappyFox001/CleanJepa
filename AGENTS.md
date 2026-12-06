@@ -13,7 +13,7 @@ cleanjepa/            # Library: depends only on torch
   models/             # Encoders (ViT, VideoViT, frozen DINOv2), predictors, JEPAWorldModel, LeWAM
   regularizers/       # SIGReg, RDMReg, VICReg, SADL, DSReg rotation head, EMA target encoder
   planners/           # CEM, MPPI, gradient planner, LeWAM planner, MPC policy, build_planner
-  data/               # HDF5 trajectory dataset, episode splits, --data resolution (local or Hub)
+  data/               # HDF5 trajectory dataset, matched pairs, episode splits, --data resolution (local or Hub)
   worlds/             # Planning worlds behind one interface (toy square, Grid9, swm adapter)
   accel.py            # Fast math, determinism, compile, fused AdamW, GPU pixel normalization
   checkpoint.py       # cleanjepa.wm/v1 checkpoints: build_world_model, load_world_model

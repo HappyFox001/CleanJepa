@@ -99,7 +99,7 @@ python recipes/eval_plan.py --env grid9-l1 --ckpt runs/grid9_l1/epoch_10.pt
 <td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2610.09457">DSReg</a></b><br><code>train_wm.py --preset lewm --dsreg</code><br><sub><code>DSReg</code> (rotation head trained with the encoder) · post hoc: <code>eval_latents.py</code></sub></td>
 </tr>
 <tr>
-<td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2610.12349">SplitJEPA</a></b><br><code>eval_latents.py</code><br><sub><code>fit_block_rotation</code> (invariant and variant blocks, post hoc)</sub></td>
+<td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2610.12349">SplitJEPA</a></b><br><code>train_wm.py --preset splitjepa</code><br><sub><code>SplitProjector</code> (invariant and variant heads) · <code>HDF5PairDataset</code> (matched pairs) · post hoc: <code>eval_latents.py</code></sub></td>
 </tr>
 </table>
 

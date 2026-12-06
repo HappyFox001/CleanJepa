@@ -57,6 +57,10 @@ Metrics, on the held-out samples:
                               coordinates of the trained DSReg head (its running ZCA whitening of all
                               D dimensions, then its rotation), matching each latent to a distinct
                               coordinate out of D, as with `--dims 0`.
+  `splitjepa_trained/<metric>` only for checkpoints trained with `train_wm.py --splitjepa`: the same
+                              block metrics on the embedding, with the trained `z_H` head (its first
+                              `split_invariant` dimensions) as the invariant block and the matched
+                              axis of training as the default `--invariant`.
   `splitjepa/<metric>`, `lejepa/<metric>`
                               SplitJEPA's block recovery (`block_recovery`) after and before its
                               rotation, with the first coordinate(s) as the invariant block:
@@ -78,10 +82,9 @@ Differences from the official DSReg code (kunwuz/dsreg, commit 7e82379):
   - MCC matches coordinates with a pure-Python Hungarian algorithm instead of SciPy's.
 
 Differences from the official SplitJEPA code (splitjepa/splitjepa.github.io, commit de705fc):
-  - Only the post-hoc block recovery (`simulation/splitjepa.py`) is implemented. The two-head
-    training objective (`robot/hl_maniskill`: a shared trunk with invariant and variant heads,
-    action-conditioned prediction, matched-pair invariance, VICReg variance and covariance) is not,
-    because CleanJepa has no matched-pair datasets yet.
+  - This recipe is the post-hoc block recovery (`simulation/splitjepa.py`). The two-head training
+    objective (`robot/hl_maniskill`) is `train_wm.py --splitjepa`, whose trained heads this recipe
+    scores as `splitjepa_trained/*`.
   - The encoder is a `train_wm.py` world model rather than the paper's synthetic LeJEPA encoder,
     and the invariant/variant split is one of the world's position axes (or, on Grid9 L2, the
     agent against the distractors), not Gaussian latents observed through a coupling flow.
@@ -164,8 +167,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--restarts", type=int, default=12, help="Rotation starts, the identity included.")
     p.add_argument("--num-pairs", type=int, default=1024, help="SplitJEPA: matched pairs the block rotation is fitted on.")
     p.add_argument("--invariant", type=str, default=None,
-                   help="The part of the state a matched pair shares (SplitJEPA): toy x|y (default x); "
-                        "grid9 row|col (default row); grid9-l2 agent.")  # fmt: skip
+                   help="The part of the state a matched pair shares (SplitJEPA): toy x|y (default: the "
+                        "checkpoint's training axis, else x); grid9 row|col (default row); grid9-l2 agent.")  # fmt: skip
     p.add_argument("--size", type=int, default=16, help="toy: rendered frame size (resized to the model's).")
     p.add_argument("--batch-size", type=int, default=256, help="Frames encoded at once.")
     p.add_argument("--seed", type=int, default=0, help="Seeds the states (and, as seed + 1, the rotation starts).")
@@ -173,9 +176,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--out", type=str, default=None, help="Optional cleanjepa.result/v1 JSON output path.")
     args = p.parse_args(argv)
     choices = invariant_choices(args.env)
-    if args.invariant is None:
+    if args.invariant is None and args.env != "toy":  # toy's default comes from the checkpoint (main).
         args.invariant = choices[0]
-    if args.invariant not in choices:
+    if args.invariant is not None and args.invariant not in choices:
         p.error(f"--invariant={args.invariant} must be one of {'|'.join(choices)} for --env {args.env}")
     if args.dims is None:
         args.dims = len(latent_names(args.env))
@@ -263,6 +266,9 @@ def main(argv: list[str] | None = None) -> None:
     model, cfg, _ = load_world_model(args.ckpt, device)
     if isinstance(model, LeWAM):
         raise SystemExit("eval_latents.py needs a train_wm.py checkpoint; LeWAM checkpoints are not supported.")
+    if args.invariant is None:
+        # A SplitJEPA checkpoint is scored on the axis its matched pairs shared in training.
+        args.invariant = AXES[cfg.get("split_pair_axis", 0)] if cfg.get("splitjepa") else "x"
 
     g = torch.Generator().manual_seed(args.seed)
     z_fit, frames_fit, x_fit = sample_world(args.env, args.num_fit, args.size, g)
@@ -307,6 +313,10 @@ def main(argv: list[str] | None = None) -> None:
         with torch.no_grad():
             trained = head.whiten(h_test.to(head.mean.device)) @ head.rotation().T
         metrics["dsreg_trained/mcc"] = latent_mcc(z_test, trained.cpu())
+    d_h = getattr(model, "split_invariant", 0)
+    if d_h:
+        for k, v in block_recovery(zo_fit, h_fit, zo_test, h_test, num_invariant=len(inv), h_invariant=d_h).items():
+            metrics[f"splitjepa_trained/{k}"] = v
     for name, rot in (("lejepa", None), ("splitjepa", block_rotation)):
         fit, test = (hw_fit, hw_test) if rot is None else (hw_fit @ rot, hw_test @ rot)
         for k, v in block_recovery(zo_fit, fit, zo_test, test, num_invariant=len(inv)).items():
@@ -317,7 +327,7 @@ def main(argv: list[str] | None = None) -> None:
     )}  # fmt: skip
     config["model"] = {k: cfg.get(k) for k in (
         "arch", "preset", "encoder", "rep", "head", "reg", "embed_dim", "img_size", "patch_size", "epochs", "seed",
-        "dsreg",
+        "dsreg", "splitjepa", "split_invariant", "split_pair_axis",
     )}  # fmt: skip
     config["train_data"] = cfg.get("data")
     if args.env == "toy":

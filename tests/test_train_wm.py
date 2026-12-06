@@ -279,10 +279,12 @@ DSREG_FAST = ["--dsreg", "--dsreg-k", "8", "--dsreg-refit", "64", "--dsreg-refit
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="uses torchrun with the gloo backend")
-@pytest.mark.parametrize("extra", [[], DSREG_FAST], ids=["lewm", "dsreg"])
+@pytest.mark.parametrize(
+    "extra", [[], DSREG_FAST, ["--preset", "splitjepa", "--split-pair-bins", "25"]], ids=["lewm", "dsreg", "splitjepa"]
+)
 def test_train_wm_ddp_two_cpu_ranks(tmp_path, extra):
     # With --dsreg the parameter check below also covers the rotation head, which every rank updates
-    # outside DDP from the same gathered batch.
+    # outside DDP from the same gathered batch; --splitjepa adds each rank's matched frames.
     root = Path(__file__).resolve().parents[1]
     env = {**os.environ, "PYTHONPATH": str(root), "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1"}
     cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc_per_node=2",
@@ -651,12 +653,12 @@ def test_train_wm_dsreg_needs_cls_and_old_checkpoints_resume_without_it(monkeypa
     _train(monkeypatch, train_wm, *_toy_args(tmp_path), "--epochs", "2", "--save-dir", str(tmp_path / "old"))
     path = tmp_path / "old" / "epoch_01.pt"
     ckpt = torch.load(path, map_location="cpu")
-    for key in [k for k in ckpt["args"] if k.startswith("dsreg")]:
+    for key in [k for k in ckpt["args"] if k.startswith(("dsreg", "split"))]:  # Before both features.
         del ckpt["args"][key]
     torch.save(ckpt, path)
     _train(monkeypatch, train_wm, *_toy_args(tmp_path), "--epochs", "2", "--resume", str(path), "--save-dir", str(tmp_path / "new"))
     model, _, _ = load_world_model(str(path))
-    assert model.dsreg_head is None
+    assert model.dsreg_head is None and model.split_invariant == 0
 
 
 def test_dsreg_observations_average_pool_each_frame():
@@ -667,3 +669,100 @@ def test_dsreg_observations_average_pool_each_frame():
     frame = pixels[1, 2]  # Row 5 of the flattened batch.
     expected = frame.reshape(3, 2, 2, 2, 2).mean(dim=(2, 4)).reshape(-1)
     assert torch.equal(obs[5], expected)
+
+
+def test_splitjepa_invariance_compares_the_first_frame_on_z_h():
+    train_wm = _load_recipe("train_wm")
+    emb = torch.zeros(2, 3, 4)
+    emb[:, 0] = torch.tensor([[1.0, 2.0, 9.0, 9.0], [0.0, 0.0, 9.0, 9.0]])
+    emb[:, 1:] = 5.0  # Later frames do not enter the term.
+    pair = torch.tensor([[[1.0, 0.0, -9.0, -9.0]], [[3.0, 4.0, -9.0, -9.0]]])  # z_L differs a lot; ignored.
+    # z_H = first two dims: squared errors (0, 4) and (9, 16), mean over 4 entries.
+    assert train_wm.splitjepa_invariance(emb, pair, 2).item() == pytest.approx((0 + 4 + 9 + 16) / 4)
+
+
+SPLIT_FAST = ["--preset", "splitjepa", "--split-pair-bins", "25"]  # The 28 px helper data: 28 - 4 + 1 columns.
+
+
+def test_train_wm_splitjepa_adds_the_invariance_term_and_resumes_exactly(monkeypatch, tmp_path):
+    pytest.importorskip("h5py")
+    train_wm = _load_recipe("train_wm")
+    rows = _step_rows(monkeypatch, tmp_path / "split", "--epochs", "2", *SPLIT_FAST, train_wm=train_wm)
+    for row in rows:  # Prediction + 0.04 * VICReg + 1.0 * MSE(z_H(a), z_H(b)).
+        assert row["loss"] == pytest.approx(row["pred_loss"] + 0.04 * row["reg_loss"] + row["split_inv_loss"], rel=1e-4, abs=1e-6)
+    ckpt = torch.load(tmp_path / "split" / "epoch_02.pt", map_location="cpu")
+    assert ckpt["args"]["splitjepa"] and ckpt["args"]["split_invariant"] == 16 and ckpt["args"]["reg"] == "vicreg"
+    assert ckpt["model"]["projector.invariant_head.net.3.weight"].shape[0] == 16
+    assert ckpt["model"]["projector.variant_head.net.3.weight"].shape[0] == 16
+    model, _, _ = load_world_model(str(tmp_path / "split" / "epoch_02.pt"))
+    assert model.split_invariant == 16
+
+    args = [*_toy_args(tmp_path / "split"), *LOGIC_ARGS, "--epochs", "2", *SPLIT_FAST]
+    resume = ["--resume", str(tmp_path / "split" / "epoch_01.pt")]
+    _train(monkeypatch, train_wm, *args, *resume, "--save-dir", str(tmp_path / "resumed"))
+    again = torch.load(tmp_path / "resumed" / "epoch_02.pt", map_location="cpu")["model"]
+    assert all(torch.equal(ckpt["model"][k], again[k]) for k in ckpt["model"])
+    with pytest.raises(SystemExit, match="mismatch.*split_inv_weight"):
+        _train(monkeypatch, train_wm, *args, "--split-inv-weight", "2.0", *resume)
+
+
+def test_train_wm_splitjepa_weights_the_term_and_passes_axis_and_epoch(monkeypatch, tmp_path):
+    pytest.importorskip("h5py")
+    from cleanjepa.data import HDF5PairDataset
+
+    seen = []
+    original = HDF5PairDataset.partner_row
+
+    def record(self, i, epoch):
+        seen.append((self.group is not None, epoch))
+        return original(self, i, epoch)
+
+    monkeypatch.setattr(HDF5PairDataset, "partner_row", record)
+    built = []
+    original_init = HDF5PairDataset.__init__
+
+    def init(self, *a, **kw):
+        built.append(kw)
+        original_init(self, *a, **kw)
+
+    monkeypatch.setattr(HDF5PairDataset, "__init__", init)
+    rows = _step_rows(monkeypatch, tmp_path, "--epochs", "2", *SPLIT_FAST, "--split-inv-weight", "2.5",
+                      "--split-pair-axis", "1", "--num-workers", "0")  # fmt: skip
+    for row in rows:
+        assert row["loss"] == pytest.approx(row["pred_loss"] + 0.04 * row["reg_loss"] + 2.5 * row["split_inv_loss"], rel=1e-4, abs=1e-6)
+    assert built[0]["pair_axis"] == 1 and built[0]["pair_seed"] == 3072  # The run's --seed.
+    assert {epoch for _, epoch in seen} == {1, 2}  # Each epoch draws its own matched frames.
+
+
+def test_train_wm_splitjepa_refuses_sadl(monkeypatch, tmp_path):
+    with pytest.raises(SystemExit):
+        _train(monkeypatch, _load_recipe("train_wm"), *_toy_args(tmp_path), *SPLIT_FAST, "--reg", "sigreg", "--sadl-weight", "0.01")
+
+
+def test_train_wm_splitjepa_needs_cls_a_projector_and_labels(monkeypatch, tmp_path):
+    pytest.importorskip("h5py")
+    train_wm = _load_recipe("train_wm")
+    for extra in (["--rep", "patches"], ["--no-projector"], ["--split-invariant", "32"]):
+        with pytest.raises(SystemExit):
+            _train(monkeypatch, train_wm, *_toy_args(tmp_path), *SPLIT_FAST, *extra)
+    with pytest.raises(SystemExit, match="no per-frame 'state'"):
+        _train(monkeypatch, train_wm, *_toy_args(tmp_path), *SPLIT_FAST, "--split-pair-key", "state")
+
+
+def test_splitjepa_matched_frames_share_the_window_batchnorm():
+    # The window and its matched frames go through one encoder call, so in train mode a matched
+    # frame identical to the window's first frame has exactly the same z_H (no separate BatchNorm
+    # batch statistics) and the invariance term is zero.
+    from cleanjepa import JEPAWorldModel, ViTEncoder
+
+    train_wm = _load_recipe("train_wm")
+    torch.manual_seed(0)
+    model = JEPAWorldModel(
+        ViTEncoder(img_size=28, patch_size=7, embed_dim=32, depth=1, heads=4), 2, embed_dim=32, history_size=3,
+        predictor_depth=1, predictor_heads=2, projector_hidden_dim=64, split_invariant=16,
+    ).train()  # fmt: skip
+    step = train_wm.WorldModelStep(model, 3)
+    pixels, actions = torch.randn(6, 4, 3, 28, 28), torch.randn(6, 4, 2)
+    _, emb, _, _, pair_emb = step(pixels, actions, None, pixels[:, 0])
+    assert emb.shape == (6, 4, 32) and pair_emb.shape == (6, 1, 32)
+    assert train_wm.splitjepa_invariance(emb, pair_emb, 16).item() < 1e-10
