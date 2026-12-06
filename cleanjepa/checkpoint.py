@@ -279,6 +279,11 @@ def export_world_model(src: str | Path, dst: str | Path) -> None:
     Raises:
         ValueError: `src` is in an unknown checkpoint format.
     """
+    _atomic_save(_inference_payload(src), Path(dst))
+
+
+def _inference_payload(src: str | Path) -> dict:
+    """The inference-only part of a checkpoint, with compile prefixes stripped and args resolved."""
     payload = torch.load(src, map_location="cpu")
     check_format(payload)
     out = {k: payload[k] for k in _INFERENCE_KEYS if k in payload}
@@ -286,7 +291,7 @@ def export_world_model(src: str | Path, dst: str | Path) -> None:
     out["model"] = {k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v for k, v in payload["model"].items()}
     # Older checkpoints stored the unresolved synthetic image sizes; record the resolved ones.
     out["args"], out["args_resolved"] = resolve_config(payload), True
-    _atomic_save(out, Path(dst))
+    return out
 
 
 def export_world_model_safetensors(src: str | Path, dst: str | Path) -> None:
@@ -314,15 +319,8 @@ def export_world_model_safetensors(src: str | Path, dst: str | Path) -> None:
             "install cleanjepa[export] or pip install safetensors"
         ) from error
 
-    payload = torch.load(src, map_location="cpu")
-    check_format(payload)
-    out = {k: payload[k] for k in _INFERENCE_KEYS if k in payload}
-    out["format"] = CHECKPOINT_FORMAT
-    out["args"], out["args_resolved"] = resolve_config(payload), True
-    state = {
-        key.replace("._orig_mod.", ".").removeprefix("_orig_mod."): value.detach().contiguous().cpu()
-        for key, value in payload["model"].items()
-    }
+    out = _inference_payload(src)
+    state = {key: value.detach().contiguous() for key, value in out["model"].items()}
     directory = Path(dst)
     directory.mkdir(parents=True, exist_ok=True)
     weights = directory / "model.safetensors"

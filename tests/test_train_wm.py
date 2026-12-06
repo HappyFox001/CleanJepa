@@ -26,6 +26,7 @@ from helpers import (
 from cleanjepa import SIGReg, VICReg, file_fingerprint, gpu_normalize_pixels, make_adamw
 from cleanjepa.checkpoint import (
     CHECKPOINT_FORMAT,
+    build_world_model,
     export_world_model,
     export_world_model_safetensors,
     load_world_model,
@@ -88,6 +89,11 @@ def test_safetensors_export_matches_the_checkpoint(monkeypatch, tmp_path):
     assert set(tensors) == set(trained)
     assert all(torch.equal(tensors[key], trained[key]) for key in tensors)
     assert all(list(tensors[key].shape) == config["tensors"][key] for key in tensors)
+    # The config alone rebuilds the architecture: the exported weights load strictly into it.
+    rebuilt = build_world_model(config["args"], config["tensors"]["action_encoder.net.0.weight"][1])
+    rebuilt.load_state_dict(tensors)
+    loaded, _, _ = load_world_model(source)
+    assert all(torch.equal(v, loaded.state_dict()[k]) for k, v in rebuilt.state_dict().items())
 
 
 def test_resume_refuses_an_inference_only_export(monkeypatch, tmp_path):
