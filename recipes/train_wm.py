@@ -153,6 +153,7 @@ from cleanjepa.models import intent_action_loss
 from cleanjepa.training import (
     append_jsonl,
     prepare_save_dir,
+    prune_epoch_checkpoints,
     resolve_amp,
     resume_mismatches,
     seed_epoch,
@@ -290,6 +291,12 @@ def parse_args() -> argparse.Namespace:
     # Checkpointing & logging
     p.add_argument("--save-dir", type=str, default=None, help="Directory for checkpoints and metrics.jsonl.")
     p.add_argument("--resume", type=str, default=None, help="Checkpoint path to resume training from.")
+    p.add_argument(
+        "--keep-last",
+        type=int,
+        default=0,
+        help="Keep only the newest N epoch_*.pt checkpoints (0 keeps every epoch).",
+    )
     p.add_argument("--log-every", type=int, default=50)
     p.add_argument("--wandb", action="store_true", help="Log metrics to Weights & Biases (requires `wandb`).")
     p.add_argument("--wandb-project", type=str, default="cleanjepa")
@@ -520,6 +527,8 @@ def check_resume(
 
 def main() -> None:
     args = parse_args()
+    if args.keep_last < 0:
+        raise SystemExit("--keep-last must be >= 0")
     torch.manual_seed(args.seed)
     if args.deterministic:
         enable_determinism()
@@ -890,6 +899,7 @@ def main() -> None:
                 out / f"epoch_{epoch:02d}.pt", model, vars(args), action_stats, optimizer=optimizer, epoch=epoch,
                 global_step=global_step, provenance=provenance, data_fingerprint=data_fingerprint, extra=extra,
             )  # fmt: skip
+            prune_epoch_checkpoints(out, args.keep_last)
         if world_size > 1:
             dist.barrier()  # Other ranks wait for validation and the checkpoint before continuing.
 
