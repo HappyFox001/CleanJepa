@@ -8,7 +8,9 @@ window's first frame. Nothing is rendered or generated; the pairs index frames a
 
 In the toy square world (`CleanJepa/toy-square`, which stores `pos`), the bins of a position axis
 are the square's pixel columns (or rows), so a pair shares the square's column and the other axis
-varies: the column is the invariant factor and the row the variant one.
+varies: the column is the invariant factor and the row the variant one. Integer labels, such as
+the agent's cell in the `state` column of the Grid9 datasets (`pair_key="state"`, axis 0 for the
+row), are grouped by value without binning.
 
 The partner of window `i` in epoch `e` is drawn from a generator seeded with `(pair_seed, e, i)`,
 so a resumed run sees the same pairs. `PairEpochSampler` passes the epoch to the dataset by
@@ -32,9 +34,11 @@ class HDF5PairDataset(HDF5TrajectoryDataset):
     Args:
         pair_key: Per-frame label dataset in the file, shape (N,) or (N, K).
         pair_axis: Column of `pair_key` that the pairs share.
-        pair_bins: Number of bins of the label over [0, 1]; a label `v` falls in bin
-            `floor(clip(v, 0, 1) * (bins - 1) + 0.5)`. By default it is read from the file attributes
-            `size` and `square` as `size - square + 1`, the toy world's pixel positions per axis.
+        pair_bins: Number of bins of a label in [0, 1]; a label `v` falls in bin
+            `floor(v * (bins - 1) + 0.5)`, and a label outside [0, 1] is refused. By default it is read
+            from the file attributes `size` and `square` as `size - square + 1`, the toy world's pixel
+            positions per axis; a file without them must have integer labels (e.g. Grid9's cell
+            coordinates in `state`), and each value is then its own group.
         pair_seed: Seeds the partner draws.
         **kwargs: As in `HDF5TrajectoryDataset`.
 
@@ -60,19 +64,36 @@ class HDF5PairDataset(HDF5TrajectoryDataset):
                 raise ValueError(f"{path} has no per-frame '{pair_key}' to mine matched pairs from")
             label = f[pair_key][:]
             label = label[:, pair_axis] if label.ndim == 2 else label
-            if pair_bins is None:
-                if "size" not in f.attrs or "square" not in f.attrs:
-                    raise ValueError(f"{path} has no 'size'/'square' attributes; pass pair_bins")
-                pair_bins = int(f.attrs["size"]) - int(f.attrs["square"]) + 1
+            toy_bins = int(f.attrs["size"]) - int(f.attrs["square"]) + 1 if {"size", "square"} <= set(f.attrs) else None
             ep = f["episode_idx" if "episode_idx" in f else "ep_idx"][:]
-        if pair_bins < 1:
-            raise ValueError(f"pair_bins={pair_bins} must be >= 1")
+        integer = bool(np.all(label == np.round(label)))
+        if pair_bins is None and toy_bins is None and not integer:
+            raise ValueError(
+                f"{path} has no 'size'/'square' attributes and '{pair_key}' is not integer-valued; pass pair_bins"
+            )
+        if pair_bins is None and toy_bins is None:
+            # Integer labels (e.g. Grid9 cell coordinates in `state`) are their own groups.
+            group = label.astype(np.int64)
+        else:
+            pair_bins = toy_bins if pair_bins is None else pair_bins
+            if pair_bins < 1:
+                raise ValueError(f"pair_bins={pair_bins} must be >= 1")
+            # Binning reads labels in [0, 1]. Clipping a wider label would silently merge most frames
+            # into the end bins (Grid9 cells 1-8 would all fall in the last one), so refuse it.
+            if toy_bins is None and (label.min() < 0.0 or label.max() > 1.0):
+                raise ValueError(
+                    f"'{pair_key}' column {pair_axis} spans [{label.min():g}, {label.max():g}], outside the [0, 1] "
+                    "that pair_bins bins; leave pair_bins unset to group integer labels by value"
+                )
+            group = np.floor(np.clip(label, 0.0, 1.0) * (pair_bins - 1) + 0.5).astype(np.int64)
         self.pair_bins, self.pair_seed = pair_bins, pair_seed
-        self.group = np.floor(np.clip(label, 0.0, 1.0) * (pair_bins - 1) + 0.5).astype(np.int64)  # (N,)
+        self.group = group  # (N,)
         self.episode = ep
         # Candidate partners: every frame of the kept episodes, grouped by label bin.
         rows = np.nonzero(np.isin(ep, np.unique(ep[self.indices])))[0]
         self.group_rows = {int(g): rows[self.group[rows] == g] for g in np.unique(self.group[rows])}
+        if len(self.group_rows) < 2:
+            raise ValueError(f"'{pair_key}' column {pair_axis} puts every frame in one group, so pairs share nothing")
 
     def partner_row(self, i: int, epoch: int) -> int:
         """File row of the frame matched with window i in `epoch`: same label bin, another episode."""

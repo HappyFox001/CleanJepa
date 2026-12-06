@@ -275,7 +275,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--split-inv-weight", type=float, default=1.0, help="Weight of MSE(z_H(a), z_H(b)) on matched pairs.")
     p.add_argument("--split-pair-key", type=str, default="pos", help="Per-frame label in the data file that pairs share.")
     p.add_argument("--split-pair-axis", type=int, default=0, help="Label column the pairs share (toy: 0 = column x, 1 = row y).")
-    p.add_argument("--split-pair-bins", type=int, default=0, help="Label bins over [0, 1] (0 = from the file's size/square attributes).")
+    p.add_argument("--split-pair-bins", type=int, default=0, help="Label bins over [0, 1] (0 = the toy file's size/square attributes, or integer labels by value).")
     # Optimization & runtime
     p.add_argument("--epochs", type=int, default=10)
     p.add_argument("--batch-size", type=int, default=128)
