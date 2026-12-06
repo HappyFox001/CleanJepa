@@ -30,6 +30,11 @@ planner the model's frame history, whose first frames repeat the start frame wit
 action between copies (`LeWAMPlanner` treats them as padding); swm shows only the newest frame, as
 LeWM's evaluation does.
 
+Memory: `--num-samples` sets candidate trajectories per iteration and `--max-batch` caps how many
+candidate rollouts are evaluated at once, the peak-memory knob. Patch representations at the
+default 300 samples exceed 8 GB; on that card:
+  python recipes/eval_plan.py --env grid9-l1 --ckpt runs/grid9_l1/epoch_10.pt --num-samples 64 --max-batch 4
+
 Toy and Grid9 have no official evaluation code: their protocol follows LeWM's MPC evaluation on
 worlds whose dynamics are known exactly.
 

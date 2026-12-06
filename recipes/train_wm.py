@@ -53,6 +53,14 @@ Examples:
   python recipes/train_wm.py --data CleanJepa/toy-square/toy.h5 --preset toy,intact --save-dir runs/toy_intact
   python recipes/eval_plan.py --env toy --ckpt runs/toy_intact/epoch_10.pt --planner direct
 
+Memory: `--batch-size` and `--img-size` set the training activation footprint, and patch
+representations cost more than CLS. The parser defaults (224 px, batch 128) target a large card;
+on an 8 GB card, start from `--batch-size 32`, and lower `--img-size` (for example 112 at patch
+size 14) before lowering the batch further. `--amp bf16` also lowers activation memory.
+8 GB LeWM example:
+  python recipes/train_wm.py --preset lewm --data CleanJepa/grid9-l1-maze/grid_l1.h5 --frameskip 1 \
+      --batch-size 32 --amp bf16 --save-dir runs/grid9_l1
+
 SADL (`--sadl-weight`, arXiv:2611.21596) adds `sadl_weight * bridge` to the LeWM loss, where the
 bridge compares the CLS encoder features with the projected embeddings (`cleanjepa.SADL`).
 Differences from the official SADL code (github.com/zju3dv/SADL, commit 45dc31a): this LeWM
