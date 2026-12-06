@@ -7,6 +7,7 @@ import torch
 from helpers import _load_recipe
 
 from cleanjepa.checkpoint import build_world_model, save_world_model
+from cleanjepa.worlds.grid9 import AGENT_RGB, BLOCK_RGB, DISTRACTOR_RGB
 
 TOY_CFG = {
     "img_size": 16, "patch_size": 4, "embed_dim": 32, "enc_depth": 1, "enc_heads": 2, "history_size": 1,
@@ -32,7 +33,7 @@ def test_eval_latents_writes_a_result(tmp_path, rep):
     result = json.loads(out.read_text())
     assert result["schema"] == "cleanjepa.result/v1" and result["kind"] == "latents_toy"
     assert result["config"]["dims"] == 2 and result["config"]["model"]["rep"] == rep
-    assert result["data"] == {"world": "cleanjepa.toy", "size": 16, "num_latents": 2}
+    assert result["data"] == {"world": "cleanjepa.toy", "size": 16, "num_latents": 2, "latents": ["x", "y"]}
     m = result["metrics"]
     blocks = ("global_r2", "invariant_r2", "variant_r2", "a12_fro", "a21_fro", "block_purity")
     assert set(m) == {"lejepa/mcc", "dsreg/mcc", "state_r2", "state_r2_kept", "dsreg/criterion_before",
@@ -90,3 +91,91 @@ def test_eval_latents_splitjepa_does_not_depend_on_dsreg_settings(tmp_path):
         _load_recipe("eval_latents").main(["--ckpt", ckpt, *FAST, "--restarts", restarts, "--out", str(out)])
         rotations.append(json.loads(out.read_text())["block_rotation"])
     assert rotations[0] == rotations[1]
+
+
+def _grid9_checkpoint(tmp_path):
+    torch.manual_seed(0)
+    cfg = {**TOY_CFG, "img_size": 24, "patch_size": 8}
+    path = tmp_path / "grid9.pt"
+    save_world_model(path, build_world_model(cfg, action_dim=2), cfg, {"mean": torch.zeros(2), "std": torch.ones(2)})
+    return str(path)
+
+
+def _agent_mask(frames):
+    """(n, 3, 72, 72) uint8 -> (n, 72, 72) bool pixels of the agent's colour."""
+    return (frames == torch.tensor(AGENT_RGB, dtype=torch.uint8)[:, None, None]).all(dim=1)
+
+
+@pytest.mark.parametrize(("level", "latents"), [
+    ("l0", 2), ("l2", 4), ("l3", 4),
+])  # fmt: skip
+def test_eval_latents_grid9_writes_a_result(tmp_path, level, latents):
+    out = tmp_path / "latents.json"
+    _load_recipe("eval_latents").main(["--env", f"grid9-{level}", "--ckpt", _grid9_checkpoint(tmp_path), *FAST, "--out", str(out)])
+
+    result = json.loads(out.read_text())
+    assert result["schema"] == "cleanjepa.result/v1" and result["kind"] == "latents_grid9"
+    assert result["data"]["world"] == f"cleanjepa.grid9.{level}"
+    assert result["data"]["size"] == 72 and result["data"]["num_latents"] == latents
+    assert result["config"]["dims"] == latents
+    assert result["config"]["invariant"] == ("agent" if level == "l2" else "row")
+    m = result["metrics"]
+    assert 0.0 <= m["splitjepa/block_purity"] <= 1.0 and 0.0 <= m["dsreg/mcc"] <= 1.0
+    rotation = torch.tensor(result["rotation"])
+    assert rotation.shape == (latents, latents)
+    assert torch.allclose(rotation @ rotation.T, torch.eye(latents), atol=1e-5)
+
+
+def test_eval_latents_grid9_invariant_choices():
+    recipe = _load_recipe("eval_latents")
+    assert recipe.parse_args(["--ckpt", "x.pt", "--env", "grid9-l1"]).invariant == "row"
+    assert recipe.parse_args(["--ckpt", "x.pt", "--env", "grid9-l2"]).invariant == "agent"
+    assert recipe.invariant_latents("grid9-l3", "col") == [1, 3]
+    assert recipe.invariant_latents("grid9-l2", "agent") == [0, 1]
+    for env, invariant in (("grid9-l2", "row"), ("grid9-l0", "agent"), ("toy", "row")):
+        with pytest.raises(SystemExit):
+            recipe.parse_args(["--ckpt", "x.pt", "--env", env, "--invariant", invariant])
+
+
+def test_eval_latents_grid9_l2_pairs_share_the_agent_and_redraw_the_distractors():
+    recipe = _load_recipe("eval_latents")
+    a, b = recipe.grid9_pairs("l2", 64, "agent", torch.Generator().manual_seed(0))
+    frames_a, frames_b = a.render(), b.render()
+    # The agent's disc covers the same pixels in both frames of every pair...
+    assert _agent_mask(frames_a).any(dim=(1, 2)).all()
+    assert torch.equal(_agent_mask(frames_a), _agent_mask(frames_b))
+    # ...while the red square and the background offsets differ in every pair.
+    red = torch.tensor(DISTRACTOR_RGB, dtype=torch.uint8)[:, None, None]
+    square_a, square_b = (frames_a == red).all(dim=1), (frames_b == red).all(dim=1)
+    assert (square_a != square_b).any(dim=(1, 2)).all()
+    background = ~(_agent_mask(frames_a) | square_a | square_b)[:, None]
+    assert ((frames_a != frames_b) & background).any(dim=(1, 2, 3)).all()
+
+
+@pytest.mark.parametrize(("level", "invariant"), [("l1", "row"), ("l1", "col"), ("l3", "row"), ("l3", "col")])
+def test_eval_latents_grid9_pairs_share_the_invariant_axis(level, invariant):
+    recipe = _load_recipe("eval_latents")
+    a, b = recipe.grid9_pairs(level, 256, invariant, torch.Generator().manual_seed(0))
+    ax = ("row", "col").index(invariant)
+    assert torch.equal(a.agent[:, ax], b.agent[:, ax])
+    assert not torch.equal(a.agent[:, 1 - ax], b.agent[:, 1 - ax])
+    assert not b.walls[b.agent[:, 0], b.agent[:, 1]].any()
+    if level == "l3":
+        assert torch.equal(a.block[:, ax], b.block[:, ax])
+        assert not (b.agent == b.block).all(dim=1).any()
+        assert ((b.block >= 1) & (b.block <= 7)).all()
+
+
+def test_eval_latents_grid9_l3_states_render_the_block_at_the_sampled_cell():
+    recipe = _load_recipe("eval_latents")
+    z, frames, x = recipe.sample_world("grid9-l3", 64, 16, torch.Generator().manual_seed(0))
+    assert z.shape == (64, 4) and x.shape == (64, 3 * 72 * 72)
+    green = (frames == torch.tensor(BLOCK_RGB, dtype=torch.uint8)[:, None, None]).all(dim=1)  # (n, 72, 72)
+    for i in range(64):
+        row, col = z[i, 2:].long().tolist()
+        expected = torch.zeros(72, 72, dtype=torch.bool)
+        expected[8 * row + 1 : 8 * row + 7, 8 * col + 1 : 8 * col + 7] = True  # Inset by one pixel.
+        assert torch.equal(green[i], expected)
+        # The agent is drawn in its own sampled cell.
+        ys, xs = _agent_mask(frames[i : i + 1])[0].nonzero().unbind(1)
+        assert (ys // 8 == z[i, 0]).all() and (xs // 8 == z[i, 1]).all()

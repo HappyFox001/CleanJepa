@@ -16,6 +16,23 @@ Worlds (`--env`):
         the observations are the rendered frames, one channel (all three are equal), flattened.
         SplitJEPA's split treats one axis as invariant (`--invariant`, default `x`) and the other
         as variant: a matched pair shares the square's column and redraws its row (or the reverse).
+  grid9-<level>
+        A Grid9 level (`cleanjepa.worlds.grid9`), L0-L5. The states are uniform start states
+        (`Grid9World.reset`): the agent on a free cell and, on L3, the block on an interior cell
+        (rows and columns 1-7) other than the agent's. The observations are the rendered 72x72 RGB
+        frames, flattened. The latents and matched pairs per level:
+          L0, L1, L4, L5  `(agent_row, agent_col)`. L4's slips and L5's hidden wind are not part of
+                          the rendered state. A pair shares the agent's row (`--invariant row`, the
+                          default) or column (`col`) and redraws the other uniformly over the cells
+                          that keep the agent off a wall (L1's maze).
+          L2              `(agent_row, agent_col, square_row, square_col)`: the agent and the drifting
+                          red square's top-left corner, in cells. A pair shares the agent's cell and
+                          redraws the distractors (the square and the background colour offsets), so
+                          the invariant block is the agent (`--invariant agent`, the only choice);
+                          the colour offsets are a nuisance outside the latents.
+          L3              `(agent_row, agent_col, block_row, block_col)`. A pair shares the rows of
+                          both the agent and the block (`--invariant row`) or their columns (`col`)
+                          and redraws the other two uniformly until the agent is off the block.
 
 Scoring when `dim(h)` exceeds the number of latents `m` (`--dims`):
   By default (`--dims` unset) the representation is whitened onto its top-`m` principal
@@ -62,8 +79,8 @@ Differences from the official SplitJEPA code (splitjepa/splitjepa.github.io, com
     action-conditioned prediction, matched-pair invariance, VICReg variance and covariance) is not,
     because CleanJepa has no matched-pair datasets yet.
   - The encoder is a `train_wm.py` world model rather than the paper's synthetic LeJEPA encoder,
-    and the invariant/variant split is one of the toy world's two position axes, not Gaussian
-    latents observed through a coupling flow.
+    and the invariant/variant split is one of the world's position axes (or, on Grid9 L2, the
+    agent against the distractors), not Gaussian latents observed through a coupling flow.
   - The whitening is shared with DSReg and fitted on `--num-fit` samples (the official code uses
     separate draws of 30,000 for whitening and for pairs); `--dims` applies to it as above. The
     official `zca_eps` is 1e-5, the default `--zca-eps` here 1e-6.
@@ -73,6 +90,7 @@ Differences from the official SplitJEPA code (splitjepa/splitjepa.github.io, com
 
 Example:
   python recipes/eval_latents.py --env toy --ckpt runs/toy/epoch_30.pt --out runs/toy/latents.json
+  python recipes/eval_latents.py --env grid9-l2 --ckpt runs/grid9_l2/epoch_10.pt --out runs/grid9_l2/latents.json
 """
 
 from __future__ import annotations
@@ -96,15 +114,40 @@ from cleanjepa.disentangle import (
 from cleanjepa.models import LeWAM
 from cleanjepa.results import make_result, write_result
 from cleanjepa.utils import eval_mode
+from cleanjepa.worlds.grid9 import GRID, LEVELS, Grid9World
 from cleanjepa.worlds.toy import render
 
-NUM_LATENTS = {"toy": 2}
 AXES = ("x", "y")
+GRID9_ENVS = tuple(f"grid9-{level}" for level in LEVELS)
+
+
+def latent_names(env: str) -> tuple[str, ...]:
+    """The true latents of `env`, in the column order of `sample_world`'s states."""
+    if env == "toy":
+        return AXES
+    level = env.removeprefix("grid9-")
+    extra = {"l2": ("square_row", "square_col"), "l3": ("block_row", "block_col")}.get(level, ())
+    return ("agent_row", "agent_col", *extra)
+
+
+def invariant_choices(env: str) -> tuple[str, ...]:
+    """The `--invariant` values of `env`; the first is the default."""
+    return AXES if env == "toy" else ("agent",) if env == "grid9-l2" else ("row", "col")
+
+
+def invariant_latents(env: str, invariant: str) -> list[int]:
+    """Indices of the latents a matched pair shares."""
+    names = latent_names(env)
+    if invariant == "agent":
+        return [names.index("agent_row"), names.index("agent_col")]
+    if env == "toy":
+        return [names.index(invariant)]
+    return [i for i, name in enumerate(names) if name.endswith(f"_{invariant}")]
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="State recovery from a frozen encoder: DSReg and SplitJEPA.")
-    p.add_argument("--env", choices=sorted(NUM_LATENTS), default="toy")
+    p.add_argument("--env", choices=("toy", *GRID9_ENVS), default="toy")
     p.add_argument("--ckpt", type=str, required=True, help="train_wm.py world-model checkpoint.")
     p.add_argument("--num-fit", type=int, default=1024, help="Samples the whitening and the rotation are fitted on.")
     p.add_argument("--num-test", type=int, default=4096, help="Held-out samples the metrics are computed on.")
@@ -116,15 +159,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--lr", type=float, default=1e-2)
     p.add_argument("--restarts", type=int, default=12, help="Rotation starts, the identity included.")
     p.add_argument("--num-pairs", type=int, default=1024, help="SplitJEPA: matched pairs the block rotation is fitted on.")
-    p.add_argument("--invariant", choices=AXES, default="x", help="toy: the axis a matched pair shares (SplitJEPA).")
+    p.add_argument("--invariant", type=str, default=None,
+                   help="The part of the state a matched pair shares (SplitJEPA): toy x|y (default x); "
+                        "grid9 row|col (default row); grid9-l2 agent.")  # fmt: skip
     p.add_argument("--size", type=int, default=16, help="toy: rendered frame size (resized to the model's).")
     p.add_argument("--batch-size", type=int, default=256, help="Frames encoded at once.")
     p.add_argument("--seed", type=int, default=0, help="Seeds the states (and, as seed + 1, the rotation starts).")
     p.add_argument("--device", type=str, default="auto", help="auto (CUDA, then MPS, then CPU), cpu, mps, or cuda.")
     p.add_argument("--out", type=str, default=None, help="Optional cleanjepa.result/v1 JSON output path.")
     args = p.parse_args(argv)
+    choices = invariant_choices(args.env)
+    if args.invariant is None:
+        args.invariant = choices[0]
+    if args.invariant not in choices:
+        p.error(f"--invariant={args.invariant} must be one of {'|'.join(choices)} for --env {args.env}")
     if args.dims is None:
-        args.dims = NUM_LATENTS[args.env]
+        args.dims = len(latent_names(args.env))
     if args.dims < 0:
         p.error(f"--dims={args.dims} must be >= 0")
     if min(args.num_fit, args.num_test, args.num_pairs) < 2:
@@ -142,6 +192,15 @@ def sample_world(env: str, n: int, size: int, generator: torch.Generator) -> tup
         pos = torch.rand(n, 2, generator=generator)
         frames = render(pos, size, dtype=torch.uint8)
         return pos, frames, frames[:, 0].flatten(1).float() / 255  # Channels are equal: keep one.
+    if env in GRID9_ENVS:
+        world = Grid9World(env.removeprefix("grid9-"), n, generator).reset()
+        state = [world.agent.float()]
+        if world.level == "l2":
+            state.append(world.slow)
+        if world.level == "l3":
+            state.append(world.block.float())
+        frames = world.render()
+        return torch.cat(state, dim=1), frames, frames.flatten(1).float() / 255
     raise ValueError(f"Unknown env {env!r}")
 
 
@@ -153,7 +212,31 @@ def sample_pairs(env: str, n: int, size: int, invariant: str, generator: torch.G
         axis = AXES.index(invariant)
         pos_b[:, axis] = pos_a[:, axis]
         return render(pos_a, size, dtype=torch.uint8), render(pos_b, size, dtype=torch.uint8)
+    if env in GRID9_ENVS:
+        a, b = grid9_pairs(env.removeprefix("grid9-"), n, invariant, generator)
+        return a.render(), b.render()
     raise ValueError(f"Unknown env {env!r}")
+
+
+def grid9_pairs(level: str, n: int, invariant: str, generator: torch.Generator) -> tuple[Grid9World, Grid9World]:
+    """Matched Grid9 worlds, B = n each (the protocol of each level is in the module docstring)."""
+    a = Grid9World(level, n, generator).reset()
+    if level == "l2":  # Same agent cell, fresh distractors.
+        b = Grid9World(level, n, generator).reset()
+        b.agent = a.agent.clone()
+        return a, b
+    b = a.clone()
+    other = 1 - ("row", "col").index(invariant)
+    redraw = torch.ones(n, dtype=torch.bool)
+    while redraw.any():  # Uniform over the valid variant coordinates, by rejection.
+        k = int(redraw.sum())
+        b.agent[redraw, other] = torch.randint(0, GRID, (k,), generator=generator)
+        if level == "l3":
+            b.block[redraw, other] = torch.randint(1, GRID - 1, (k,), generator=generator)
+        redraw = b.walls[b.agent[:, 0], b.agent[:, 1]]
+        if level == "l3":
+            redraw = redraw | (b.agent == b.block).all(dim=1)
+    return a, b
 
 
 @torch.no_grad()
@@ -200,8 +283,8 @@ def main(argv: list[str] | None = None) -> None:
     ha = (encode(model, frames_a, cfg["img_size"], args.batch_size, device) - mean) @ W
     hb = (encode(model, frames_b, cfg["img_size"], args.batch_size, device) - mean) @ W
     block_rotation = fit_block_rotation(ha, hb)
-    inv = AXES.index(args.invariant)
-    order = [inv, *(i for i in range(m) if i != inv)]  # Invariant latents first.
+    inv = invariant_latents(args.env, args.invariant)
+    order = [*inv, *(i for i in range(m) if i not in inv)]  # Invariant latents first.
     zo_fit, zo_test = z_fit[:, order], z_test[:, order]
 
     metrics = {
@@ -214,7 +297,7 @@ def main(argv: list[str] | None = None) -> None:
     }
     for name, rot in (("lejepa", None), ("splitjepa", block_rotation)):
         fit, test = (hw_fit, hw_test) if rot is None else (hw_fit @ rot, hw_test @ rot)
-        for k, v in block_recovery(zo_fit, fit, zo_test, test, num_invariant=1).items():
+        for k, v in block_recovery(zo_fit, fit, zo_test, test, num_invariant=len(inv)).items():
             metrics[f"{name}/{k}"] = v
     config: dict[str, object] = {k: getattr(args, k) for k in (
         "env", "ckpt", "num_fit", "num_test", "dims", "zca_eps", "k", "ridge", "steps", "lr", "restarts", "num_pairs",
@@ -224,8 +307,12 @@ def main(argv: list[str] | None = None) -> None:
         "arch", "preset", "encoder", "rep", "head", "reg", "embed_dim", "img_size", "patch_size", "epochs", "seed",
     )}  # fmt: skip
     config["train_data"] = cfg.get("data")
-    data = {"world": f"cleanjepa.{args.env}", "size": args.size, "num_latents": m}
-    result = make_result(f"latents_{args.env}", metrics, config, data, device=device)
+    if args.env == "toy":
+        kind, world, size = "latents_toy", "cleanjepa.toy", args.size
+    else:
+        kind, world, size = "latents_grid9", f"cleanjepa.grid9.{args.env.removeprefix('grid9-')}", frames_fit.size(-1)
+    data = {"world": world, "size": size, "num_latents": m, "latents": list(latent_names(args.env))}
+    result = make_result(kind, metrics, config, data, device=device)
     result["rotation"] = rotation.tolist()
     result["block_rotation"] = block_rotation.tolist()
     for k, v in metrics.items():
