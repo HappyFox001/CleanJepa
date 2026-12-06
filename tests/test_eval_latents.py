@@ -142,14 +142,14 @@ def test_eval_latents_grid9_l2_pairs_share_the_agent_and_redraw_the_distractors(
     a, b = recipe.grid9_pairs("l2", 64, "agent", torch.Generator().manual_seed(0))
     frames_a, frames_b = a.render(), b.render()
     # The agent's disc covers the same pixels in both frames of every pair...
-    assert _agent_mask(frames_a).any(dim=(1, 2)).all()
+    assert _agent_mask(frames_a).flatten(1).any(dim=1).all()
     assert torch.equal(_agent_mask(frames_a), _agent_mask(frames_b))
     # ...while the red square and the background offsets differ in every pair.
     red = torch.tensor(DISTRACTOR_RGB, dtype=torch.uint8)[:, None, None]
     square_a, square_b = (frames_a == red).all(dim=1), (frames_b == red).all(dim=1)
-    assert (square_a != square_b).any(dim=(1, 2)).all()
+    assert (square_a != square_b).flatten(1).any(dim=1).all()
     background = ~(_agent_mask(frames_a) | square_a | square_b)[:, None]
-    assert ((frames_a != frames_b) & background).any(dim=(1, 2, 3)).all()
+    assert ((frames_a != frames_b) & background).flatten(1).any(dim=1).all()
 
 
 @pytest.mark.parametrize(("level", "invariant"), [("l1", "row"), ("l1", "col"), ("l3", "row"), ("l3", "col")])
