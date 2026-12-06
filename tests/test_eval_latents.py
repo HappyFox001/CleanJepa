@@ -179,3 +179,48 @@ def test_eval_latents_grid9_l3_states_render_the_block_at_the_sampled_cell():
         # The agent is drawn in its own sampled cell.
         ys, xs = _agent_mask(frames[i : i + 1])[0].nonzero().unbind(1)
         assert (ys // 8 == z[i, 0]).all() and (xs // 8 == z[i, 1]).all()
+
+
+def _recording(monkeypatch, recipe):
+    """Record what eval_latents.py encodes and samples, so tests can recompute its metrics."""
+    record = {"encode": [], "world": []}
+    encode, sample_world = recipe.encode, recipe.sample_world
+
+    def encode_and_record(*args, **kwargs):
+        record["encode"].append(encode(*args, **kwargs))
+        return record["encode"][-1]
+
+    def sample_and_record(*args, **kwargs):
+        record["world"].append(sample_world(*args, **kwargs))
+        return record["world"][-1]
+
+    monkeypatch.setattr(recipe, "encode", encode_and_record)
+    monkeypatch.setattr(recipe, "sample_world", sample_and_record)
+    return record
+
+
+def test_eval_latents_scores_a_trained_dsreg_head(monkeypatch, tmp_path):
+    from cleanjepa import latent_mcc
+
+    torch.manual_seed(0)
+    dsreg = {"dsreg": True, "dsreg_k": 8, "dsreg_ridge": 1e-3, "dsreg_anchors": 0, "dsreg_momentum": 0.99}
+    cfg = {**TOY_CFG, **dsreg}
+    model = build_world_model(cfg, action_dim=2)
+    # A head with nontrivial whitening and rotation, as training would leave it.
+    model.dsreg_head.update_whitening(torch.randn(256, 32) * torch.linspace(0.5, 2.0, 32) + 1.0)
+    with torch.no_grad():
+        model.dsreg_head.start.copy_(torch.linalg.qr(torch.randn(32, 32))[0])
+    path = tmp_path / "dsreg.pt"
+    save_world_model(path, model, cfg, {"mean": torch.zeros(2), "std": torch.ones(2)})
+
+    recipe = _load_recipe("eval_latents")
+    record = _recording(monkeypatch, recipe)
+    out = tmp_path / "latents.json"
+    recipe.main(["--ckpt", str(path), *FAST, "--out", str(out)])
+    result = json.loads(out.read_text())
+    head = model.dsreg_head
+    z_test, h_test = record["world"][1][0], record["encode"][1]
+    with torch.no_grad():
+        expected = latent_mcc(z_test, head.whiten(h_test) @ head.rotation().T)
+    assert result["metrics"]["dsreg_trained/mcc"] == pytest.approx(expected, abs=1e-6)
+    assert result["config"]["model"]["dsreg"] is True

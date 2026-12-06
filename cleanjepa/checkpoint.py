@@ -35,6 +35,7 @@ from cleanjepa.models import (
     LeWAM,
     ViTEncoder,
 )
+from cleanjepa.regularizers import DSReg
 
 CHECKPOINT_FORMAT = "cleanjepa.wm/v1"
 _KNOWN_FORMATS = {CHECKPOINT_FORMAT}
@@ -115,6 +116,12 @@ def build_world_model(
         intent_actor = IntentActionActor(
             cfg["embed_dim"], cfg["embed_dim"], action_dim, hidden_dim=cfg["intact_hidden"], depth=cfg["intact_depth"]
         )
+    dsreg_head = None
+    if cfg.get("dsreg", False):  # Checkpoints from before DSReg training have no head.
+        dsreg_head = DSReg(
+            cfg["embed_dim"], k=cfg["dsreg_k"], ridge=cfg["dsreg_ridge"], anchors=cfg["dsreg_anchors"],
+            momentum=cfg["dsreg_momentum"],
+        )  # fmt: skip
     return JEPAWorldModel(
         encoder=encoder,
         action_dim=action_dim,
@@ -133,6 +140,7 @@ def build_world_model(
         # Checkpoints from before this flag used SiLU; activations have no parameters to detect it.
         projector_act=cfg.get("projector_act", "silu"),
         intent_actor=intent_actor,
+        dsreg_head=dsreg_head,
     ).to(device)
 
 

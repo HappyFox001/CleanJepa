@@ -6,6 +6,7 @@ Supports composing any combination of:
   - Prediction head: direct | residual
   - Anti-collapse  : sigreg (LeWM) | rdmreg (LpWM) | vicreg | none (frozen targets or ablations),
                      optionally with the SADL bridge on the encoder features (--sadl-weight)
+  - Disentangling  : optional DSReg rotation head trained alongside the encoder (--dsreg)
   - Policy head    : optional INTACT intent-to-action actor (--intact), planned with eval_plan.py --planner direct
   - Experiment infra: AMP (--amp bf16|fp16), --compile, collapse diagnostics, JSONL / W&B logging, --resume
   - Multi-GPU: launch with torchrun; --batch-size is the global batch, split evenly across ranks
@@ -38,6 +39,10 @@ Examples:
   # LeWM with the SADL bridge (weight 0.01 as in the official runs)
   python recipes/train_wm.py --data /path/to/pusht_c1.h5 --preset lewm --sadl-weight 0.01
 
+  # DSReg: LeWM plus the DSReg rotation head, then state recovery with the trained rotation
+  python recipes/train_wm.py --data CleanJepa/toy-square/toy.h5 --preset toy,lewm --dsreg --save-dir runs/toy_dsreg
+  python recipes/eval_latents.py --env toy --ckpt runs/toy_dsreg/epoch_10.pt
+
   # INTACT: LeWM plus the intent-to-action actor, then search-free planning
   python recipes/train_wm.py --data CleanJepa/toy-square/toy.h5 --preset toy,intact --save-dir runs/toy_intact
   python recipes/eval_plan.py --env toy --ckpt runs/toy_intact/epoch_10.pt --planner direct
@@ -48,6 +53,19 @@ Differences from the official SADL code (github.com/zju3dv/SADL, commit 45dc31a)
 recipe trains on windows of history_size + 1 frames, not the official INTACT-based trainer, the
 statistics pool the global batch instead of the official per-task logical groups, and its fused
 or streaming execution paths are not used.
+
+DSReg (`--dsreg`, arXiv:2610.09457) trains a rotation head next to the encoder (`cleanjepa.DSReg`,
+the paper's joint schedule): every step updates the head's running whitening and takes one Adam
+step on its rotation to lower the l1 dependency criterion of the frames (average-pooled to
+`--dsreg-obs-size`) on the whitened, detached embeddings, so the encoder receives no DSReg gradient
+and its training is unchanged. After the last epoch the head is refit post hoc on the frozen encoder
+(`--dsreg-refit` frames, starting from the trained rotation; rank 0 refits and broadcasts the head), and
+it is saved in the checkpoint as `dsreg_head`; `eval_latents.py` scores it. Differences from the paper's joint schedule: the local
+Jacobians of each step use the training batch (its frames as anchors and neighbours), the whitening
+statistics are running averages over training batches, and the head's Adam step uses the paper's
+post-hoc settings (learning rate 1e-2, gradient clipping at 10), and the refit defaults to 1000 steps
+and 4 restarts (the post-hoc fit's 3000 and 12), since its first start is the trained rotation. The official code
+(github.com/kunwuz/dsreg, commit 7e82379) implements only the post-hoc fit.
 
 INTACT (`--intact`, arXiv:2607.26056) adds `local_weight * NLL_local + goal_weight * NLL_goal` of the
 demonstrated actions under the actor (`cleanjepa.models.intact`), stored in the checkpoint as
@@ -68,12 +86,14 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 from torch import nn
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, Dataset, DistributedSampler, RandomSampler
 
 from cleanjepa import (
     SADL,
+    DSReg,
     FrozenDINOv2Encoder,
     IntentActionActor,
     JEPAWorldModel,
@@ -118,7 +138,8 @@ LEGACY_ARGS = {
     "factorized": False, "no_projector": False, "sigreg_quadrature": "hermite", "val_fraction": 0.0, "val_split_seed": 0,
     "projector_act": "silu", "vicreg_std_correction": 0, "sadl_weight": 0.0, "intact": False,
     "intact_local_weight": 0.1, "intact_goal_weight": 0.05, "intact_mode": "goal_displacement", "intact_hidden": 1024,
-    "intact_depth": 3,
+    "intact_depth": 3, "dsreg": False, "dsreg_lr": 1e-2, "dsreg_k": 32, "dsreg_ridge": 1e-3, "dsreg_anchors": 256,
+    "dsreg_obs_size": 16, "dsreg_momentum": 0.99, "dsreg_refit": 512, "dsreg_refit_steps": 1000, "dsreg_refit_restarts": 4,
 }  # fmt: skip
 # Settings that only matter for one regularizer.
 REG_ARGS = {
@@ -200,6 +221,18 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--intact-mode", choices=["goal_displacement", "waypoint"], default="goal_displacement")
     p.add_argument("--intact-hidden", type=int, default=1024, help="Actor MLP width.")
     p.add_argument("--intact-depth", type=int, default=3, help="Actor hidden layers.")
+    # DSReg rotation head
+    p.add_argument("--dsreg", action="store_true", help="Train the DSReg rotation head alongside the encoder (no encoder gradient).")
+    p.add_argument("--dsreg-lr", type=float, default=1e-2, help="Adam learning rate of the rotation head.")
+    p.add_argument("--dsreg-k", type=int, default=32, help="Nearest neighbours per local Jacobian.")
+    p.add_argument("--dsreg-ridge", type=float, default=1e-3, help="Ridge penalty of the local regressions.")
+    p.add_argument("--dsreg-anchors", type=int, default=256, help="Most anchors per batch (0 = every frame).")
+    p.add_argument("--dsreg-obs-size", type=int, default=16, help="Frames are average-pooled to this size as DSReg's observations.")
+    p.add_argument("--dsreg-momentum", type=float, default=0.99, help="Running-average momentum of the head's whitening.")
+    p.add_argument("--dsreg-refit", type=int, default=512, help="Training frames of the final post-hoc refit (0 = no refit).")
+    p.add_argument("--dsreg-refit-steps", type=int, default=1000, help="Adam steps per restart of the refit (post-hoc default: 3000).")
+    p.add_argument("--dsreg-refit-restarts", type=int, default=4,
+                   help="Restarts of the refit, the trained rotation first (post-hoc default: 12).")
     # Optimization & runtime
     p.add_argument("--epochs", type=int, default=10)
     p.add_argument("--batch-size", type=int, default=128)
@@ -237,6 +270,13 @@ def parse_args() -> argparse.Namespace:
         p.error("--sadl-weight needs --reg sigreg, --rep cls, and a projector.")
     if args.intact and args.rep != "cls":
         p.error("--intact needs --rep cls: the actor acts on one latent per frame.")
+    if args.dsreg:
+        if args.rep != "cls":
+            p.error("--dsreg needs --rep cls: the head rotates one latent per frame.")
+        if min(args.dsreg_k, args.dsreg_obs_size, args.dsreg_refit_restarts) < 1 or min(args.dsreg_anchors, args.dsreg_refit, args.dsreg_refit_steps) < 0:
+            p.error("--dsreg-k, --dsreg-obs-size, and --dsreg-refit-restarts must be >= 1; the other --dsreg counts >= 0.")
+        if not 0.0 <= args.dsreg_momentum < 1.0:
+            p.error("--dsreg-momentum must be in [0, 1).")
     return args
 
 
@@ -266,6 +306,32 @@ class WorldModelStep(nn.Module):
                 self.model.intent_actor, self.model.encode_actions, emb, prev, actions[:, :-1], **self.intact
             )
         return feat, emb, pred, intact
+
+
+def dsreg_observations(pixels: torch.Tensor, size: int) -> torch.Tensor:
+    """(B, T, C, H, W) frames -> (B * T, C * size * size) observations for DSReg's Jacobians."""
+    B, T = pixels.shape[:2]
+    pooled = F.adaptive_avg_pool2d(pixels.detach().float().reshape(B * T, *pixels.shape[2:]), size)
+    return pooled.reshape(B * T, -1)
+
+
+@torch.no_grad()
+def dsreg_refit_data(
+    model: JEPAWorldModel, dataset: Dataset, num_frames: int, seed: int, img_size: int, obs_size: int, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Embeddings (M, D) and observations (M, p) of training frames for the final DSReg refit.
+
+    The windows are drawn from `seed`, so a rerun refits on the same frames.
+    """
+    T = dataset[0]["pixels"].shape[0]
+    count = min(len(dataset), -(-num_frames // T))
+    order = torch.randperm(len(dataset), generator=torch.Generator().manual_seed(seed))[:count]
+    pixels = torch.stack([dataset[int(i)]["pixels"] for i in order]).to(device)  # (W, T, C, H, W)
+    if pixels.dtype == torch.uint8:
+        pixels = gpu_normalize_pixels(pixels, img_size=img_size)
+    with eval_mode(model):
+        emb = model.encode_pixels(pixels)  # (W, T, D)
+    return emb.reshape(-1, emb.size(-1))[:num_frames], dsreg_observations(pixels, obs_size)[:num_frames]
 
 
 def make_train_loader(
@@ -447,6 +513,11 @@ def main() -> None:
             if args.intact
             else None
         ),
+        dsreg_head=(
+            DSReg(args.embed_dim, k=args.dsreg_k, ridge=args.dsreg_ridge, anchors=args.dsreg_anchors, momentum=args.dsreg_momentum)
+            if args.dsreg
+            else None
+        ),
     ).to(device)
 
     if args.reg == "sigreg":
@@ -461,8 +532,12 @@ def main() -> None:
             print("[CleanJepa] WARNING: --reg none with trainable targets is expected to collapse (ablation only).")
     sadl_fn = SADL(reg_fn) if args.sadl_weight > 0 else None
 
-    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    # The DSReg head has its own optimizer: it learns from detached embeddings, and AdamW's weight
+    # decay would pull its rotation generator back toward the start.
+    trainable_params = [p for n, p in model.named_parameters() if p.requires_grad and not n.startswith("dsreg_head.")]
     optimizer = make_adamw(trainable_params, lr=args.lr, weight_decay=args.weight_decay, device=device)
+    dsreg_head = model.dsreg_head
+    dsreg_optimizer = torch.optim.Adam(dsreg_head.parameters(), lr=args.dsreg_lr) if dsreg_head is not None else None
     total_steps = args.epochs * len(loader)
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, warmup_cosine(total_steps, max(1, total_steps // 20)))
     scaler = (
@@ -493,6 +568,8 @@ def main() -> None:
             scheduler.load_state_dict(ckpt["scheduler"])
         if "scaler" in ckpt and scaler is not None:
             scaler.load_state_dict(ckpt["scaler"])
+        if dsreg_optimizer is not None:
+            dsreg_optimizer.load_state_dict(ckpt["dsreg_optimizer"])
         start_epoch = int(ckpt.get("epoch", 0)) + 1
         global_step = int(ckpt.get("global_step", (start_epoch - 1) * len(loader)))
         if main_rank:
@@ -510,6 +587,13 @@ def main() -> None:
         else None
     )
     step_module: nn.Module = WorldModelStep(model, args.history_size, intact_cfg)
+    if world_size > 1 and dsreg_head is not None:
+        # The head never takes part in the forward pass, so DDP must not wait for its gradients;
+        # every rank updates it from the same gathered batch, with gradients averaged by hand.
+        DistributedDataParallel._set_params_and_buffers_to_ignore_for_model(
+            step_module, [f"model.dsreg_head.{n}" for n, _ in dsreg_head.named_parameters()]
+            + [f"model.dsreg_head.{n}" for n, _ in dsreg_head.named_buffers()],
+        )  # fmt: skip
     if world_size > 1:
         if device.type == "cuda":
             # Projector BatchNorm statistics over the global batch, as in single-GPU training.
@@ -594,6 +678,19 @@ def main() -> None:
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(trainable_params, args.grad_clip)
                 optimizer.step()
+            if dsreg_head is not None:
+                # One step of the DSReg head on the gathered batch; its loss reaches only the head.
+                dsreg_loss, dsreg_stats = dsreg_head(
+                    all_gather_with_grad(emb.detach()), all_gather_with_grad(dsreg_observations(pixels, args.dsreg_obs_size))
+                )  # fmt: skip
+                dsreg_optimizer.zero_grad(set_to_none=True)
+                dsreg_loss.backward()
+                if world_size > 1:
+                    dist.all_reduce(dsreg_head.raw.grad)
+                    dsreg_head.raw.grad /= world_size
+                torch.nn.utils.clip_grad_norm_(dsreg_head.parameters(), 10.0)
+                dsreg_optimizer.step()
+                reg_stats = {**reg_stats, **dsreg_stats}
             lr_used = scheduler.get_last_lr()[0]  # Read before scheduler.step() moves to the next step's LR.
             scheduler.step()
             global_step += 1
@@ -648,6 +745,27 @@ def main() -> None:
                 wandb_run.log(val_record, step=global_step)
         if main_rank:
             print(f"epoch {epoch:02d} done in {dt:.1f}s{roll_str}")
+        if dsreg_head is not None and epoch == args.epochs and args.dsreg_refit > 0:
+            if main_rank:
+                refit_emb, refit_obs = dsreg_refit_data(
+                    model, dataset, args.dsreg_refit, args.seed, img_size, args.dsreg_obs_size, device
+                )  # fmt: skip
+                info = dsreg_head.refit(
+                    refit_emb, refit_obs, steps=args.dsreg_refit_steps, lr=args.dsreg_lr,
+                    restarts=args.dsreg_refit_restarts, generator=torch.Generator().manual_seed(args.seed + 1),
+                )  # fmt: skip
+            if world_size > 1:
+                # Rank 0 refits once and the others take its head, so every replica saves the same one.
+                for t in (dsreg_head.raw.data, dsreg_head.start, dsreg_head.mean, dsreg_head.cov):
+                    dist.broadcast(t, src=0)
+            if main_rank:
+                print(f"[CleanJepa] DSReg refit on {refit_emb.size(0)} frames: criterion "
+                      f"{info['criterion_before']:.4f} -> {info['criterion_after']:.4f}")  # fmt: skip
+                refit_record = {"epoch": epoch, "step": global_step, **{f"dsreg_refit_{k}": v for k, v in info.items()}}
+                if metrics_path is not None:
+                    append_jsonl(metrics_path, refit_record)
+                if wandb_run is not None:
+                    wandb_run.log(refit_record, step=global_step)
 
         if args.save_dir and main_rank:
             out = Path(args.save_dir)
@@ -655,6 +773,8 @@ def main() -> None:
             extra = {"scheduler": scheduler.state_dict(), "steps_per_epoch": len(loader)}
             if scaler is not None:
                 extra["scaler"] = scaler.state_dict()
+            if dsreg_optimizer is not None:
+                extra["dsreg_optimizer"] = dsreg_optimizer.state_dict()
             # Writes the cleanjepa.wm/v1 payload atomically, so a crash cannot truncate a resume point.
             save_world_model(
                 out / f"epoch_{epoch:02d}.pt", model, vars(args), action_stats, optimizer=optimizer, epoch=epoch,
@@ -665,7 +785,10 @@ def main() -> None:
 
     if world_size > 1:
         # DDP keeps replicas identical; a mismatch here would mean gradients were not synchronized.
-        checksum = torch.stack([p.detach().double().sum() for p in model.parameters()]).sum().reshape(1)
+        tensors = [*model.parameters()]
+        if dsreg_head is not None:  # Its buffers are kept identical by hand, outside DDP.
+            tensors += [dsreg_head.start, dsreg_head.mean, dsreg_head.cov]
+        checksum = torch.stack([t.detach().double().sum() for t in tensors]).sum().reshape(1)
         gathered = [torch.zeros_like(checksum) for _ in range(world_size)]
         dist.all_gather(gathered, checksum)
         if any(not torch.equal(g, gathered[0]) for g in gathered):

@@ -53,6 +53,10 @@ Metrics, on the held-out samples:
   `dsreg/criterion_before`, `dsreg/criterion_after`
                               the l1 criterion at the identity and at the fitted rotation, on the
                               fitting samples.
+  `dsreg_trained/mcc`         only for checkpoints trained with `train_wm.py --dsreg`: MCC of the
+                              coordinates of the trained DSReg head (its running ZCA whitening of all
+                              D dimensions, then its rotation), matching each latent to a distinct
+                              coordinate out of D, as with `--dims 0`.
   `splitjepa/<metric>`, `lejepa/<metric>`
                               SplitJEPA's block recovery (`block_recovery`) after and before its
                               rotation, with the first coordinate(s) as the invariant block:
@@ -298,6 +302,11 @@ def main(argv: list[str] | None = None) -> None:
         "dsreg/criterion_before": info["criterion_before"],
         "dsreg/criterion_after": info["criterion_after"],
     }
+    head = getattr(model, "dsreg_head", None)
+    if head is not None:
+        with torch.no_grad():
+            trained = head.whiten(h_test.to(head.mean.device)) @ head.rotation().T
+        metrics["dsreg_trained/mcc"] = latent_mcc(z_test, trained.cpu())
     for name, rot in (("lejepa", None), ("splitjepa", block_rotation)):
         fit, test = (hw_fit, hw_test) if rot is None else (hw_fit @ rot, hw_test @ rot)
         for k, v in block_recovery(zo_fit, fit, zo_test, test, num_invariant=len(inv)).items():
@@ -308,6 +317,7 @@ def main(argv: list[str] | None = None) -> None:
     )}  # fmt: skip
     config["model"] = {k: cfg.get(k) for k in (
         "arch", "preset", "encoder", "rep", "head", "reg", "embed_dim", "img_size", "patch_size", "epochs", "seed",
+        "dsreg",
     )}  # fmt: skip
     config["train_data"] = cfg.get("data")
     if args.env == "toy":

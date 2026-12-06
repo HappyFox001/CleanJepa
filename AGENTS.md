@@ -11,7 +11,7 @@ CleanJepa is a small PyTorch library of JEPA building blocks plus single-file tr
 ```text
 cleanjepa/            # Library: depends only on torch
   models/             # Encoders (ViT, VideoViT, frozen DINOv2), predictors, JEPAWorldModel, LeWAM
-  regularizers/       # SIGReg, RDMReg, VICReg, EMA target encoder
+  regularizers/       # SIGReg, RDMReg, VICReg, SADL, DSReg rotation head, EMA target encoder
   planners/           # CEM, MPPI, gradient planner, LeWAM planner, MPC policy, build_planner
   data/               # HDF5 trajectory dataset, episode splits, --data resolution (local or Hub)
   worlds/             # Planning worlds behind one interface (toy square, Grid9, swm adapter)

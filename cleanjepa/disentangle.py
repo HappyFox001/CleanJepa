@@ -21,6 +21,8 @@ with no decoder, reconstruction, or labels.
   (full-rank variation), the two blocks are identified up to an orthogonal transformation within
   each; `block_recovery` scores them.
 
+`cleanjepa.DSReg` trains the DSReg rotation alongside the encoder instead (the paper's joint
+schedule, `train_wm.py --dsreg`); it reuses `local_jacobians`, `l1_criterion`, and `fit_rotation`.
 `latent_mcc` and `block_recovery` score recovery against known latents, as the papers do. Samples are rows
 throughout: `h: (n, d)`, `x: (n, p)`, and a rotation `R: (d, d)` maps `h` to `h @ R.T`.
 """
@@ -74,9 +76,14 @@ def whiten(
 
 
 def local_jacobians(
-    h: torch.Tensor, x: torch.Tensor, k: int = 32, ridge: float = 1e-3, chunk_size: int = 256
+    h: torch.Tensor,
+    x: torch.Tensor,
+    k: int = 32,
+    ridge: float = 1e-3,
+    chunk_size: int = 256,
+    anchors: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Local Jacobians `dx/dh`, one per sample, by ridge regression over nearest neighbours.
+    """Local Jacobians `dx/dh` by ridge regression over nearest neighbours.
 
     For each anchor `i`, regress `x_j - x_i` on `h_j - h_i` over the `k` nearest neighbours `j`
     of `h_i` in representation space (the anchor itself excluded). The neighbourhood must hold
@@ -88,9 +95,11 @@ def local_jacobians(
         k: Neighbours per anchor (capped at n - 1).
         ridge: Ridge penalty on the regression coefficients.
         chunk_size: Anchors per batch; bounds the (chunk, n) distance matrix.
+        anchors: Optional (m,) row indices of the anchors; every row by default. Neighbours are
+            searched among all n rows either way.
 
     Returns:
-        (n, p, d) Jacobians `B_i`, with `x_j - x_i ~= B_i (h_j - h_i)`.
+        (m, p, d) Jacobians `B_i` (m = n by default), with `x_j - x_i ~= B_i (h_j - h_i)`.
     """
     if h.ndim != 2 or x.ndim != 2 or h.size(0) != x.size(0):
         raise ValueError(f"Expected h (n, d) and x (n, p), got {tuple(h.shape)} and {tuple(x.shape)}")
@@ -100,16 +109,18 @@ def local_jacobians(
     if k < 1:
         raise ValueError(f"k={k} must be >= 1")
     k = min(k, n - 1)
+    if anchors is None:
+        anchors = torch.arange(n, device=h.device)
+    anchors = anchors.to(h.device)
     eye = torch.eye(d, device=h.device, dtype=h.dtype)
     out = []
-    for start in range(0, n, chunk_size):
-        stop = min(start + chunk_size, n)
-        dist = torch.cdist(h[start:stop], h)  # (c, n)
-        rows = torch.arange(stop - start, device=h.device)
-        dist[rows, start + rows] = math.inf  # Exclude the anchor; duplicates of it stay eligible.
+    for chunk in anchors.split(chunk_size):
+        dist = torch.cdist(h[chunk], h)  # (c, n)
+        rows = torch.arange(chunk.numel(), device=h.device)
+        dist[rows, chunk] = math.inf  # Exclude the anchor; duplicates of it stay eligible.
         idx = dist.topk(k, dim=1, largest=False).indices  # (c, k)
-        dh = h[idx] - h[start:stop, None]  # (c, k, d)
-        dx = x[idx] - x[start:stop, None]  # (c, k, p)
+        dh = h[idx] - h[chunk, None]  # (c, k, d)
+        dx = x[idx] - x[chunk, None]  # (c, k, p)
         gram = dh.transpose(1, 2) @ dh + ridge * eye  # (c, d, d)
         coef = torch.linalg.solve(gram, dh.transpose(1, 2) @ dx)  # (c, d, p)
         out.append(coef.transpose(1, 2))  # (c, p, d)
@@ -203,7 +214,8 @@ def fit_rotation(
     opt = torch.optim.Adam([raw], lr=lr)
     for _ in range(steps):
         rotation = torch.linalg.matrix_exp(raw - raw.transpose(1, 2)) @ start
-        loss = l1_criterion(jac, rotation)  # (r,)
+        # One restart at a time: the batched (r, n, p, d) product would multiply peak memory by r.
+        loss = torch.stack([l1_criterion(jac, rotation[i]) for i in range(restarts)])  # (r,)
         opt.zero_grad(set_to_none=False)
         # Restarts do not interact, so the gradient of the sum is each restart's own gradient.
         loss.sum().backward()
@@ -216,7 +228,7 @@ def fit_rotation(
 
     with torch.no_grad():
         rotation = torch.linalg.matrix_exp(raw - raw.transpose(1, 2)) @ start
-        scores = l1_criterion(jac, rotation)
+        scores = torch.stack([l1_criterion(jac, rotation[i]) for i in range(restarts)])
         scores = torch.where(torch.isfinite(scores), scores, math.inf)
         best = int(scores.argmin())
         if scores[best].item() < before:

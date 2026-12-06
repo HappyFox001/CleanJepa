@@ -11,7 +11,7 @@ import torch
 from helpers import _exact_epps_pulley, _tiny_encoder
 from torch import nn
 
-from cleanjepa import EMAEncoder, RDMReg, SIGReg, VICReg
+from cleanjepa import DSReg, EMAEncoder, RDMReg, SIGReg, VICReg
 
 
 def test_rdmreg_vicreg_and_ema():
@@ -447,3 +447,114 @@ def test_capacities_are_scale_and_rotation_invariant():
     # A constant feature has no centered energy and no capacity; an isotropic one is near the maximum.
     assert excitation_capacity(torch.ones(256, 8)).item() == 0.0
     assert excitation_capacity(torch.randn(4096, 8, generator=g)).item() > 0.98
+
+
+# DSReg rotation head (cleanjepa.DSReg). In the linear world h = Q z, x = A z with unit Gaussian z
+# the whitening is close to the identity, so the head's coordinates whiten(h) @ R^T are z mixed by
+# T = Q^T W R^T, which DSReg drives to a signed permutation when A's footprints are distinct.
+
+_FOOTPRINTS = torch.tensor([
+    [1.0, 0.0, 0.0], [0.7, 0.0, 0.0], [-0.5, 1.2, 0.0],
+    [0.0, 0.8, 0.6], [0.0, 0.0, -1.1], [0.0, 0.0, 0.9],
+])  # fmt: skip
+
+
+def _dsreg_batches(steps, n=256, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    Q = torch.linalg.qr(torch.randn(3, 3, generator=g))[0]
+    for _ in range(steps):
+        z = torch.randn(n, 3, generator=g)
+        yield z, z @ Q.T, z @ _FOOTPRINTS.T, Q
+
+
+def test_dsreg_head_learns_a_signed_permutation_without_touching_the_encoder():
+    head = DSReg(3, k=16, anchors=0)
+    opt = torch.optim.Adam(head.parameters(), lr=1e-2)
+    batches = list(_dsreg_batches(400))
+    Q = batches[0][3]
+    for _, h, x, _ in batches:
+        emb = h.clone().requires_grad_(True)  # Stands in for the encoder's output.
+        loss, stats = head(emb, x)
+        opt.zero_grad()
+        loss.backward()
+        assert emb.grad is None  # Detached: the encoder receives no DSReg gradient.
+        opt.step()
+    assert stats["dsreg_criterion"] < stats["dsreg_identity"]
+    with torch.no_grad():
+        T = (Q.T @ head.whitening() @ head.rotation().T).abs()
+    assert torch.equal(T.argmax(0).sort().values, torch.arange(3))
+    assert (T.max(dim=1).values > 0.97).all() and (T.sum(dim=1) - T.max(dim=1).values < 0.15).all()
+
+
+def test_dsreg_running_whitening():
+    head = DSReg(2, momentum=0.75)
+    a, b = torch.randn(50, 2) * torch.tensor([2.0, 0.5]) + 3.0, torch.randn(50, 2)
+    head.update_whitening(a)  # The first batch sets the statistics.
+    assert torch.allclose(head.mean, a.mean(0)) and torch.allclose(head.cov, torch.cov(a.T), atol=1e-5)
+    head.update_whitening(b)
+    assert torch.allclose(head.mean, 0.75 * a.mean(0) + 0.25 * b.mean(0), atol=1e-6)
+    assert torch.allclose(head.cov, 0.75 * torch.cov(a.T) + 0.25 * torch.cov(b.T), atol=1e-5)
+    W = head.whitening()
+    assert torch.allclose(W @ head.cov @ W, torch.eye(2), atol=1e-4) and torch.allclose(W, W.T, atol=1e-6)
+    # Eval mode leaves the statistics alone.
+    head.eval()
+    head(torch.randn(20, 2), torch.randn(20, 3))
+    assert int(head.num_updates) == 2
+
+
+def test_dsreg_refit_starts_from_the_trained_rotation():
+    z, h, x, _ = next(_dsreg_batches(1, n=400, seed=1))
+    head = DSReg(3, k=16)
+    head.update_whitening(h)
+    # A trained rotation that is already the optimum is kept (the refit's first start).
+    from cleanjepa import fit_rotation, latent_mcc, local_jacobians
+
+    jac = local_jacobians(head.whiten(h), x, k=16)
+    best, _ = fit_rotation(jac, steps=600, restarts=4, generator=torch.Generator().manual_seed(0))
+    with torch.no_grad():
+        head.start.copy_(best)
+    info = head.refit(h, x, steps=1, lr=1e-12, restarts=1)
+    assert info["criterion_after"] == info["criterion_before"]
+    assert torch.allclose(head.rotation(), best, atol=1e-6) and torch.equal(head.raw, torch.zeros(3, 3))
+    # From the identity, the refit reaches the signed permutation.
+    with torch.no_grad():
+        head.start.copy_(torch.eye(3))
+    info = head.refit(h, x, steps=600, restarts=4, generator=torch.Generator().manual_seed(0))
+    assert info["criterion_after"] < info["criterion_before"]
+    with torch.no_grad():
+        coords = head.whiten(h) @ head.rotation().T
+    assert latent_mcc(z, coords) > 0.99 and latent_mcc(z, head.whiten(h)) < 0.95
+    # From a trained rotation that is not the identity (nonzero A and R_0), the refit composes its
+    # result with that rotation and still recovers the latents.
+    g = torch.Generator().manual_seed(3)
+    with torch.no_grad():
+        head.start.copy_(torch.linalg.qr(torch.randn(3, 3, generator=g))[0])
+        head.raw.normal_(generator=g)
+    trained = head.rotation().detach().clone()
+    info = head.refit(h, x, steps=600, restarts=4, generator=torch.Generator().manual_seed(0))
+    assert info["criterion_before"] == pytest.approx(l1_criterion_of(head, h, x, trained), rel=1e-5)
+    with torch.no_grad():
+        assert latent_mcc(z, head.whiten(h) @ head.rotation().T) > 0.99
+
+
+def l1_criterion_of(head, h, x, rotation):
+    from cleanjepa import l1_criterion, local_jacobians
+
+    with torch.no_grad():
+        return l1_criterion(local_jacobians(head.whiten(h), x, k=head.k, ridge=head.ridge), rotation).item()
+
+
+def test_dsreg_uses_evenly_spaced_anchors():
+    from cleanjepa import l1_criterion, local_jacobians
+
+    g = torch.Generator().manual_seed(0)
+    h, x = torch.randn(64, 3, generator=g), torch.randn(64, 5, generator=g)
+    head = DSReg(3, k=8, anchors=8).eval()
+    head.update_whitening(h)
+    loss, _ = head(h, x)
+    rows = torch.linspace(0, 63, 8).round().long()
+    expected = l1_criterion(local_jacobians(head.whiten(h), x, k=8, ridge=head.ridge, anchors=rows), head.rotation())
+    assert torch.allclose(loss, expected, atol=1e-6)
+    full = DSReg(3, k=8, anchors=0).eval()
+    full.update_whitening(h)
+    assert not torch.allclose(full(h, x)[0], loss)  # anchors=0 uses every row.

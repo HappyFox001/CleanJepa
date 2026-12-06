@@ -610,3 +610,11 @@ def test_split_jepa_matches_the_official_functions():
                              _official_apply_head(h_test, mean_ref, W_ref, rot_ref), 2)
     for key, value in ref.items():
         assert ours[key] == pytest.approx(value, abs=1e-3), key
+
+
+def test_local_jacobians_at_chosen_anchors_match_the_full_estimate():
+    g = torch.Generator().manual_seed(0)
+    h, x = torch.randn(80, 3, generator=g), torch.randn(80, 5, generator=g)
+    anchors = torch.tensor([3, 41, 0, 79])
+    full = local_jacobians(h, x, k=10)
+    assert torch.allclose(local_jacobians(h, x, k=10, anchors=anchors, chunk_size=3), full[anchors], atol=1e-6)

@@ -275,13 +275,19 @@ def test_dino_wm_commands_keep_raw_patches(monkeypatch):
 
 
 
+DSREG_FAST = ["--dsreg", "--dsreg-k", "8", "--dsreg-refit", "64", "--dsreg-refit-steps", "20", "--dsreg-refit-restarts", "2"]
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="uses torchrun with the gloo backend")
-def test_train_wm_ddp_two_cpu_ranks(tmp_path):
+@pytest.mark.parametrize("extra", [[], DSREG_FAST], ids=["lewm", "dsreg"])
+def test_train_wm_ddp_two_cpu_ranks(tmp_path, extra):
+    # With --dsreg the parameter check below also covers the rotation head, which every rank updates
+    # outside DDP from the same gathered batch.
     root = Path(__file__).resolve().parents[1]
     env = {**os.environ, "PYTHONPATH": str(root), "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1"}
     cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc_per_node=2",
            str(root / "recipes" / "train_wm.py"), *_toy_args(tmp_path), *TINY_TRAIN_ARGS, "--batch-size", "16",
-           "--epochs", "2", "--save-dir", str(tmp_path)]  # fmt: skip
+           "--epochs", "2", "--save-dir", str(tmp_path), *extra]  # fmt: skip
     result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600)
     assert result.returncode == 0, result.stderr[-3000:]
     assert "parameters identical on all 2 ranks" in result.stdout
@@ -601,3 +607,63 @@ def test_train_wm_intact_resumes_exactly_and_refuses_patches(monkeypatch, tmp_pa
         _train(monkeypatch, train_wm, *args, "--intact-goal-weight", "0.2", *resume)
     with pytest.raises(SystemExit):
         _train(monkeypatch, train_wm, *_toy_args(tmp_path), "--intact", "--rep", "patches")
+
+
+def test_train_wm_dsreg_leaves_world_model_training_unchanged_and_resumes_exactly(monkeypatch, tmp_path):
+    train_wm = _load_recipe("train_wm")
+    rows = _step_rows(monkeypatch, tmp_path / "dsreg", "--epochs", "2", *DSREG_FAST, train_wm=train_wm)
+    assert all(row["dsreg_criterion"] > 0 and row["dsreg_identity"] > 0 for row in rows)
+    records = [json.loads(line) for line in (tmp_path / "dsreg" / "metrics.jsonl").read_text().splitlines()]
+    refit = [r for r in records if "dsreg_refit_criterion_after" in r]
+    assert len(refit) == 1 and refit[0]["dsreg_refit_criterion_after"] <= refit[0]["dsreg_refit_criterion_before"]
+    ckpt = torch.load(tmp_path / "dsreg" / "epoch_02.pt", map_location="cpu")
+    assert ckpt["args"]["dsreg"] and "dsreg_optimizer" in ckpt
+    head = {k: v for k, v in ckpt["model"].items() if k.startswith("dsreg_head.")}
+    assert set(head) == {f"dsreg_head.{k}" for k in ("raw", "start", "mean", "cov", "num_updates")}
+    assert int(head["dsreg_head.num_updates"]) == 16  # One whitening update per training step.
+    R = head["dsreg_head.start"]  # The refit folds the trained rotation into R_0 and resets A.
+    assert torch.allclose(R @ R.T, torch.eye(R.size(0)), atol=1e-4) and torch.equal(head["dsreg_head.raw"], torch.zeros_like(R))
+
+    # The head learns from detached embeddings and draws no random numbers, so the world model
+    # trains exactly as without it.
+    _step_rows(monkeypatch, tmp_path / "plain", "--epochs", "2", train_wm=train_wm)
+    plain = torch.load(tmp_path / "plain" / "epoch_02.pt", map_location="cpu")["model"]
+    assert set(plain) == {k for k in ckpt["model"] if not k.startswith("dsreg_head.")}
+    assert all(torch.equal(plain[k], ckpt["model"][k]) for k in plain)
+
+    # The checkpoint loads with its head, and resuming reproduces the head and the model exactly.
+    model, _, _ = load_world_model(str(tmp_path / "dsreg" / "epoch_02.pt"))
+    assert torch.allclose(model.dsreg_head.rotation(), R, atol=1e-6)
+    args = [*_toy_args(tmp_path / "dsreg"), *LOGIC_ARGS, "--epochs", "2", *DSREG_FAST]
+    resume = ["--resume", str(tmp_path / "dsreg" / "epoch_01.pt")]
+    _train(monkeypatch, train_wm, *args, *resume, "--save-dir", str(tmp_path / "resumed"))
+    again = torch.load(tmp_path / "resumed" / "epoch_02.pt", map_location="cpu")["model"]
+    assert all(torch.equal(ckpt["model"][k], again[k]) for k in ckpt["model"])
+    with pytest.raises(SystemExit, match="mismatch.*dsreg_lr"):
+        _train(monkeypatch, train_wm, *args, "--dsreg-lr", "0.1", *resume)
+
+
+def test_train_wm_dsreg_needs_cls_and_old_checkpoints_resume_without_it(monkeypatch, tmp_path):
+    train_wm = _load_recipe("train_wm")
+    for extra in (["--rep", "patches"], ["--dsreg-k", "0"], ["--dsreg-momentum", "1.0"]):
+        with pytest.raises(SystemExit):
+            _train(monkeypatch, train_wm, *_toy_args(tmp_path), "--dsreg", *extra)
+    _train(monkeypatch, train_wm, *_toy_args(tmp_path), "--epochs", "2", "--save-dir", str(tmp_path / "old"))
+    path = tmp_path / "old" / "epoch_01.pt"
+    ckpt = torch.load(path, map_location="cpu")
+    for key in [k for k in ckpt["args"] if k.startswith("dsreg")]:
+        del ckpt["args"][key]
+    torch.save(ckpt, path)
+    _train(monkeypatch, train_wm, *_toy_args(tmp_path), "--epochs", "2", "--resume", str(path), "--save-dir", str(tmp_path / "new"))
+    model, _, _ = load_world_model(str(path))
+    assert model.dsreg_head is None
+
+
+def test_dsreg_observations_average_pool_each_frame():
+    train_wm = _load_recipe("train_wm")
+    pixels = torch.arange(2 * 3 * 3 * 4 * 4, dtype=torch.float32).reshape(2, 3, 3, 4, 4)
+    obs = train_wm.dsreg_observations(pixels, 2)  # (B * T, C * 2 * 2)
+    assert obs.shape == (6, 12)
+    frame = pixels[1, 2]  # Row 5 of the flattened batch.
+    expected = frame.reshape(3, 2, 2, 2, 2).mean(dim=(2, 4)).reshape(-1)
+    assert torch.equal(obs[5], expected)

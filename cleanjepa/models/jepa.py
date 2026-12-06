@@ -35,6 +35,9 @@ class JEPAWorldModel(nn.Module):
         projector_act: Hidden activation of the projector and direct head MLPs ("gelu" as in LeWM).
         intent_actor: Optional INTACT actor (`IntentActionActor`) trained with the world model; it
             maps a latent state and a latent intent to an action, and `DirectPlanner` uses it.
+        dsreg_head: Optional DSReg rotation head (`cleanjepa.DSReg`) trained alongside the world
+            model on detached embeddings. It is stored with the model but never used by encode,
+            predict, or the planners.
     """
 
     def __init__(
@@ -57,6 +60,7 @@ class JEPAWorldModel(nn.Module):
         use_projector: bool = True,
         projector_act: str = "gelu",
         intent_actor: nn.Module | None = None,
+        dsreg_head: nn.Module | None = None,
     ):
         super().__init__()
         if representation not in ("cls", "patches"):
@@ -88,6 +92,7 @@ class JEPAWorldModel(nn.Module):
         )
         self.action_encoder = ActionEmbedder(action_dim, embed_dim)
         self.intent_actor = intent_actor
+        self.dsreg_head = dsreg_head
 
         if representation == "cls":
             self.predictor: nn.Module = ARPredictor(
