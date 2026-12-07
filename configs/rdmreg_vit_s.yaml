@@ -1,0 +1,70 @@
+# Rectified LpJEPA ViT-S/16 preset (multi-view prediction + RDMReg sparse non-negative latents, no EMA)
+# Run: python recipes/pretrain_image.py --config configs/rdmreg_vit_s.yaml --data.path /path/to/imagenet
+encoder:
+  name: vit
+  img_size: 224
+  patch_size: 16
+  embed_dim: 384
+  depth: 12
+  heads: 6
+  extra:
+    use_cls_token: true
+
+predictor:
+  name: masked
+  embed_dim: 384
+  pred_dim: 192
+  depth: 4
+  heads: 6
+  num_tokens: 196
+  mlp_dim: 2048
+
+masking:
+  name: multiview
+  num_global_views: 2
+  num_local_views: 6
+  extra:
+    global_scale: [0.4, 1.0]
+    local_scale: [0.05, 0.4]
+    hflip_prob: 0.5
+    color_jitter: 0.4
+
+objective:
+  name: rdmreg
+  weight: 0.5
+  p: 1.0
+  mu: 0.0
+  num_proj: 2048
+  extra:
+    use_projector: true
+    proj_dim: 192
+    proj_hidden_dim: 2048
+
+optim:
+  optimizer: adamw
+  lr: 5.0e-4
+  min_lr: 1.0e-6
+  weight_decay: 0.05
+  weight_decay_end: 0.05
+  warmup_epochs: 10
+  betas: [0.9, 0.95]
+  grad_clip: 1.0
+  schedule: cosine
+
+data:
+  source: imagefolder
+  batch_size: 128
+  num_workers: 8
+  split: train
+
+system:
+  amp: bf16
+  compile: false
+  seed: 0
+  device: auto
+
+epochs: 100
+save_dir: runs/rdmreg_vit_s
+log_every: 50
+eval_every: 1
+keep_last: 0

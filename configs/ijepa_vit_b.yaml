@@ -1,4 +1,5 @@
 # I-JEPA ViT-B/16 preset (Assran et al., 2023)
+# Run: python recipes/pretrain_image.py --config configs/ijepa_vit_b.yaml --data.path /path/to/imagenet
 encoder:
   name: vit
   img_size: 224
@@ -6,6 +7,10 @@ encoder:
   embed_dim: 768
   depth: 12
   heads: 12
+  extra:
+    use_cls_token: false
+    pos_embed_type: sincos
+    norm_eps: 1.0e-6
 
 predictor:
   name: masked
@@ -16,6 +21,10 @@ predictor:
   num_tokens: 196
   num_mask_tokens: 1
   zero_init_mask_tokens: false
+  extra:
+    pos_embed_type: sincos
+    norm_eps: 1.0e-6
+    independent_targets: true
 
 masking:
   name: multiblock_2d
@@ -27,6 +36,7 @@ masking:
 
 objective:
   name: ema
+  weight: 1.0
   ema_start: 0.996
   ema_end: 1.0
 
@@ -38,17 +48,23 @@ optim:
   weight_decay_end: 0.4
   warmup_epochs: 40
   betas: [0.9, 0.95]
+  grad_clip: 1.0
   schedule: cosine
 
 data:
   source: imagefolder
   batch_size: 128
   num_workers: 8
+  split: train
 
 system:
   amp: bf16
   compile: false
   seed: 0
+  device: auto
 
 epochs: 300
 save_dir: runs/ijepa_vit_b
+log_every: 50
+eval_every: 1
+keep_last: 0

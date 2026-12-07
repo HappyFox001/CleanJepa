@@ -1,0 +1,896 @@
+"""Unified Image JEPA pretraining recipe (I-JEPA, LeJEPA / SIGReg, LpJEPA / RDMReg, VICReg).
+
+Composes orthogonal CleanJepa primitives from registries (`build_encoder`, `build_predictor`,
+`build_masker`, `build_objective`, `build_image_dataset`) using typed `TrainConfig` YAML presets and
+dotted CLI overrides (`parse_config_cli`), around a flat, explicit PyTorch training loop:
+
+  1. **Masked prediction + EMA** (`masking.name=multiblock_2d`, `objective.name=ema`):
+     I-JEPA (Assran et al., 2023). Samples a context block and K disjoint target blocks via
+     `MultiBlock2DMasker`, encodes visible context patches with the online encoder, predicts target
+     patch embeddings via `MaskedPredictor` (either jointly or per-block via `independent_targets`),
+     regresses against layer-normalized `EMAEncoder` patch features with smooth-L1 loss, and updates
+     the target encoder with a linear momentum schedule alongside cosine LR and cosine weight decay.
+
+  2. **Multi-view predictive + Anti-Collapse** (`masking.name=multiview`,
+     `objective.name=sigreg|rdmreg|vicreg`):
+     LeJEPA (Balestriero & LeCun, 2025), Rectified LpJEPA (`RDMReg`), and `VICReg` (Bardes et al.,
+     2022). Generates global and local crops via `MultiViewGenerator`, encodes all views with the
+     online encoder and `MLPProjector` (with `rep_relu` non-negative outputs for `RDMReg`),
+     minimizes MSE from every view embedding to the mean of the global views with NO EMA encoder
+     and NO stop-gradient, and prevents collapse via `SIGReg`, `RDMReg`, or `VICReg`.
+
+Differences from the official code:
+  - **I-JEPA** (`facebookresearch/ijepa`):
+    * Official architecture parity options (`use_cls_token=false`, fixed 2D `pos_embed_type=sincos`,
+      `norm_eps=1e-6`, and per-block `independent_targets=true`) are enabled in
+      `configs/ijepa_vit_b.yaml`.
+    * `MultiBlock2DMasker` allows blocks to touch the bottom and right grid edges (the official
+      `randint(0, grid - h)` excludes the last row and column) and trims context masks to a fixed
+      length per batch with a deterministic subset for `torch.compile` shape stability.
+    * Linear LR warmup starts from `lr / warmup_steps` (official starts from `0.2 * lr`).
+    * Runs single-device (CPU/CUDA/MPS) without mandatory multi-node DDP launcher plumbing.
+  - **LeJEPA** (`galilai-group/lejepa`, Balestriero & LeCun, 2025):
+    * Multi-view crops and color jitter run on-device in pure PyTorch (`MultiViewGenerator` via
+      `F.grid_sample`), with `local_size` defaulting to `global_size` so fixed-`pos_embed` ViTs
+      encode all views in one batched forward pass (official uses CPU torchvision transforms and
+      smaller local crop resolutions with interpolated `pos_embed`).
+    * Uses CleanJepa's 2-layer `MLPProjector` (`Linear -> BatchNorm1d -> GELU -> Linear`, plus
+      `rep_relu` for `RDMReg`) on the encoder representation; downstream probing evaluates the
+      encoder backbone.
+    * Total loss is `pred_loss + objective.weight * reg_loss` (official uses
+      `(1 - lambda) * pred_loss + lambda * reg_loss`, equivalent up to a constant `(1 - lambda)`
+      scale factor when `weight = lambda / (1 - lambda)`).
+    * Regularizer statistics are computed on the local batch (single-process loop).
+
+Examples:
+  # I-JEPA ViT-B/16 on an ImageFolder dataset
+  python recipes/pretrain_image.py --config configs/ijepa_vit_b.yaml --data.path /path/to/imagenet
+
+  # LeJEPA ViT-S/16 (SIGReg, no EMA) on an ImageFolder dataset
+  python recipes/pretrain_image.py --config configs/lejepa_vit_s.yaml --data.path /path/to/imagenet
+
+  # Rectified LpJEPA ViT-S/16 (RDMReg, no EMA) on an ImageFolder dataset
+  python recipes/pretrain_image.py --config configs/rdmreg_vit_s.yaml --data.path /path/to/imagenet
+
+  # Fast CPU smoke run on built-in synthetic images
+  python recipes/pretrain_image.py --config configs/lejepa_vit_s.yaml \\
+      --data.source synthetic --data.batch_size 8 --data.num_workers 0 \\
+      --encoder.img_size 32 --encoder.patch_size 8 --encoder.embed_dim 32 \\
+      --encoder.depth 1 --encoder.heads 4 --predictor.pred_dim 32 --predictor.mlp_dim 64 \\
+      --objective.num_proj 64 --system.amp none --epochs 2 --save_dir runs/smoke_lejepa
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import time
+from collections.abc import Sequence
+from contextlib import ExitStack
+from pathlib import Path
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+from torch.utils.data import DataLoader, Dataset, IterableDataset, RandomSampler, Subset
+
+from cleanjepa import (
+    EMAEncoder,
+    MLPProjector,
+    build_encoder,
+    build_objective,
+    build_predictor,
+    enable_fast_math,
+    eval_mode,
+    file_fingerprint,
+    gpu_normalize_pixels,
+    import_encoder_modules,
+    latent_diagnostics,
+    make_adamw,
+    maybe_compile,
+    pick_device,
+    run_metadata,
+    synchronize,
+)
+from cleanjepa.configs import (
+    OptimConfig,
+    TrainConfig,
+    config_mismatches,
+    parse_config_cli,
+    save_config,
+    to_dict,
+)
+from cleanjepa.data import build_image_dataset
+from cleanjepa.masking import build_masker
+from cleanjepa.training import (
+    append_jsonl,
+    prepare_save_dir,
+    prune_epoch_checkpoints,
+    resolve_amp,
+    seed_epoch,
+)
+
+CHECKPOINT_FORMAT = "cleanjepa.pretrain_image/v1"
+
+# Dotted config keys that do not change the experiment semantics across resume.
+RESUME_FREE_KEYS = {
+    "resume",
+    "save_dir",
+    "log_every",
+    "eval_every",
+    "keep_last",
+    "data.path",
+    "data.num_workers",
+    "system.compile",
+    "system.device",
+}
+
+MAX_VAL_BATCHES = 20
+
+
+def resolve_config(cfg: TrainConfig) -> TrainConfig:
+    """Validate and resolve derived defaults on `cfg` before training or resume checking.
+
+    Resolving defaults up front ensures checkpoints always record the exact architecture and
+    objective hyperparameters used during training.
+    """
+    if cfg.epochs < 1:
+        raise ValueError(f"epochs must be >= 1, got {cfg.epochs}")
+    if cfg.data.batch_size < 1:
+        raise ValueError(f"data.batch_size must be >= 1, got {cfg.data.batch_size}")
+    if cfg.optim.lr <= 0:
+        raise ValueError(f"optim.lr must be > 0, got {cfg.optim.lr}")
+    if cfg.optim.optimizer != "adamw":
+        raise ValueError(f"Unsupported optimizer {cfg.optim.optimizer!r}; expected 'adamw'.")
+    if cfg.optim.schedule not in ("cosine", "constant"):
+        raise ValueError(
+            f"Unsupported schedule {cfg.optim.schedule!r}; expected 'cosine' or 'constant'."
+        )
+    if cfg.masking.name not in ("multiblock_2d", "multiview"):
+        raise ValueError(
+            f"pretrain_image.py supports masking.name in ('multiblock_2d', 'multiview'), "
+            f"got {cfg.masking.name!r}."
+        )
+
+    if cfg.masking.name == "multiblock_2d":
+        if cfg.encoder.name == "vit":
+            cfg.encoder.extra.setdefault("use_cls_token", False)
+            if cfg.encoder.img_size % cfg.encoder.patch_size != 0:
+                raise ValueError(
+                    f"encoder.img_size ({cfg.encoder.img_size}) must be divisible by "
+                    f"encoder.patch_size ({cfg.encoder.patch_size})."
+                )
+            num_patches = (cfg.encoder.img_size // cfg.encoder.patch_size) ** 2
+            if cfg.predictor.name == "masked":
+                cfg.predictor.num_tokens = num_patches
+        cfg.predictor.embed_dim = cfg.encoder.embed_dim
+        cfg.predictor.extra.setdefault("independent_targets", False)
+    else:
+        if cfg.objective.name == "ema":
+            raise ValueError(
+                "Multi-view mode (LeJEPA) uses anti-collapse regularizers ('sigreg', 'rdmreg', "
+                "'vicreg') with NO EMA target encoder; got objective.name='ema'."
+            )
+        if cfg.encoder.name == "vit":
+            cfg.encoder.extra.setdefault("use_cls_token", True)
+        use_projector = bool(cfg.objective.extra.get("use_projector", True))
+        if cfg.objective.name == "rdmreg" and not use_projector:
+            raise ValueError(
+                "objective.name='rdmreg' requires objective.extra.use_projector=true to produce "
+                "non-negative embeddings via rep_relu."
+            )
+        default_proj_dim = cfg.predictor.pred_dim or cfg.encoder.embed_dim
+        proj_dim = int(cfg.objective.extra.get("proj_dim", default_proj_dim))
+        proj_hidden = int(cfg.objective.extra.get("proj_hidden_dim", cfg.predictor.mlp_dim))
+        cfg.objective.extra["use_projector"] = use_projector
+        cfg.objective.extra["proj_dim"] = proj_dim
+        cfg.objective.extra["proj_hidden_dim"] = proj_hidden
+
+    return cfg
+
+
+def compute_lr(step: int, total_steps: int, optim: OptimConfig, steps_per_epoch: int) -> float:
+    """Compute the learning rate for 0-based update `step` of `total_steps`.
+
+    Linear warmup over `optim.warmup_epochs * steps_per_epoch` steps followed by cosine decay to
+    `optim.min_lr` (or constant `optim.lr` when `optim.schedule == "constant"`).
+    """
+    warmup_steps = max(0, optim.warmup_epochs * steps_per_epoch)
+    if warmup_steps > 0 and step < warmup_steps:
+        return optim.lr * (step + 1) / warmup_steps
+    if optim.schedule == "constant":
+        return optim.lr
+    decay_steps = max(1, total_steps - warmup_steps)
+    progress = min(max((step - warmup_steps) / decay_steps, 0.0), 1.0)
+    return optim.min_lr + 0.5 * (optim.lr - optim.min_lr) * (1.0 + math.cos(math.pi * progress))
+
+
+def compute_wd(step: int, total_steps: int, optim: OptimConfig) -> float:
+    """Compute cosine-scheduled weight decay from `weight_decay` to `weight_decay_end`."""
+    if optim.weight_decay == optim.weight_decay_end:
+        return optim.weight_decay
+    progress = min(max((step + 1) / max(1, total_steps), 0.0), 1.0)
+    return optim.weight_decay_end + 0.5 * (optim.weight_decay - optim.weight_decay_end) * (
+        1.0 + math.cos(math.pi * progress)
+    )
+
+
+def compute_dataset_fingerprint(cfg: TrainConfig, dataset: Dataset[Any]) -> dict[str, object]:
+    """Build a lightweight, deterministic fingerprint for provenance tracking."""
+    num_samples = len(dataset) if not isinstance(dataset, IterableDataset) else None
+    if cfg.data.path:
+        path = Path(cfg.data.path)
+        if path.is_file():
+            return {**file_fingerprint(path), "num_samples": num_samples}
+        if path.is_dir():
+            entries = sorted(p for p in path.rglob("*") if p.is_file())
+            digest = hashlib.sha256(str(len(entries)).encode())
+            for entry in entries[:4096]:
+                rel = entry.relative_to(path).as_posix()
+                digest.update(f"{rel}:{entry.stat().st_size}\n".encode())
+            return {
+                "dir_files": len(entries),
+                "dir_sha256": digest.hexdigest(),
+                "num_samples": num_samples,
+            }
+    return {
+        "source": cfg.data.source,
+        "split": cfg.data.split,
+        "num_samples": num_samples,
+    }
+
+
+def make_datasets(cfg: TrainConfig) -> tuple[Dataset[Any], Dataset[Any] | None]:
+    """Build training and optional held-out validation image datasets via `build_image_dataset`."""
+    train_ds = build_image_dataset(cfg.data, img_size=cfg.encoder.img_size)
+    if cfg.eval_every <= 0 or isinstance(train_ds, IterableDataset):
+        return train_ds, None
+
+    if cfg.data.source == "imagefolder" and cfg.data.path and cfg.data.split != "val":
+        val_dir = Path(cfg.data.path) / "val"
+        if val_dir.is_dir():
+            val_ds = build_image_dataset(cfg.data, split="val", img_size=cfg.encoder.img_size)
+            if len(val_ds) > 0:
+                return train_ds, val_ds
+
+    total = len(train_ds)
+    if total >= cfg.data.batch_size + 2:
+        val_count = min(max(2, int(total * 0.1)), total - cfg.data.batch_size)
+        perm = torch.randperm(total, generator=torch.Generator().manual_seed(0)).tolist()
+        val_indices = perm[:val_count]
+        train_indices = perm[val_count:]
+        return Subset(train_ds, train_indices), Subset(train_ds, val_indices)
+
+    return train_ds, None
+
+
+def extract_images(batch: Any) -> torch.Tensor:
+    """Unpack `(images, labels)` or a raw image tensor into `(B, C, H, W)` layout."""
+    images = batch[0] if isinstance(batch, (tuple, list)) else batch
+    if not isinstance(images, torch.Tensor):
+        raise TypeError(f"Expected image Tensor batch, got {type(images).__name__}")
+    if images.ndim == 4 and images.shape[-1] in (1, 3) and images.shape[1] not in (1, 3):
+        images = images.permute(0, 3, 1, 2).contiguous()
+    return images
+
+
+def call_regularizer(reg_fn: nn.Module, emb: torch.Tensor) -> tuple[torch.Tensor, dict[str, float]]:
+    """Invoke a regularizer returning either a scalar Tensor or `(loss, stats_dict)`."""
+    out = reg_fn(emb)
+    if isinstance(out, tuple):
+        loss, raw_stats = out
+        stats = {k: float(v.detach().item()) for k, v in raw_stats.items()}
+        return loss, stats
+    return out, {}
+
+
+def encode_multiview(
+    enc_run: nn.Module,
+    proj_run: nn.Module,
+    global_views: list[torch.Tensor],
+    local_views: list[torch.Tensor],
+    img_size: int,
+    use_cls: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Normalize, encode, and project multi-view batches into `(B, V, D_enc)` and `(B, V, D_proj)`.
+
+    Args:
+        enc_run: Online encoder (possibly compiled).
+        proj_run: Projector module (or `nn.Identity()`).
+        global_views: List of `Vg` float32 tensors of shape `(B, C, Hg, Wg)` in `[0, 1]`.
+        local_views: List of `Vl` float32 tensors of shape `(B, C, Hl, Wl)` in `[0, 1]`.
+        img_size: Encoder input spatial size.
+        use_cls: Whether to read the CLS token (`"cls"`) or average patch tokens (`"patches"`).
+
+    Returns:
+        `(feats_views, z_views)` of shapes `(B, V, D_enc)` and `(B, V, D_proj)` where `V = Vg + Vl`
+        and the first `Vg` entries correspond to global views.
+    """
+    all_views = [*global_views, *local_views]
+    num_views = len(all_views)
+    batch_size = all_views[0].size(0)
+
+    if all(v.shape[-2:] == (img_size, img_size) for v in all_views):
+        stacked = gpu_normalize_pixels(torch.cat(all_views, dim=0))  # (V * B, C, H, W)
+    else:
+        stacked = torch.cat(
+            [gpu_normalize_pixels(v, img_size=img_size) for v in all_views], dim=0
+        )  # (V * B, C, img_size, img_size)
+
+    if use_cls:
+        feats = enc_run(stacked, return_tokens="cls")  # (V * B, D_enc)
+    else:
+        feats = enc_run(stacked, return_tokens="patches").mean(dim=1)  # (V * B, D_enc)
+
+    z = proj_run(feats)  # (V * B, D_proj)
+    feats_views = feats.reshape(num_views, batch_size, -1).transpose(0, 1)  # (B, V, D_enc)
+    z_views = z.reshape(num_views, batch_size, -1).transpose(0, 1)  # (B, V, D_proj)
+    return feats_views, z_views
+
+
+def masked_forward_loss(
+    pixels: torch.Tensor,
+    enc_run: nn.Module,
+    pred_run: nn.Module,
+    ema: EMAEncoder | None,
+    objective: nn.Module,
+    masker: Any,
+    mask_gen: torch.Generator,
+    independent_targets: bool,
+    device: torch.device,
+    amp_dtype: torch.dtype,
+    use_amp: bool,
+    reg_weight: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, float]]:
+    """Run one masked-prediction forward step (I-JEPA) and return losses and diagnostic tensors.
+
+    Returns:
+        `(loss, pred_loss, reg_loss, cos_sim, diag_emb, extra_stats)` where `diag_emb` has shape
+        `(B, D)` for `latent_diagnostics`.
+    """
+    batch_size = pixels.size(0)
+    if independent_targets:
+        ctx_idx, tgt_blocks = masker(
+            batch_size, generator=mask_gen, device=device, return_blocks=True
+        )
+        tgt_idx_3d = torch.stack(tgt_blocks, dim=1)  # (B, K, Mb)
+        tgt_flat_idx = tgt_idx_3d.reshape(batch_size, -1)  # (B, K * Mb)
+    else:
+        ctx_idx, tgt_flat_idx = masker(
+            batch_size, generator=mask_gen, device=device, return_blocks=False
+        )
+        tgt_idx_3d = None
+
+    extra_stats: dict[str, float] = {}
+    if ema is not None:
+        with (
+            torch.no_grad(),
+            torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp),
+        ):
+            h = ema(pixels, return_tokens="patches")  # (B, N, D)
+            h_norm = F.layer_norm(h.float(), (h.size(-1),))
+            gather_idx = tgt_flat_idx.unsqueeze(-1).expand(-1, -1, h_norm.size(-1))
+            tgt = torch.gather(h_norm, 1, gather_idx)
+        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+            ctx = enc_run(pixels, mask_indices=ctx_idx, return_tokens="patches")
+            if tgt_idx_3d is not None:
+                pred = pred_run(ctx, ctx_idx, tgt_idx_3d).reshape(batch_size, -1, h_norm.size(-1))
+            else:
+                pred = pred_run(ctx, ctx_idx, tgt_flat_idx)
+            pred_loss = F.smooth_l1_loss(pred.float(), tgt)
+        reg_loss = torch.zeros((), device=device, dtype=torch.float32)
+        loss = pred_loss
+        diag_emb = h.detach().float().mean(dim=1)  # (B, D)
+    else:
+        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+            h = enc_run(pixels, return_tokens="patches")  # (B, N, D)
+            h_norm = F.layer_norm(h.float(), (h.size(-1),))
+            gather_idx = tgt_flat_idx.unsqueeze(-1).expand(-1, -1, h_norm.size(-1))
+            tgt = torch.gather(h_norm, 1, gather_idx)
+            ctx = enc_run(pixels, mask_indices=ctx_idx, return_tokens="patches")
+            if tgt_idx_3d is not None:
+                pred = pred_run(ctx, ctx_idx, tgt_idx_3d).reshape(batch_size, -1, h_norm.size(-1))
+            else:
+                pred = pred_run(ctx, ctx_idx, tgt_flat_idx)
+            pred_loss = F.smooth_l1_loss(pred.float(), tgt)
+            reg_loss, extra_stats = call_regularizer(objective, h.mean(dim=1))
+            loss = pred_loss + reg_weight * reg_loss
+        diag_emb = h.detach().float().mean(dim=1)  # (B, D)
+
+    cos_sim = F.cosine_similarity(pred.detach().float(), tgt.detach().float(), dim=-1).mean()
+    return loss, pred_loss, reg_loss, cos_sim, diag_emb, extra_stats
+
+
+def multiview_forward_loss(
+    raw_images: torch.Tensor,
+    enc_run: nn.Module,
+    proj_run: nn.Module,
+    objective: nn.Module,
+    masker: Any,
+    mask_gen: torch.Generator,
+    img_size: int,
+    use_cls: bool,
+    device: torch.device,
+    amp_dtype: torch.dtype,
+    use_amp: bool,
+    reg_weight: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, float]]:
+    """Run one multi-view forward step (LeJEPA / RDMReg / VICReg) with NO EMA and NO stop-grad.
+
+    Returns:
+        `(loss, pred_loss, reg_loss, cos_sim, diag_emb, extra_stats)` where `diag_emb` has shape
+        `(B, D_enc)` (first global view encoder features) for `latent_diagnostics`.
+    """
+    global_views, local_views = masker(raw_images, generator=mask_gen)
+    num_global = len(global_views)
+
+    with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+        feats_views, z_views = encode_multiview(
+            enc_run, proj_run, global_views, local_views, img_size=img_size, use_cls=use_cls
+        )
+        # Anchor is the mean of global views with NO stop-gradient (LeJEPA formulation).
+        z_global_mean = z_views[:, :num_global].mean(dim=1, keepdim=True)  # (B, 1, D_proj)
+        pred_loss = (z_views.float() - z_global_mean.float()).square().mean()
+        reg_loss, extra_stats = call_regularizer(objective, z_views)
+        loss = pred_loss + reg_weight * reg_loss
+
+    cos_sim = F.cosine_similarity(
+        z_views.detach().float(),
+        z_global_mean.detach().float().expand_as(z_views),
+        dim=-1,
+    ).mean()
+    diag_emb = feats_views[:, 0].detach().float()  # (B, D_enc)
+    return loss, pred_loss, reg_loss, cos_sim, diag_emb, extra_stats
+
+
+@torch.no_grad()
+def validate(
+    cfg: TrainConfig,
+    val_loader: DataLoader[Any],
+    encoder: nn.Module,
+    predictor: nn.Module | None,
+    projector: nn.Module | None,
+    ema: EMAEncoder | None,
+    objective: nn.Module,
+    masker: Any,
+    device: torch.device,
+    amp_dtype: torch.dtype,
+    use_amp: bool,
+) -> dict[str, float]:
+    """Evaluate held-out validation loss and representation health without altering training RNG."""
+    # Preserve RNG states so validation calls (including SIGReg/RDMReg random projections) never
+    # alter the training RNG stream or exact-resume reproducibility.
+    cpu_rng_state = torch.get_rng_state()
+    cuda_rng_state = torch.cuda.get_rng_state(device) if device.type == "cuda" else None
+    torch.manual_seed(0)
+    val_mask_gen = torch.Generator().manual_seed(0)
+
+    is_masked = cfg.masking.name == "multiblock_2d"
+    independent_targets = bool(cfg.predictor.extra.get("independent_targets", False))
+    use_cls = bool(getattr(encoder, "use_cls_token", True))
+
+    modules_to_eval = [m for m in (encoder, predictor, projector, ema) if m is not None]
+    total_samples = 0
+    sum_loss = 0.0
+    sum_pred = 0.0
+    sum_reg = 0.0
+    sum_cos = 0.0
+    diag_batches: list[torch.Tensor] = []
+
+    try:
+        with ExitStack() as stack:
+            for mod in modules_to_eval:
+                stack.enter_context(eval_mode(mod))
+            for batch_idx, batch in enumerate(val_loader):
+                if batch_idx >= MAX_VAL_BATCHES:
+                    break
+                images = extract_images(batch).to(device, non_blocking=device.type == "cuda")
+                bsz = images.size(0)
+                if is_masked:
+                    assert predictor is not None
+                    px = gpu_normalize_pixels(images, img_size=cfg.encoder.img_size)
+                    loss, pred_loss, reg_loss, cos_sim, diag_emb, _ = masked_forward_loss(
+                        pixels=px,
+                        enc_run=encoder,
+                        pred_run=predictor,
+                        ema=ema,
+                        objective=objective,
+                        masker=masker,
+                        mask_gen=val_mask_gen,
+                        independent_targets=independent_targets,
+                        device=device,
+                        amp_dtype=amp_dtype,
+                        use_amp=use_amp,
+                        reg_weight=cfg.objective.weight,
+                    )
+                else:
+                    assert projector is not None
+                    loss, pred_loss, reg_loss, cos_sim, diag_emb, _ = multiview_forward_loss(
+                        raw_images=images,
+                        enc_run=encoder,
+                        proj_run=projector,
+                        objective=objective,
+                        masker=masker,
+                        mask_gen=val_mask_gen,
+                        img_size=cfg.encoder.img_size,
+                        use_cls=use_cls,
+                        device=device,
+                        amp_dtype=amp_dtype,
+                        use_amp=use_amp,
+                        reg_weight=cfg.objective.weight,
+                    )
+                total_samples += bsz
+                sum_loss += float(loss.item()) * bsz
+                sum_pred += float(pred_loss.item()) * bsz
+                sum_reg += float(reg_loss.item()) * bsz
+                sum_cos += float(cos_sim.item()) * bsz
+                diag_batches.append(diag_emb.cpu())
+    finally:
+        torch.set_rng_state(cpu_rng_state)
+        if cuda_rng_state is not None:
+            torch.cuda.set_rng_state(cuda_rng_state, device)
+
+    if total_samples == 0:
+        return {}
+    all_diag = torch.cat(diag_batches, dim=0)
+    diag = latent_diagnostics(all_diag)
+    return {
+        "val_loss": sum_loss / total_samples,
+        "val_pred_loss": sum_pred / total_samples,
+        "val_reg_loss": sum_reg / total_samples,
+        "val_cos_sim": sum_cos / total_samples,
+        "val_eff_rank": float(diag["eff_rank"].item()),
+        "val_emb_std": float(diag["emb_std"].item()),
+    }
+
+
+def _build_optimizer(
+    trainable_params: list[nn.Parameter],
+    cfg: TrainConfig,
+    device: torch.device,
+) -> torch.optim.AdamW:
+    """Create AdamW with zero weight decay on biases and 1D norm parameters."""
+    betas = (float(cfg.optim.betas[0]), float(cfg.optim.betas[1]))
+    groups = [
+        {"params": [p for p in trainable_params if p.ndim > 1], "decay": True, "betas": betas},
+        {
+            "params": [p for p in trainable_params if p.ndim <= 1],
+            "decay": False,
+            "weight_decay": 0.0,
+            "betas": betas,
+        },
+    ]
+    return make_adamw(groups, lr=cfg.optim.lr, weight_decay=cfg.optim.weight_decay, device=device)
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    """Entry point for unified Image JEPA pretraining."""
+    cfg = resolve_config(parse_config_cli(TrainConfig, argv))
+
+    if cfg.encoder.modules:
+        import_encoder_modules(cfg.encoder.modules)
+
+    torch.manual_seed(cfg.system.seed)
+    enable_fast_math()
+    device = pick_device(cfg.system.device)
+    use_amp, amp_dtype, use_scaler = resolve_amp(cfg.system.amp, device)
+
+    train_ds, val_ds = make_datasets(cfg)
+    is_iterable = isinstance(train_ds, IterableDataset)
+    shuffle_rng = torch.Generator()
+    pin_memory = device.type == "cuda"
+    if is_iterable:
+        train_loader: DataLoader[Any] = DataLoader(
+            train_ds,
+            batch_size=cfg.data.batch_size,
+            drop_last=True,
+            num_workers=cfg.data.num_workers,
+            pin_memory=pin_memory,
+        )
+        steps_per_epoch = int(cfg.objective.extra.get("steps_per_epoch", 1000))
+    else:
+        train_loader = DataLoader(
+            train_ds,
+            batch_size=cfg.data.batch_size,
+            sampler=RandomSampler(train_ds, generator=shuffle_rng),
+            drop_last=True,
+            num_workers=cfg.data.num_workers,
+            pin_memory=pin_memory,
+            generator=torch.Generator(),
+        )
+        steps_per_epoch = len(train_loader)
+        if steps_per_epoch == 0:
+            raise SystemExit(
+                f"data.batch_size={cfg.data.batch_size} is larger than the training dataset "
+                f"({len(train_ds)} samples)."
+            )
+
+    val_loader: DataLoader[Any] | None = None
+    if val_ds is not None:
+        val_loader = DataLoader(
+            val_ds,
+            batch_size=min(cfg.data.batch_size, len(val_ds)),
+            shuffle=False,
+            drop_last=False,
+            num_workers=cfg.data.num_workers,
+            pin_memory=pin_memory,
+        )
+
+    # Build orthogonal components from registries.
+    encoder = build_encoder(cfg.encoder).to(device)
+    is_masked = cfg.masking.name == "multiblock_2d"
+    if is_masked:
+        grid_size = getattr(encoder, "grid_size", cfg.encoder.img_size // cfg.encoder.patch_size)
+        masker = build_masker(cfg.masking, grid_size=grid_size)
+        predictor: nn.Module | None = build_predictor(cfg.predictor).to(device)
+        objective = build_objective(cfg.objective, online_encoder=encoder).to(device)
+        ema: EMAEncoder | None = objective if isinstance(objective, EMAEncoder) else None
+        projector: nn.Module | None = None
+        trainable_params = [
+            p for m in (encoder, predictor) for p in m.parameters() if p.requires_grad
+        ]
+    else:
+        masker = build_masker(cfg.masking, global_size=cfg.encoder.img_size)
+        predictor = None
+        ema = None
+        objective = build_objective(cfg.objective).to(device)
+        use_projector = bool(cfg.objective.extra.get("use_projector", True))
+        if use_projector:
+            proj_dim = int(cfg.objective.extra["proj_dim"])
+            proj_hidden = int(cfg.objective.extra["proj_hidden_dim"])
+            projector = MLPProjector(
+                encoder.embed_dim,
+                proj_dim,
+                hidden_dim=proj_hidden,
+                relu_out=(cfg.objective.name == "rdmreg"),
+            ).to(device)
+        else:
+            projector = nn.Identity().to(device)
+        trainable_params = [
+            p for m in (encoder, projector) for p in m.parameters() if p.requires_grad
+        ]
+
+    optimizer = _build_optimizer(trainable_params, cfg, device)
+    scaler = torch.amp.GradScaler("cuda") if use_scaler else None
+    total_steps = cfg.epochs * steps_per_epoch
+    mask_gen = torch.Generator().manual_seed(cfg.system.seed + 1)
+
+    start_epoch = 1
+    global_step = 0
+    if cfg.resume is not None:
+        ckpt = torch.load(cfg.resume, map_location=device)
+        if ckpt.get("format") != CHECKPOINT_FORMAT:
+            raise SystemExit(
+                f"--resume checkpoint format mismatch ({ckpt.get('format')!r} vs "
+                f"{CHECKPOINT_FORMAT!r})."
+            )
+        mismatches = config_mismatches(ckpt["config"], cfg, ignore=RESUME_FREE_KEYS)
+        if mismatches:
+            details = ", ".join(f"{k}: {old!r} -> {new!r}" for k, (old, new) in mismatches.items())
+            raise SystemExit(
+                f"--resume config mismatch ({details}); start a new run to change settings."
+            )
+        encoder.load_state_dict(ckpt["encoder"])
+        if predictor is not None and "predictor" in ckpt:
+            predictor.load_state_dict(ckpt["predictor"])
+        if projector is not None and "projector" in ckpt:
+            projector.load_state_dict(ckpt["projector"])
+        if ema is not None and "target" in ckpt:
+            ema.target.load_state_dict(ckpt["target"])
+        optimizer.load_state_dict(ckpt["optimizer"])
+        if scaler is not None and "scaler" in ckpt:
+            scaler.load_state_dict(ckpt["scaler"])
+        if "mask_rng" in ckpt:
+            mask_gen.set_state(ckpt["mask_rng"].cpu())
+        start_epoch = int(ckpt["epoch"]) + 1
+        global_step = int(ckpt["global_step"])
+
+    save_dir = Path(cfg.save_dir) if cfg.save_dir else None
+    if save_dir is not None:
+        save_dir.mkdir(parents=True, exist_ok=True)
+        prepare_save_dir(save_dir, cfg.resume, global_step)
+        save_config(cfg, save_dir / "config.json")
+
+    # Compile AFTER loading resume state so checkpoints never store `_orig_mod.` keys.
+    compile_mode = "default" if cfg.system.compile else "none"
+    enc_run = maybe_compile(encoder, compile_mode)
+    pred_run = maybe_compile(predictor, compile_mode) if predictor is not None else None
+    proj_run = maybe_compile(projector, compile_mode) if projector is not None else None
+
+    provenance: dict[str, object] = {
+        **run_metadata(device),
+        "data_source": cfg.data.source,
+        "data_path": cfg.data.path,
+        "dataset_fingerprint": compute_dataset_fingerprint(cfg, train_ds),
+    }
+
+    independent_targets = bool(cfg.predictor.extra.get("independent_targets", False))
+    use_cls = bool(getattr(encoder, "use_cls_token", True))
+
+    for epoch in range(start_epoch, cfg.epochs + 1):
+        epoch_seed = seed_epoch(cfg.system.seed, epoch, shuffle_rng)
+        mask_gen.manual_seed(epoch_seed + 1)
+
+        encoder.train()
+        if predictor is not None:
+            predictor.train()
+        if projector is not None:
+            projector.train()
+
+        step_in_epoch = 0
+        t_window = time.perf_counter()
+        imgs_window = 0
+
+        for batch in train_loader:
+            if is_iterable and step_in_epoch >= steps_per_epoch:
+                break
+            images = extract_images(batch).to(device, non_blocking=pin_memory)
+
+            lr = compute_lr(global_step, total_steps, cfg.optim, steps_per_epoch)
+            wd = compute_wd(global_step, total_steps, cfg.optim)
+            for group in optimizer.param_groups:
+                group["lr"] = lr
+                if group.get("decay", False):
+                    group["weight_decay"] = wd
+
+            momentum: float | None = None
+            if is_masked:
+                assert pred_run is not None
+                px = gpu_normalize_pixels(images, img_size=cfg.encoder.img_size)
+                loss, pred_loss, reg_loss, cos_sim, diag_emb, extra_stats = masked_forward_loss(
+                    pixels=px,
+                    enc_run=enc_run,
+                    pred_run=pred_run,
+                    ema=ema,
+                    objective=objective,
+                    masker=masker,
+                    mask_gen=mask_gen,
+                    independent_targets=independent_targets,
+                    device=device,
+                    amp_dtype=amp_dtype,
+                    use_amp=use_amp,
+                    reg_weight=cfg.objective.weight,
+                )
+            else:
+                assert proj_run is not None
+                loss, pred_loss, reg_loss, cos_sim, diag_emb, extra_stats = multiview_forward_loss(
+                    raw_images=images,
+                    enc_run=enc_run,
+                    proj_run=proj_run,
+                    objective=objective,
+                    masker=masker,
+                    mask_gen=mask_gen,
+                    img_size=cfg.encoder.img_size,
+                    use_cls=use_cls,
+                    device=device,
+                    amp_dtype=amp_dtype,
+                    use_amp=use_amp,
+                    reg_weight=cfg.objective.weight,
+                )
+
+            optimizer.zero_grad(set_to_none=True)
+            if scaler is not None and scaler.is_enabled():
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                max_norm = cfg.optim.grad_clip if cfg.optim.grad_clip > 0 else float("inf")
+                grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable_params, max_norm).item())
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                loss.backward()
+                max_norm = cfg.optim.grad_clip if cfg.optim.grad_clip > 0 else float("inf")
+                grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable_params, max_norm).item())
+                optimizer.step()
+
+            if ema is not None:
+                momentum = EMAEncoder.linear_momentum(
+                    global_step,
+                    total_steps,
+                    base=cfg.objective.ema_start,
+                    final=cfg.objective.ema_end,
+                )
+                ema.update(encoder, momentum=momentum)
+
+            global_step += 1
+            step_in_epoch += 1
+            imgs_window += images.size(0)
+
+            should_log = (
+                (cfg.log_every > 0 and global_step % cfg.log_every == 0)
+                or step_in_epoch == steps_per_epoch
+            )
+            if should_log:
+                synchronize(device)
+                elapsed = max(time.perf_counter() - t_window, 1e-6)
+                img_per_s = imgs_window / elapsed
+                diag = latent_diagnostics(diag_emb)
+                record: dict[str, object] = {
+                    "epoch": epoch,
+                    "step": global_step,
+                    "loss": float(loss.item()),
+                    "pred_loss": float(pred_loss.item()),
+                    "reg_loss": float(reg_loss.item()),
+                    "cos_sim": float(cos_sim.item()),
+                    "grad_norm": grad_norm,
+                    "eff_rank": float(diag["eff_rank"].item()),
+                    "emb_std": float(diag["emb_std"].item()),
+                    "emb_min_std": float(diag["emb_min_std"].item()),
+                    "lr": lr,
+                    "wd": wd,
+                    "img_per_s": round(img_per_s, 1),
+                    **extra_stats,
+                }
+                if momentum is not None:
+                    record["momentum"] = momentum
+                extra_msg = (
+                    f"momentum={momentum:.5f}"
+                    if momentum is not None
+                    else f"reg={record['reg_loss']:.4f}"
+                )
+                print(
+                    f"epoch {epoch:02d}/{cfg.epochs} step {global_step:05d} | "
+                    f"loss={record['loss']:.4f} pred={record['pred_loss']:.4f} {extra_msg} "
+                    f"cos={record['cos_sim']:.3f} grad={grad_norm:.2f} "
+                    f"eff_rank={record['eff_rank']:.2f} std={record['emb_std']:.3f} "
+                    f"lr={lr:.2e} {img_per_s:.1f} img/s"
+                )
+                if save_dir is not None:
+                    append_jsonl(save_dir / "metrics.jsonl", record)
+                t_window = time.perf_counter()
+                imgs_window = 0
+
+        if val_loader is not None and cfg.eval_every > 0 and epoch % cfg.eval_every == 0:
+            val_metrics = validate(
+                cfg=cfg,
+                val_loader=val_loader,
+                encoder=encoder,
+                predictor=predictor,
+                projector=projector,
+                ema=ema,
+                objective=objective,
+                masker=masker,
+                device=device,
+                amp_dtype=amp_dtype,
+                use_amp=use_amp,
+            )
+            if val_metrics:
+                print(
+                    f"epoch {epoch:02d}/{cfg.epochs} val | "
+                    f"val_loss={val_metrics['val_loss']:.4f} "
+                    f"val_pred={val_metrics['val_pred_loss']:.4f} "
+                    f"val_cos={val_metrics['val_cos_sim']:.3f} "
+                    f"val_eff_rank={val_metrics['val_eff_rank']:.2f} "
+                    f"val_std={val_metrics['val_emb_std']:.3f}"
+                )
+                if save_dir is not None:
+                    append_jsonl(
+                        save_dir / "metrics.jsonl",
+                        {"epoch": epoch, "step": global_step, **val_metrics},
+                    )
+
+        if save_dir is not None:
+            payload: dict[str, object] = {
+                "format": CHECKPOINT_FORMAT,
+                "config": to_dict(cfg),
+                "encoder": encoder.state_dict(),
+                "optimizer": optimizer.state_dict(),
+                "epoch": epoch,
+                "global_step": global_step,
+                "mask_rng": mask_gen.get_state(),
+                "provenance": provenance,
+            }
+            if predictor is not None:
+                payload["predictor"] = predictor.state_dict()
+            if projector is not None:
+                payload["projector"] = projector.state_dict()
+            if ema is not None:
+                payload["target"] = ema.target.state_dict()
+            if scaler is not None and scaler.is_enabled():
+                payload["scaler"] = scaler.state_dict()
+            torch.save(payload, save_dir / f"epoch_{epoch:02d}.pt")
+            prune_epoch_checkpoints(save_dir, cfg.keep_last)
+
+
+if __name__ == "__main__":
+    main()

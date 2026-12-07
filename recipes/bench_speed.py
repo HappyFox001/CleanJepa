@@ -1,14 +1,21 @@
-"""Measure world-model training-step or planner-call speed with a fixed, documented protocol.
+"""Measure training-step or planner-call speed with a fixed, documented protocol.
 
-Training mode (`--mode train`, the default): build the model from the flags below, feed fixed random
-tensors (no data loading, so this measures the model and optimizer only), run --warmup untimed steps
-(which also absorbs torch.compile), then time --steps steps, each bracketed by CUDA synchronization.
+World-model training mode (`--mode train`, the default): build `JEPAWorldModel` from the flags
+below, feed fixed random tensors (no data loading, so this measures the model and optimizer only),
+run `--warmup` untimed steps (which also absorbs `torch.compile`), then time `--steps` steps, each
+bracketed by CUDA synchronization.
 
-Planning mode (`--mode plan`): build the model and one planner (`cem`, `mppi`, or `grad`) with the
-same flags, give it fixed random frames and a goal, warm up, then time --steps synchronized
-`plan()` calls. `--amp bf16` measures the planner's bf16 rollout, and the result records the setting.
+Planning mode (`--mode plan`): build `JEPAWorldModel` and one planner (`cem`, `mppi`, or `grad`)
+with the same flags, give it fixed random frames and a goal, warm up, then time `--steps`
+synchronized `plan()` calls. `--amp bf16` measures the planner's bf16 rollout, and the result
+records the setting.
 
-Both modes report the median and the 10th and 90th percentiles in milliseconds and peak GPU memory,
+Image JEPA pretraining mode (`--mode image_pretrain`): benchmark one full pretraining step for
+`--method ijepa` (multi-block masking + `MaskedPredictor` + EMA update), `--method lejepa`
+(multi-view GPU crops + `MLPProjector` + `SIGReg`), or `--method rdmreg` (multi-view GPU crops +
+non-negative `MLPProjector` + `RDMReg`), reporting step ms, `images_per_s`, and peak GPU memory.
+
+All modes report the median and the 10th and 90th percentiles in milliseconds and peak GPU memory,
 together with the run provenance. Results are only comparable on the same GPU with the same
 software versions.
 
@@ -17,6 +24,9 @@ Examples:
   python recipes/bench_speed.py --mode plan --planner cem --amp bf16 --img-size 16 --patch-size 4 \\
       --embed-dim 64 --enc-depth 4 --enc-heads 4 --pred-depth 2 --batch-size 8 \\
       --history-size 3 --horizon 3 --num-samples 300 --plan-iters 30 --out bench_plan.json
+  python recipes/bench_speed.py --mode image_pretrain --method ijepa --amp bf16 --compile default \\
+      --img-size 224 --patch-size 16 --embed-dim 768 --enc-depth 12 --enc-heads 12 \\
+      --pred-dim 384 --pred-depth 6 --pred-heads 12 --batch-size 64 --out bench_ijepa.json
 """
 
 from __future__ import annotations
@@ -27,22 +37,35 @@ import time
 from pathlib import Path
 
 import torch
+import torch.nn.functional as F
 
 from cleanjepa import (
+    EMAEncoder,
     JEPAWorldModel,
+    MLPProjector,
+    RDMReg,
     SIGReg,
     ViTEncoder,
     build_planner,
     enable_fast_math,
+    gpu_normalize_pixels,
     make_adamw,
     maybe_compile,
     run_metadata,
 )
+from cleanjepa.models import MaskedPredictor
 
 
-def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Benchmark world-model training steps or one planner call.")
-    p.add_argument("--mode", choices=["train", "plan"], default="train", help="What to time (default: train).")
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        description="Benchmark world-model training, image JEPA pretraining, or one planner call."
+    )
+    p.add_argument(
+        "--mode",
+        choices=["train", "plan", "image_pretrain"],
+        default="train",
+        help="What to time (default: train).",
+    )
     p.add_argument("--img-size", type=int, default=224)
     p.add_argument("--patch-size", type=int, default=14)
     p.add_argument("--embed-dim", type=int, default=192)
@@ -50,15 +73,29 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--enc-heads", type=int, default=3)
     p.add_argument("--pred-depth", type=int, default=6)
     p.add_argument("--pred-heads", type=int, default=16)
+    p.add_argument(
+        "--pred-dim", type=int, default=None, help="image_pretrain mode: predictor/projector dim."
+    )
     p.add_argument("--pred-dim-head", type=int, default=64)
     p.add_argument("--pred-mlp-dim", type=int, default=2048)
     p.add_argument("--projector-hidden-dim", type=int, default=2048)
     p.add_argument("--rep", choices=["cls", "patches"], default="cls")
-    p.add_argument("--batch-size", type=int, default=32, help="Training trajectories, or tasks in planning.")
+    p.add_argument(
+        "--batch-size",
+        type=int,
+        default=32,
+        help="Training trajectories/images, or tasks in planning.",
+    )
     p.add_argument("--history-size", type=int, default=3)
     p.add_argument("--action-dim", type=int, default=10)
     p.add_argument("--amp", choices=["none", "bf16", "fp16"], default="none")
-    p.add_argument("--compile", choices=["none", "default", "reduce-overhead"], default="none")
+    p.add_argument(
+        "--compile",
+        nargs="?",
+        const="default",
+        choices=["none", "default", "reduce-overhead"],
+        default="none",
+    )
     p.add_argument("--warmup", type=int, default=10)
     p.add_argument("--steps", type=int, default=30, help="Timed steps or planner calls.")
     p.add_argument("--planner", choices=["cem", "mppi", "grad"], default="cem", help="plan mode only.")
@@ -66,12 +103,194 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--num-samples", type=int, default=300, help="plan mode: CEM/MPPI candidates per iteration.")
     p.add_argument("--plan-iters", type=int, default=30, help="plan mode: planner optimization iterations.")
     p.add_argument("--max-batch", type=int, default=None, help="plan mode: candidate rollouts at once.")
+    p.add_argument(
+        "--method",
+        choices=["ijepa", "lejepa", "rdmreg"],
+        default="ijepa",
+        help="image_pretrain mode: pretraining method (default: ijepa).",
+    )
+    p.add_argument(
+        "--num-targets",
+        type=int,
+        default=4,
+        help="image_pretrain ijepa: target blocks per image.",
+    )
+    p.add_argument(
+        "--num-global-views",
+        type=int,
+        default=2,
+        help="image_pretrain lejepa/rdmreg: global views per image.",
+    )
+    p.add_argument(
+        "--num-local-views",
+        type=int,
+        default=6,
+        help="image_pretrain lejepa/rdmreg: local views per image.",
+    )
+    p.add_argument(
+        "--num-proj",
+        type=int,
+        default=1024,
+        help="image_pretrain lejepa/rdmreg: random projections for SIGReg/RDMReg.",
+    )
     p.add_argument("--out", type=str, default=None)
-    return p.parse_args()
+    return p.parse_args(argv)
 
 
-def main() -> None:
-    args = parse_args()
+def _benchmark_image_pretrain(
+    args: argparse.Namespace,
+    device: torch.device,
+    dtype: torch.dtype,
+    measure,
+) -> dict[str, object]:
+    """Build and time one image JEPA pretraining step (ijepa, lejepa, or rdmreg)."""
+    from cleanjepa.masking import MultiBlock2DMasker, MultiViewGenerator
+
+    cuda = device.type == "cuda"
+    use_amp = args.amp != "none"
+    scaler = torch.amp.GradScaler("cuda", enabled=args.amp == "fp16") if cuda else None
+    mask_gen = torch.Generator().manual_seed(0)
+
+    if args.method == "ijepa":
+        encoder = ViTEncoder(
+            args.img_size,
+            args.patch_size,
+            embed_dim=args.embed_dim,
+            depth=args.enc_depth,
+            heads=args.enc_heads,
+            use_cls_token=False,
+        ).to(device)
+        ema = EMAEncoder(encoder).to(device)
+        pred_dim = args.pred_dim if args.pred_dim is not None else args.embed_dim
+        pred_heads = args.pred_heads if pred_dim % args.pred_heads == 0 else args.enc_heads
+        predictor = MaskedPredictor(
+            encoder.num_patches,
+            args.embed_dim,
+            pred_dim=pred_dim,
+            depth=args.pred_depth,
+            heads=pred_heads,
+        ).to(device)
+        min_keep = min(10, max(1, encoder.num_patches // 4))
+        masker = MultiBlock2DMasker(
+            grid_size=encoder.grid_size,
+            num_targets=args.num_targets,
+            min_keep=min_keep,
+        )
+        enc_run = maybe_compile(encoder, args.compile)
+        pred_run = maybe_compile(predictor, args.compile)
+        params = list(encoder.parameters()) + list(predictor.parameters())
+        optimizer = make_adamw(params, lr=1e-3, weight_decay=0.04, device=device)
+        pixels = torch.randn(args.batch_size, 3, args.img_size, args.img_size, device=device)
+
+        def step_fn() -> None:
+            ctx_idx, tgt_idx = masker(args.batch_size, generator=mask_gen, device=device)
+            with (
+                torch.no_grad(),
+                torch.autocast(device_type=device.type, dtype=dtype, enabled=use_amp),
+            ):
+                h = ema(pixels, return_tokens="patches")
+                h = F.layer_norm(h.float(), (h.size(-1),))
+                tgt = torch.gather(h, 1, tgt_idx.unsqueeze(-1).expand(-1, -1, h.size(-1)))
+            with torch.autocast(device_type=device.type, dtype=dtype, enabled=use_amp):
+                ctx = enc_run(pixels, mask_indices=ctx_idx, return_tokens="patches")
+                pred = pred_run(ctx, ctx_idx, tgt_idx)
+                loss = F.smooth_l1_loss(pred.float(), tgt)
+            optimizer.zero_grad(set_to_none=True)
+            if scaler is not None and scaler.is_enabled():
+                scaler.scale(loss).backward()
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                loss.backward()
+                optimizer.step()
+            ema.update(encoder, momentum=0.996)
+
+        num_params = sum(p.numel() for p in params)
+    else:
+        encoder = ViTEncoder(
+            args.img_size,
+            args.patch_size,
+            embed_dim=args.embed_dim,
+            depth=args.enc_depth,
+            heads=args.enc_heads,
+            use_cls_token=True,
+        ).to(device)
+        pred_dim = args.pred_dim if args.pred_dim is not None else args.embed_dim
+        projector = MLPProjector(
+            args.embed_dim,
+            pred_dim,
+            hidden_dim=args.projector_hidden_dim,
+            relu_out=(args.method == "rdmreg"),
+        ).to(device)
+        masker = MultiViewGenerator(
+            num_global_views=args.num_global_views,
+            num_local_views=args.num_local_views,
+            global_size=args.img_size,
+            local_size=args.img_size,
+        )
+        reg = (
+            SIGReg(num_proj=args.num_proj).to(device)
+            if args.method == "lejepa"
+            else RDMReg(num_proj=args.num_proj).to(device)
+        )
+        reg_weight = 0.05 if args.method == "lejepa" else 0.5
+        enc_run = maybe_compile(encoder, args.compile)
+        proj_run = maybe_compile(projector, args.compile)
+        params = list(encoder.parameters()) + list(projector.parameters())
+        optimizer = make_adamw(params, lr=5e-4, weight_decay=0.05, device=device)
+        raw_pixels = torch.randint(
+            0,
+            256,
+            (args.batch_size, 3, args.img_size, args.img_size),
+            dtype=torch.uint8,
+            device=device,
+        )
+
+        def step_fn() -> None:
+            global_views, local_views = masker(raw_pixels, generator=mask_gen)
+            all_views = [*global_views, *local_views]
+            num_views = len(all_views)
+            num_global = len(global_views)
+            stacked = gpu_normalize_pixels(torch.cat(all_views, dim=0))
+            with torch.autocast(device_type=device.type, dtype=dtype, enabled=use_amp):
+                feats = enc_run(stacked, return_tokens="cls")
+                z = (
+                    proj_run(feats).reshape(num_views, args.batch_size, -1).transpose(0, 1)
+                )  # (B, V, D)
+                center = z[:, :num_global].mean(dim=1, keepdim=True)
+                pred_loss = (z.float() - center.float()).square().mean()
+                reg_out = reg(z)
+                reg_loss = reg_out[0] if isinstance(reg_out, tuple) else reg_out
+                loss = pred_loss + reg_weight * reg_loss
+            optimizer.zero_grad(set_to_none=True)
+            if scaler is not None and scaler.is_enabled():
+                scaler.scale(loss).backward()
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                loss.backward()
+                optimizer.step()
+
+        num_params = sum(p.numel() for p in params)
+
+    times_t = torch.tensor(measure(step_fn), dtype=torch.float64)
+    median_ms = times_t.quantile(0.5).item()
+    return {
+        "mode": "image_pretrain",
+        "method": args.method,
+        "config": vars(args),
+        "median_ms": round(median_ms, 2),
+        "p10_ms": round(times_t.quantile(0.1).item(), 2),
+        "p90_ms": round(times_t.quantile(0.9).item(), 2),
+        "images_per_s": round(args.batch_size / max(median_ms / 1000.0, 1e-9), 1),
+        "peak_memory_mb": round(torch.cuda.max_memory_allocated() / 2**20, 1) if cuda else None,
+        "params_m": round(num_params / 1e6, 2),
+        "provenance": run_metadata(device),
+    }
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
     if args.steps < 1:
         raise SystemExit("--steps must be at least 1.")
     if args.mode == "plan" and args.amp == "fp16":
@@ -85,16 +304,6 @@ def main() -> None:
     # "none" disables autocast; its placeholder dtype is bfloat16 because PyTorch 2.1 rejects any other
     # CPU autocast dtype even when autocast is disabled.
     dtype = {"none": torch.bfloat16, "bf16": torch.bfloat16, "fp16": torch.float16}[args.amp]
-
-    encoder = ViTEncoder(args.img_size, args.patch_size, embed_dim=args.embed_dim, depth=args.enc_depth, heads=args.enc_heads)
-    model = JEPAWorldModel(
-        encoder, args.action_dim, embed_dim=args.embed_dim, history_size=args.history_size,
-        representation=args.rep, predictor_depth=args.pred_depth, predictor_heads=args.pred_heads,
-        predictor_dim_head=args.pred_dim_head, predictor_mlp_dim=args.pred_mlp_dim,
-        projector_hidden_dim=args.projector_hidden_dim,
-    ).to(device)  # fmt: skip
-    model.encoder = maybe_compile(model.encoder, args.compile)
-    model.predictor = maybe_compile(model.predictor, args.compile)
 
     def sync() -> None:
         if cuda:
@@ -113,6 +322,23 @@ def main() -> None:
             sync()
             times.append((time.perf_counter() - start) * 1000)
         return times
+
+    if args.mode == "image_pretrain":
+        result = _benchmark_image_pretrain(args, device, dtype, measure)
+        print(json.dumps(result, indent=2))
+        if args.out:
+            Path(args.out).write_text(json.dumps(result, indent=2) + "\n")
+        return
+
+    encoder = ViTEncoder(args.img_size, args.patch_size, embed_dim=args.embed_dim, depth=args.enc_depth, heads=args.enc_heads)
+    model = JEPAWorldModel(
+        encoder, args.action_dim, embed_dim=args.embed_dim, history_size=args.history_size,
+        representation=args.rep, predictor_depth=args.pred_depth, predictor_heads=args.pred_heads,
+        predictor_dim_head=args.pred_dim_head, predictor_mlp_dim=args.pred_mlp_dim,
+        projector_hidden_dim=args.projector_hidden_dim,
+    ).to(device)  # fmt: skip
+    model.encoder = maybe_compile(model.encoder, args.compile)
+    model.predictor = maybe_compile(model.predictor, args.compile)
 
     if args.mode == "train":
         sigreg = SIGReg().to(device)

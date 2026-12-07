@@ -1,0 +1,459 @@
+"""End-to-end and known-answer CPU tests for `pretrain_image.py`, presets, and `bench_speed.py`."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+
+import pytest
+import torch
+from helpers import _load_recipe
+
+from cleanjepa.configs import OptimConfig, TrainConfig, load_config
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _tiny_ijepa_args(save_dir: Path, **extra_overrides: object) -> list[str]:
+    args = [
+        "--config",
+        str(REPO_ROOT / "configs" / "ijepa_vit_b.yaml"),
+        "--data.source",
+        "synthetic",
+        "--data.batch_size",
+        "8",
+        "--data.num_workers",
+        "0",
+        "--encoder.img_size",
+        "32",
+        "--encoder.patch_size",
+        "8",
+        "--encoder.embed_dim",
+        "32",
+        "--encoder.depth",
+        "1",
+        "--encoder.heads",
+        "4",
+        "--predictor.embed_dim",
+        "32",
+        "--predictor.pred_dim",
+        "16",
+        "--predictor.depth",
+        "1",
+        "--predictor.heads",
+        "4",
+        "--masking.num_targets",
+        "2",
+        "--masking.min_keep",
+        "2",
+        "--optim.warmup_epochs",
+        "1",
+        "--system.amp",
+        "none",
+        "--system.device",
+        "cpu",
+        "--system.seed",
+        "0",
+        "--epochs",
+        "2",
+        "--log_every",
+        "1",
+        "--eval_every",
+        "1",
+        "--save_dir",
+        str(save_dir),
+    ]
+    for key, val in extra_overrides.items():
+        args.extend([f"--{key}", str(val)])
+    return args
+
+
+def _tiny_multiview_args(preset: str, save_dir: Path, **extra_overrides: object) -> list[str]:
+    args = [
+        "--config",
+        str(REPO_ROOT / "configs" / preset),
+        "--data.source",
+        "synthetic",
+        "--data.batch_size",
+        "8",
+        "--data.num_workers",
+        "0",
+        "--encoder.img_size",
+        "32",
+        "--encoder.patch_size",
+        "8",
+        "--encoder.embed_dim",
+        "32",
+        "--encoder.depth",
+        "1",
+        "--encoder.heads",
+        "4",
+        "--predictor.pred_dim",
+        "32",
+        "--predictor.mlp_dim",
+        "64",
+        "--set",
+        "objective.extra.proj_dim=32",
+        "--set",
+        "objective.extra.proj_hidden_dim=64",
+        "--masking.num_global_views",
+        "2",
+        "--masking.num_local_views",
+        "2",
+        "--objective.num_proj",
+        "32",
+        "--optim.warmup_epochs",
+        "1",
+        "--system.amp",
+        "none",
+        "--system.device",
+        "cpu",
+        "--system.seed",
+        "0",
+        "--epochs",
+        "2",
+        "--log_every",
+        "1",
+        "--eval_every",
+        "1",
+        "--save_dir",
+        str(save_dir),
+    ]
+    for key, val in extra_overrides.items():
+        args.extend([f"--{key}", str(val)])
+    return args
+
+
+def _read_jsonl(path: Path) -> list[dict[str, object]]:
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return [json.loads(line) for line in lines if line.strip()]
+
+
+def test_schedules_known_answers() -> None:
+    mod = _load_recipe("pretrain_image")
+    optim = OptimConfig(
+        lr=1e-3,
+        min_lr=1e-5,
+        weight_decay=0.04,
+        weight_decay_end=0.4,
+        warmup_epochs=2,
+        schedule="cosine",
+    )
+    # 10 steps/epoch, 10 epochs -> total 100 steps, warmup 20 steps.
+    assert mod.compute_lr(0, 100, optim, steps_per_epoch=10) == pytest.approx(1e-3 * 1 / 20)
+    assert mod.compute_lr(19, 100, optim, steps_per_epoch=10) == pytest.approx(1e-3)
+    # Midpoint of cosine decay (step 20 + 40 = 60): exact mean of lr and min_lr.
+    assert mod.compute_lr(60, 100, optim, steps_per_epoch=10) == pytest.approx(0.5 * (1e-3 + 1e-5))
+    assert mod.compute_lr(100, 100, optim, steps_per_epoch=10) == pytest.approx(1e-5)
+
+    # Constant schedule holds peak lr after warmup.
+    const_opt = OptimConfig(lr=5e-4, warmup_epochs=1, schedule="constant")
+    assert mod.compute_lr(0, 40, const_opt, steps_per_epoch=4) == pytest.approx(5e-4 * 0.25)
+    assert mod.compute_lr(39, 40, const_opt, steps_per_epoch=4) == pytest.approx(5e-4)
+
+    # Weight decay cosine from 0.04 to 0.40 over 100 steps.
+    assert mod.compute_wd(49, 100, optim) == pytest.approx(0.5 * (0.04 + 0.4))
+    assert mod.compute_wd(99, 100, optim) == pytest.approx(0.4)
+    flat_opt = OptimConfig(weight_decay=0.05, weight_decay_end=0.05)
+    assert mod.compute_wd(37, 100, flat_opt) == pytest.approx(0.05)
+
+
+def test_multiview_loss_closed_form_and_no_stopgrad() -> None:
+    # Verify exact LeJEPA invariance MSE and symmetric gradients across views (no stop-grad).
+    z0 = torch.tensor([[1.0, -1.0, 2.0, 0.0]], requires_grad=True)
+    z1 = torch.tensor([[3.0, 1.0, -2.0, 4.0]], requires_grad=True)
+    z_views = torch.stack([z0, z1], dim=1)  # (B=1, V=2, D=4)
+    z_mean = z_views[:, :2].mean(dim=1, keepdim=True)
+    pred_loss = (z_views - z_mean).square().mean()
+
+    expected = ((z0.detach() - z1.detach()) / 2.0).square().mean()
+    assert torch.allclose(pred_loss, expected, atol=1e-7)
+
+    pred_loss.backward()
+    assert z0.grad is not None and z1.grad is not None
+    assert z0.grad.abs().sum().item() > 0.0
+    # Without stop-gradient, both global views receive equal and opposite gradients.
+    assert torch.allclose(z0.grad, -z1.grad, atol=1e-7)
+
+
+def test_presets_load_and_resolve_and_validate() -> None:
+    mod = _load_recipe("pretrain_image")
+
+    ijepa_cfg = mod.resolve_config(
+        load_config(TrainConfig, REPO_ROOT / "configs" / "ijepa_vit_b.yaml")
+    )
+    assert ijepa_cfg.masking.name == "multiblock_2d"
+    assert ijepa_cfg.objective.name == "ema"
+    assert ijepa_cfg.encoder.extra["use_cls_token"] is False
+    assert ijepa_cfg.encoder.extra["pos_embed_type"] == "sincos"
+    assert ijepa_cfg.encoder.extra["norm_eps"] == pytest.approx(1e-6)
+    assert ijepa_cfg.predictor.extra["independent_targets"] is True
+
+    lejepa_cfg = mod.resolve_config(
+        load_config(TrainConfig, REPO_ROOT / "configs" / "lejepa_vit_s.yaml")
+    )
+    assert lejepa_cfg.masking.name == "multiview"
+    assert lejepa_cfg.objective.name == "sigreg"
+    assert lejepa_cfg.encoder.extra["use_cls_token"] is True
+    assert lejepa_cfg.objective.extra["use_projector"] is True
+
+    rdm_cfg = mod.resolve_config(
+        load_config(TrainConfig, REPO_ROOT / "configs" / "rdmreg_vit_s.yaml")
+    )
+    assert rdm_cfg.masking.name == "multiview"
+    assert rdm_cfg.objective.name == "rdmreg"
+    assert rdm_cfg.objective.p == pytest.approx(1.0)
+    assert rdm_cfg.objective.extra["use_projector"] is True
+
+    # Invalid combinations are rejected loudly.
+    bad_ema = TrainConfig()
+    bad_ema.masking.name = "multiview"
+    bad_ema.objective.name = "ema"
+    with pytest.raises(ValueError, match="NO EMA"):
+        mod.resolve_config(bad_ema)
+
+    bad_rdm = TrainConfig()
+    bad_rdm.masking.name = "multiview"
+    bad_rdm.objective.name = "rdmreg"
+    bad_rdm.objective.extra["use_projector"] = False
+    with pytest.raises(ValueError, match="use_projector"):
+        mod.resolve_config(bad_rdm)
+
+
+def test_pretrain_image_ijepa_end_to_end_and_keep_last(tmp_path: Path) -> None:
+    mod = _load_recipe("pretrain_image")
+    save_dir = tmp_path / "ijepa_run"
+    mod.main(_tiny_ijepa_args(save_dir, keep_last=1))
+
+    # keep_last=1 prunes epoch_01.pt and keeps epoch_02.pt.
+    assert not (save_dir / "epoch_01.pt").exists()
+    ckpt_path = save_dir / "epoch_02.pt"
+    assert ckpt_path.exists()
+    assert (save_dir / "config.json").exists()
+
+    ckpt = torch.load(ckpt_path, map_location="cpu")
+    assert ckpt["format"] == mod.CHECKPOINT_FORMAT
+    assert ckpt["epoch"] == 2 and ckpt["global_step"] > 0
+    assert {"encoder", "predictor", "target", "optimizer", "config", "provenance"} <= set(ckpt)
+    assert "projector" not in ckpt
+    assert "dataset_fingerprint" in ckpt["provenance"]
+
+    # Online encoder and EMA target diverge slightly after updates (EMA lags online).
+    assert any(
+        not torch.equal(ckpt["encoder"][k], ckpt["target"][k])
+        for k in ckpt["encoder"]
+        if ckpt["encoder"][k].is_floating_point()
+    )
+
+    rows = _read_jsonl(save_dir / "metrics.jsonl")
+    train_rows = [r for r in rows if "loss" in r]
+    val_rows = [r for r in rows if "val_loss" in r]
+    assert len(train_rows) >= 2 and len(val_rows) == 2
+    for row in train_rows:
+        assert math.isfinite(float(row["loss"]))
+        assert math.isfinite(float(row["grad_norm"]))
+        assert float(row["eff_rank"]) > 1.0
+        assert float(row["emb_std"]) > 0.0
+        assert 0.996 <= float(row["momentum"]) <= 1.0
+    for row in val_rows:
+        assert math.isfinite(float(row["val_loss"]))
+        assert float(row["val_eff_rank"]) > 1.0
+
+
+def test_pretrain_image_imagefolder_temp_tensors(tmp_path: Path) -> None:
+    # Exercise ImageFolderDataset (.pt tensors, zero Pillow dep) + directory fingerprint.
+    data_root = tmp_path / "imgfolder"
+    gen = torch.Generator().manual_seed(7)
+    for cls_idx in range(2):
+        cls_dir = data_root / "train" / f"class_{cls_idx}"
+        cls_dir.mkdir(parents=True)
+        for sample_idx in range(10):
+            img = torch.randint(0, 256, (3, 32, 32), dtype=torch.uint8, generator=gen)
+            torch.save(img, cls_dir / f"img_{sample_idx:02d}.pt")
+
+    mod = _load_recipe("pretrain_image")
+    save_dir = tmp_path / "imgfolder_run"
+    args = _tiny_ijepa_args(save_dir, epochs=1)
+    # Replace synthetic with imagefolder pointing to data_root.
+    idx = args.index("--data.source")
+    args[idx + 1] = "imagefolder"
+    args.extend(["--data.path", str(data_root)])
+    mod.main(args)
+
+    ckpt = torch.load(save_dir / "epoch_01.pt", map_location="cpu")
+    fp = ckpt["provenance"]["dataset_fingerprint"]
+    assert fp["dir_files"] == 20 and len(fp["dir_sha256"]) == 64
+
+
+@pytest.mark.parametrize(
+    ("preset", "objective_name", "extra_args"),
+    [
+        ("lejepa_vit_s.yaml", "sigreg", {}),
+        ("rdmreg_vit_s.yaml", "rdmreg", {}),
+        ("lejepa_vit_s.yaml", "vicreg", {"objective.name": "vicreg", "objective.weight": "0.04"}),
+    ],
+)
+def test_pretrain_image_lejepa_and_rdmreg_no_ema(
+    tmp_path: Path, preset: str, objective_name: str, extra_args: dict[str, str]
+) -> None:
+    mod = _load_recipe("pretrain_image")
+    save_dir = tmp_path / f"run_{objective_name}"
+    mod.main(_tiny_multiview_args(preset, save_dir, **extra_args))
+
+    ckpt = torch.load(save_dir / "epoch_02.pt", map_location="cpu")
+    assert ckpt["format"] == mod.CHECKPOINT_FORMAT
+    assert ckpt["config"]["objective"]["name"] == objective_name
+    assert "encoder" in ckpt and "projector" in ckpt
+    # Multi-view anti-collapse modes use NO EMA teacher and NO masked predictor.
+    assert "target" not in ckpt and "predictor" not in ckpt
+
+    rows = _read_jsonl(save_dir / "metrics.jsonl")
+    train_rows = [r for r in rows if "loss" in r]
+    val_rows = [r for r in rows if "val_loss" in r]
+    assert len(train_rows) >= 2 and len(val_rows) == 2
+    for row in train_rows:
+        assert math.isfinite(float(row["loss"]))
+        assert math.isfinite(float(row["pred_loss"]))
+        assert math.isfinite(float(row["reg_loss"]))
+        assert "momentum" not in row
+        assert float(row["eff_rank"]) > 1.0
+        assert float(row["emb_std"]) > 0.0
+        if objective_name == "rdmreg":
+            assert 0.0 < float(row["rdm_active_frac"]) <= 1.0
+        if objective_name == "vicreg":
+            assert math.isfinite(float(row["vicreg_std"]))
+            assert math.isfinite(float(row["vicreg_cov"]))
+
+
+@pytest.mark.parametrize("mode", ["ijepa", "lejepa"])
+def test_pretrain_image_exact_resume(tmp_path: Path, mode: str) -> None:
+    mod = _load_recipe("pretrain_image")
+    full_dir = tmp_path / f"{mode}_full"
+    resumed_dir = tmp_path / f"{mode}_resumed"
+
+    def make_args(save_dir: Path, **extra: object) -> list[str]:
+        if mode == "ijepa":
+            return _tiny_ijepa_args(save_dir, **extra)
+        return _tiny_multiview_args("lejepa_vit_s.yaml", save_dir, **extra)
+
+    # Continuous 2-epoch run.
+    mod.main(make_args(full_dir, epochs=2))
+
+    # Resumed epoch 2 starting from epoch_01.pt of the continuous run.
+    mod.main(make_args(resumed_dir, epochs=2, resume=str(full_dir / "epoch_01.pt")))
+
+    full_ckpt = torch.load(full_dir / "epoch_02.pt", map_location="cpu")
+    resumed_ckpt = torch.load(resumed_dir / "epoch_02.pt", map_location="cpu")
+    assert full_ckpt["global_step"] == resumed_ckpt["global_step"]
+
+    parts = ("encoder", "predictor", "target") if mode == "ijepa" else ("encoder", "projector")
+    for part in parts:
+        for key in full_ckpt[part]:
+            assert torch.allclose(
+                full_ckpt[part][key], resumed_ckpt[part][key], atol=1e-6, rtol=0.0
+            ), f"Weight mismatch in {part}.{key}"
+
+    # Step-by-step losses for epoch 2 must match within <= 1e-6.
+    full_e2 = [
+        r for r in _read_jsonl(full_dir / "metrics.jsonl") if r["epoch"] == 2 and "loss" in r
+    ]
+    resumed_e2 = [
+        r for r in _read_jsonl(resumed_dir / "metrics.jsonl") if r["epoch"] == 2 and "loss" in r
+    ]
+    assert len(full_e2) == len(resumed_e2) and len(full_e2) > 0
+    for r_full, r_res in zip(full_e2, resumed_e2, strict=True):
+        assert r_full["step"] == r_res["step"]
+        assert float(r_full["loss"]) == pytest.approx(float(r_res["loss"]), abs=1e-6)
+        assert float(r_full["pred_loss"]) == pytest.approx(float(r_res["pred_loss"]), abs=1e-6)
+
+
+def test_pretrain_image_resume_rejects_mismatched_config(tmp_path: Path) -> None:
+    mod = _load_recipe("pretrain_image")
+    base_dir = tmp_path / "base"
+    mod.main(_tiny_ijepa_args(base_dir, epochs=1))
+    ckpt_path = base_dir / "epoch_01.pt"
+
+    with pytest.raises(SystemExit, match="mismatch"):
+        mod.main(
+            _tiny_ijepa_args(
+                tmp_path / "bad_lr",
+                epochs=1,
+                resume=str(ckpt_path),
+                **{"optim.lr": "5e-4"},
+            )
+        )
+
+    with pytest.raises(SystemExit, match="mismatch"):
+        mod.main(
+            _tiny_ijepa_args(
+                tmp_path / "bad_seed",
+                epochs=1,
+                resume=str(ckpt_path),
+                **{"system.seed": "99"},
+            )
+        )
+
+    # Unknown checkpoint format is also refused loudly.
+    bad_ckpt = torch.load(ckpt_path, map_location="cpu")
+    bad_ckpt["format"] = "cleanjepa.unknown/v99"
+    bad_path = tmp_path / "bad_fmt.pt"
+    torch.save(bad_ckpt, bad_path)
+    with pytest.raises(SystemExit, match="format mismatch"):
+        mod.main(_tiny_ijepa_args(tmp_path / "bad_fmt_run", epochs=1, resume=str(bad_path)))
+
+
+@pytest.mark.parametrize("method", ["ijepa", "lejepa", "rdmreg"])
+@pytest.mark.parametrize("amp", ["none", "bf16"])
+def test_bench_speed_image_pretrain_smoke(tmp_path: Path, method: str, amp: str) -> None:
+    out = tmp_path / f"bench_{method}_{amp}.json"
+    argv = [
+        "--mode",
+        "image_pretrain",
+        "--method",
+        method,
+        "--amp",
+        amp,
+        "--img-size",
+        "32",
+        "--patch-size",
+        "8",
+        "--embed-dim",
+        "32",
+        "--enc-depth",
+        "1",
+        "--enc-heads",
+        "4",
+        "--pred-depth",
+        "1",
+        "--pred-heads",
+        "4",
+        "--pred-dim",
+        "16",
+        "--projector-hidden-dim",
+        "64",
+        "--batch-size",
+        "4",
+        "--num-targets",
+        "2",
+        "--num-global-views",
+        "2",
+        "--num-local-views",
+        "2",
+        "--num-proj",
+        "32",
+        "--warmup",
+        "0",
+        "--steps",
+        "2",
+        "--out",
+        str(out),
+    ]
+    _load_recipe("bench_speed").main(argv)
+    result = json.loads(out.read_text(encoding="utf-8"))
+    assert result["mode"] == "image_pretrain"
+    assert result["method"] == method
+    assert result["p10_ms"] <= result["median_ms"] <= result["p90_ms"]
+    assert result["images_per_s"] > 0.0
+    assert result["params_m"] >= 0.0
+    assert "peak_memory_mb" in result and "provenance" in result
