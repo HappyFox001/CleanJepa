@@ -75,6 +75,16 @@ from cleanjepa.hub import (
     save_pretrained,
 )
 
+# Masking
+from cleanjepa.masking import (
+    MultiBlock2DMasker,
+    MultiBlock3DMasker,
+    MultiViewGenerator,
+    build_masker,
+    list_maskers,
+    register_masker,
+)
+
 # Models
 from cleanjepa.models import (
     ACPredictor,
@@ -108,6 +118,13 @@ from cleanjepa.planners import (
     MPCPolicy,
     MPPISolver,
     build_planner,
+)
+
+# Probes
+from cleanjepa.probes import (
+    extract_features,
+    knn_evaluate,
+    linear_probe_evaluate,
 )
 
 # Provenance
@@ -195,6 +212,13 @@ __all__ = [
     "from_pretrained",
     "load_official_ijepa_encoder",
     "save_pretrained",
+    # Masking
+    "MultiBlock2DMasker",
+    "MultiBlock3DMasker",
+    "MultiViewGenerator",
+    "build_masker",
+    "list_maskers",
+    "register_masker",
     # Models
     "ACPredictor",
     "ActionEmbedder",
@@ -224,6 +248,10 @@ __all__ = [
     "MPCPolicy",
     "MPPISolver",
     "build_planner",
+    # Probes
+    "extract_features",
+    "knn_evaluate",
+    "linear_probe_evaluate",
     # Provenance
     "file_fingerprint",
     "run_metadata",
