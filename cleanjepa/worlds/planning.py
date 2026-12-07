@@ -16,6 +16,7 @@ from __future__ import annotations
 from typing import Protocol
 
 import torch
+import torch.nn.functional as F
 
 from cleanjepa.worlds.grid9 import ACTIONS, to_discrete
 from cleanjepa.worlds.grid9 import sample_tasks as grid9_tasks
@@ -25,7 +26,7 @@ from cleanjepa.worlds.toy import step as toy_step
 
 
 class Policy(Protocol):
-    """What `rollout` drives: `MPCPolicy`, `RandomPolicy`, or any object with these methods."""
+    """What `rollout` drives: `MPCPolicy`, `RandomPolicy`, `LookupPolicy`, or any object with these methods."""
 
     def set_goal(self, goal_frames: torch.Tensor) -> None: ...
 
@@ -127,6 +128,79 @@ class RandomPolicy:
 
     def act(self, frames: torch.Tensor, active: torch.Tensor) -> torch.Tensor:
         return self.world.random_actions(self.generator)
+
+    def record(self, executed: torch.Tensor) -> None:
+        pass
+
+
+def thumbnails(frames: torch.Tensor, pool: int = 8) -> torch.Tensor:
+    """Shrink frames to the mean color of each `pool` x `pool` pixel square.
+
+    Args:
+        frames: (N, 3, H, W) uint8.
+        pool: Side of the squares in pixels (Grid9: 8, one cell).
+
+    Returns:
+        (N, 3 * (H // pool) * (W // pool)) float64 in [0, 1].
+    """
+    return F.avg_pool2d(frames.double() / 255, pool).flatten(1)
+
+
+class LookupPolicy:
+    """Copy recorded actions: the memory level of a planning task. It has no model.
+
+    At each step it searches the recorded episodes for the stretch that fits in the steps left, starts
+    most like the current frame, and ends most like the goal frame (Euclidean distances between
+    `thumbnails`), and plays the action recorded at the start of that stretch. Then it searches again
+    from the frame that action leads to. Of equally good stretches the shortest wins, and stretches
+    that are still tied are drawn at random.
+
+    Args:
+        frames: (E, T, D) `thumbnails` of E recorded episodes, padded to T frames.
+        actions: (E, T, A) raw action recorded at each frame.
+        lengths: (E,) frames per episode; the frames after them are padding and are never used.
+        budget: Steps per task, the `budget` that `rollout` is called with.
+        generator: Draws among tied stretches.
+        pool: The `pool` that `frames` were shrunk with.
+    """
+
+    STEP_COST = 0.003  # Distance per step of a stretch: enough to order stretches that match equally well.
+    TIE = 1e-4  # Stretches whose costs differ by less are tied (below one step's cost).
+
+    def __init__(
+        self,
+        frames: torch.Tensor,
+        actions: torch.Tensor,
+        lengths: torch.Tensor,
+        budget: int,
+        generator: torch.Generator,
+        pool: int = 8,
+    ):
+        self.shape = frames.shape[:2]  # (E, T)
+        self.frames, self.actions = frames.double().flatten(0, 1), actions.float()
+        self.padding = torch.arange(self.shape[1]) >= lengths[:, None]  # (E, T)
+        self.time = self.STEP_COST * torch.arange(self.shape[1], dtype=torch.float64)
+        self.budget, self.generator, self.pool = budget, generator, pool
+
+    def _distance(self, frames: torch.Tensor) -> torch.Tensor:
+        """(B, 3, H, W) uint8 -> (B, E, T) distance to every recorded frame."""
+        return torch.cdist(thumbnails(frames, self.pool), self.frames).reshape(-1, *self.shape)
+
+    def set_goal(self, goal_frames: torch.Tensor) -> None:
+        # Adding each frame's time here lets one sliding minimum in `act` cover stretches of every length.
+        self.to_goal = self._distance(goal_frames).masked_fill(self.padding, float("inf")) + self.time
+        self.left = self.budget
+
+    def act(self, frames: torch.Tensor, active: torch.Tensor) -> torch.Tensor:
+        left = max(self.left, 1)
+        ends = F.pad(self.to_goal[active][..., 1:], (0, left), value=float("inf"))
+        ends = -F.max_pool1d(-ends, left, stride=1)[..., :-1]  # (b, E, T - 1) best end in the `left` frames after each start.
+        cost = self._distance(frames[active])[..., :-1] + ends - self.time[:-1]
+        cost = cost + self.TIE * torch.rand(cost.shape, generator=self.generator, dtype=cost.dtype)
+        action = torch.zeros(len(active), self.actions.size(-1))
+        action[active] = self.actions[:, :-1].flatten(0, 1)[cost.flatten(1).argmin(dim=1)]
+        self.left -= 1
+        return action
 
     def record(self, executed: torch.Tensor) -> None:
         pass

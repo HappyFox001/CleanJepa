@@ -11,9 +11,11 @@ from __future__ import annotations
 from cleanjepa.worlds.grid9 import Grid9World
 from cleanjepa.worlds.planning import (
     Grid9PlanningWorld,
+    LookupPolicy,
     PlanningWorld,
     RandomPolicy,
     ToyPlanningWorld,
+    thumbnails,
 )
 from cleanjepa.worlds.swm import SwmPlanningWorld
 from cleanjepa.worlds.toy import oracle_action, render, step
@@ -21,6 +23,7 @@ from cleanjepa.worlds.toy import oracle_action, render, step
 __all__ = [
     "Grid9PlanningWorld",
     "Grid9World",
+    "LookupPolicy",
     "PlanningWorld",
     "RandomPolicy",
     "SwmPlanningWorld",
@@ -28,4 +31,5 @@ __all__ = [
     "oracle_action",
     "render",
     "step",
+    "thumbnails",
 ]

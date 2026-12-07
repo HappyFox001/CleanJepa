@@ -553,6 +553,46 @@ def test_grid9_oracle_reaches_every_goal_in_the_fewest_moves(level):
     assert not still["success"].any() and torch.equal(still["final_l1"], gap.float())
 
 
+def test_lookup_policy_replays_the_recorded_way_to_each_goal():
+    """Each task has one recorded walk from its start to its goal, so the lookup takes exactly as many moves."""
+    from cleanjepa.worlds import Grid9World, LookupPolicy, thumbnails
+    from cleanjepa.worlds.grid9 import ACTIONS
+
+    B = 8
+    tasks = Grid9PlanningWorld("l0", B, seed=0)
+    gap = tasks.goal_cell - tasks.start.agent  # (B, 2)
+    rows, fewest = gap[:, 0].abs(), gap.abs().sum(1)
+    assert fewest.min() < fewest.max()
+    down, right = 1 + (gap[:, 0] > 0).long(), 3 + (gap[:, 1] > 0).long()  # Move indices of ACTIONS.
+
+    # Episode b walks from start b to goal b, rows first, and is fewest[b] + 1 frames long.
+    T = int(fewest.max()) + 3
+    frames, moves = torch.empty(B, T, 243, dtype=torch.float64), torch.zeros(B, T, dtype=torch.long)
+    world = Grid9World("l0", B)
+    world.agent = tasks.start.agent.clone()
+    for t in range(T):
+        frames[:, t] = thumbnails(world.render())
+        moves[:, t] = torch.where(t < rows, down, torch.where(t < fewest, right, 0))
+        world.step(moves[:, t])
+    # Padding that would win if it were used: the start, then the goal one frame later, by a move away from the goal.
+    for b in range(B):
+        end = int(fewest[b]) + 1
+        frames[b, end], frames[b, end + 1] = frames[b, 0], frames[b, end - 1]
+        moves[b, end] = int(moves[b, 0]) + (1 if moves[b, 0] % 2 else -1)  # The opposite move.
+
+    def lookup(budget):
+        generator = torch.Generator().manual_seed(0)
+        return LookupPolicy(frames, ACTIONS[moves].float(), fewest + 1, budget, generator)
+
+    out = tasks.rollout(lookup(int(fewest.max())), budget=int(fewest.max()))
+    assert out["success"].all() and torch.equal(out["steps"], fewest)
+
+    # A walk that does not fit in the budget is not replayed to its end.
+    short = int(fewest.min())
+    out = tasks.rollout(lookup(short), budget=short)
+    assert torch.equal(out["success"], fewest <= short)
+
+
 def test_grid9_push_tasks_move_the_block():
     from cleanjepa.worlds.grid9 import sample_tasks
 
