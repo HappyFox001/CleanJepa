@@ -1,0 +1,51 @@
+# LeJEPA ViT-S/16 preset (multi-view prediction + SIGReg, no EMA teacher)
+encoder:
+  name: vit
+  img_size: 224
+  patch_size: 16
+  embed_dim: 384
+  depth: 12
+  heads: 6
+
+predictor:
+  name: masked
+  embed_dim: 384
+  pred_dim: 192
+  depth: 4
+  heads: 6
+  num_tokens: 196
+
+masking:
+  name: multiview
+  num_global_views: 2
+  num_local_views: 6
+
+objective:
+  name: sigreg
+  weight: 0.05
+  num_proj: 1024
+  token_mode: framemean
+  quadrature: trapezoid
+
+optim:
+  optimizer: adamw
+  lr: 5.0e-4
+  min_lr: 1.0e-6
+  weight_decay: 0.05
+  weight_decay_end: 0.05
+  warmup_epochs: 10
+  betas: [0.9, 0.95]
+  schedule: cosine
+
+data:
+  source: imagefolder
+  batch_size: 128
+  num_workers: 8
+
+system:
+  amp: bf16
+  compile: false
+  seed: 0
+
+epochs: 100
+save_dir: runs/lejepa_vit_s

@@ -1,9 +1,9 @@
-"""Encoder registry: build the image encoder a training config describes.
+"""Encoder registry: build the modality encoder a training config describes.
 
 `JEPAWorldModel` accepts any encoder with the `ViTEncoder` interface (`embed_dim`, `grid_size`,
-`forward(pixels, return_tokens, pool)`). This registry makes that promise work for checkpoints too:
-`recipes/train_wm.py` builds the encoder through `build_encoder`, and `cleanjepa.checkpoint`
-rebuilds it from the saved `args["encoder"]`, so a third-party encoder can train, save, and be
+`forward(pixels, return_tokens, pool)`). This registry makes that promise work for checkpoints and
+typed configs too: recipes build encoders through `build_encoder`, and `cleanjepa.checkpoint`
+rebuilds them from the saved `args["encoder"]`, so a third-party encoder can train, save, and be
 evaluated without a hard-coded branch.
 
 A module registers its encoder at import time:
@@ -24,17 +24,36 @@ caller did not name, which keeps `torch.load`'s weights-only protection meaningf
 
 from __future__ import annotations
 
+import dataclasses
 import importlib
 from collections.abc import Callable, Iterable, Mapping
+from typing import Any
 
 from torch import nn
 
+from cleanjepa.configs.schema import EncoderConfig
 from cleanjepa.models.dinov2 import FrozenDINOv2Encoder
+from cleanjepa.models.video_vit import VideoViTEncoder
 from cleanjepa.models.vit import ViTEncoder
 
 EncoderBuilder = Callable[[Mapping[str, object]], nn.Module]
 
 ENCODERS: dict[str, EncoderBuilder] = {}
+
+
+def _as_encoder_mapping(cfg: Mapping[str, object] | EncoderConfig) -> Mapping[str, object]:
+    if isinstance(cfg, Mapping):
+        return cfg
+    if dataclasses.is_dataclass(cfg) and not isinstance(cfg, type):
+        raw: dict[str, Any] = {f.name: getattr(cfg, f.name) for f in dataclasses.fields(cfg)}
+        extra = raw.pop("extra", {}) or {}
+        mapped: dict[str, Any] = {**extra, **raw}
+        mapped["encoder"] = mapped.get("name", "vit")
+        mapped.setdefault("enc_depth", mapped.get("depth"))
+        mapped.setdefault("enc_heads", mapped.get("heads"))
+        mapped.setdefault("encoder_module", mapped.get("modules", []))
+        return mapped
+    raise TypeError(f"Expected Mapping or EncoderConfig, got {type(cfg).__name__}")
 
 
 def register_encoder(name: str, builder: EncoderBuilder) -> None:
@@ -43,15 +62,19 @@ def register_encoder(name: str, builder: EncoderBuilder) -> None:
     Re-registering a name raises, so a typo cannot silently replace a built-in encoder.
 
     Args:
-        name: Value stored in `args["encoder"]` and read back from checkpoints.
-        builder: Callable that maps the resolved config (a mapping) to an `nn.Module` exposing
-            `embed_dim`, `grid_size`, and `forward(pixels, return_tokens, pool)`.
+        name: Value stored in `args["encoder"]` / `EncoderConfig.name` and read back from checkpoints.
+        builder: Callable that maps the resolved config (a mapping) to an `nn.Module`.
     """
     if not name:
         raise ValueError("encoder name must not be empty")
     if name in ENCODERS:
         raise ValueError(f"encoder {name!r} is already registered")
     ENCODERS[name] = builder
+
+
+def list_encoders() -> list[str]:
+    """Return the sorted names of all registered encoders."""
+    return sorted(ENCODERS)
 
 
 def import_encoder_modules(modules: Iterable[str]) -> None:
@@ -64,13 +87,11 @@ def import_encoder_modules(modules: Iterable[str]) -> None:
         importlib.import_module(module)
 
 
-def build_encoder(cfg: Mapping[str, object]) -> nn.Module:
-    """Build the encoder named by `cfg["encoder"]` (default "vit").
+def build_encoder(cfg: Mapping[str, object] | EncoderConfig) -> nn.Module:
+    """Build the encoder named by `cfg["encoder"]` or `EncoderConfig.name` (default "vit").
 
     Args:
-        cfg: Resolved training config with `img_size`, `patch_size`, and the keys the registered
-            builder reads. `cfg["encoder_module"]`, when present, names the modules that registered
-            the encoder in training; it is only quoted in the error for an unknown name.
+        cfg: Resolved training config mapping or `EncoderConfig`.
 
     Returns:
         The encoder module, not yet moved to a device or wrapped in DDP.
@@ -78,28 +99,51 @@ def build_encoder(cfg: Mapping[str, object]) -> nn.Module:
     Raises:
         ValueError: the name is not registered, or the builder's config keys are missing.
     """
-    name = str(cfg.get("encoder", "vit"))
+    mapping = _as_encoder_mapping(cfg)
+    name = str(mapping.get("encoder", mapping.get("name", "vit")))
     builder = ENCODERS.get(name)
     if builder is None:
         hint = "import the module that calls register_encoder first (recipes: --encoder-module MODULE)"
-        modules = cfg.get("encoder_module") or []
+        modules = mapping.get("encoder_module") or []
         if modules:
             flags = " ".join(f"--encoder-module {module}" for module in modules)
             hint = f"it was trained with {flags}; pass the same flag or import that module first"
         raise ValueError(f"Unknown encoder {name!r}; registered encoders are {sorted(ENCODERS)}: {hint}.")
     try:
-        return builder(cfg)
+        return builder(mapping)
     except KeyError as error:
         raise ValueError(f"encoder {name!r} needs config key {error.args[0]!r}") from error
 
 
 def _build_vit(cfg: Mapping[str, object]) -> nn.Module:
+    depth = cfg["enc_depth"] if "enc_depth" in cfg else cfg["depth"]
+    heads = cfg["enc_heads"] if "enc_heads" in cfg else cfg["heads"]
     return ViTEncoder(
         img_size=int(cfg["img_size"]),
         patch_size=int(cfg["patch_size"]),
+        in_chans=int(cfg.get("in_chans", 3)),
         embed_dim=int(cfg["embed_dim"]),
-        depth=int(cfg["enc_depth"]),
-        heads=int(cfg["enc_heads"]),
+        depth=int(depth),
+        heads=int(heads),
+        mlp_ratio=float(cfg.get("mlp_ratio", 4.0)),
+        dropout=float(cfg.get("dropout", 0.0)),
+    )
+
+
+def _build_video_vit(cfg: Mapping[str, object]) -> nn.Module:
+    depth = cfg["enc_depth"] if "enc_depth" in cfg else cfg["depth"]
+    heads = cfg["enc_heads"] if "enc_heads" in cfg else cfg["heads"]
+    return VideoViTEncoder(
+        num_frames=int(cfg["num_frames"]),
+        img_size=int(cfg["img_size"]),
+        patch_size=int(cfg["patch_size"]),
+        tubelet_size=int(cfg.get("tubelet_size", 2)),
+        in_chans=int(cfg.get("in_chans", 3)),
+        embed_dim=int(cfg["embed_dim"]),
+        depth=int(depth),
+        heads=int(heads),
+        mlp_ratio=float(cfg.get("mlp_ratio", 4.0)),
+        dropout=float(cfg.get("dropout", 0.0)),
     )
 
 
@@ -111,4 +155,5 @@ def _build_dinov2(cfg: Mapping[str, object]) -> nn.Module:
 
 
 register_encoder("vit", _build_vit)
+register_encoder("video_vit", _build_video_vit)
 register_encoder("dinov2", _build_dinov2)

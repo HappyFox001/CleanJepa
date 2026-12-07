@@ -19,6 +19,9 @@ Repository = "https://github.com/HappyFox001/CleanJepa"
 Issues = "https://github.com/HappyFox001/CleanJepa/issues"
 
 [project.optional-dependencies]
+configs = [
+    "pyyaml>=6.0",
+]
 export = [
     "safetensors>=0.4",
 ]
@@ -32,6 +35,7 @@ logging = [
     "wandb>=0.16",
 ]
 dev = [
+    "pyyaml>=6.0",
     "safetensors>=0.4",
     "pytest>=8.0",
     "ruff>=0.4",

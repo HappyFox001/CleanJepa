@@ -1,0 +1,56 @@
+# V-JEPA ViT-L/16 preset (Bardes et al., 2024)
+encoder:
+  name: video_vit
+  num_frames: 16
+  tubelet_size: 2
+  img_size: 224
+  patch_size: 16
+  embed_dim: 1024
+  depth: 24
+  heads: 16
+
+predictor:
+  name: masked
+  embed_dim: 1024
+  pred_dim: 384
+  depth: 12
+  heads: 12
+  num_tokens: 1568
+  num_mask_tokens: 2
+  zero_init_mask_tokens: true
+
+masking:
+  name: multiblock_3d
+  num_targets: 8
+  target_scale: [0.15, 0.2]
+  context_scale: [0.85, 1.0]
+  aspect_ratio: [0.75, 1.5]
+  min_keep: 10
+
+objective:
+  name: ema
+  ema_start: 0.998
+  ema_end: 1.0
+
+optim:
+  optimizer: adamw
+  lr: 6.25e-4
+  min_lr: 1.0e-6
+  weight_decay: 0.04
+  weight_decay_end: 0.4
+  warmup_epochs: 12
+  betas: [0.9, 0.95]
+  schedule: cosine
+
+data:
+  source: hdf5
+  batch_size: 64
+  num_workers: 8
+
+system:
+  amp: bf16
+  compile: false
+  seed: 0
+
+epochs: 100
+save_dir: runs/vjepa_vit_l

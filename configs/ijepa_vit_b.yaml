@@ -1,0 +1,54 @@
+# I-JEPA ViT-B/16 preset (Assran et al., 2023)
+encoder:
+  name: vit
+  img_size: 224
+  patch_size: 16
+  embed_dim: 768
+  depth: 12
+  heads: 12
+
+predictor:
+  name: masked
+  embed_dim: 768
+  pred_dim: 384
+  depth: 6
+  heads: 12
+  num_tokens: 196
+  num_mask_tokens: 1
+  zero_init_mask_tokens: false
+
+masking:
+  name: multiblock_2d
+  num_targets: 4
+  target_scale: [0.15, 0.2]
+  context_scale: [0.85, 1.0]
+  aspect_ratio: [0.75, 1.5]
+  min_keep: 10
+
+objective:
+  name: ema
+  ema_start: 0.996
+  ema_end: 1.0
+
+optim:
+  optimizer: adamw
+  lr: 1.0e-3
+  min_lr: 1.0e-6
+  weight_decay: 0.04
+  weight_decay_end: 0.4
+  warmup_epochs: 40
+  betas: [0.9, 0.95]
+  schedule: cosine
+
+data:
+  source: imagefolder
+  batch_size: 128
+  num_workers: 8
+
+system:
+  amp: bf16
+  compile: false
+  seed: 0
+
+epochs: 300
+save_dir: runs/ijepa_vit_b
