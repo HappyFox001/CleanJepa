@@ -116,6 +116,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="image_pretrain ijepa: target blocks per image.",
     )
     p.add_argument(
+        "--fixed-context-len",
+        type=int,
+        default=None,
+        help="image_pretrain ijepa: fixed context length for static-shape benchmarking.",
+    )
+    p.add_argument(
+        "--fixed-target-len",
+        type=int,
+        default=None,
+        help="image_pretrain ijepa: fixed per-block target length for static-shape benchmarking.",
+    )
+    p.add_argument(
         "--num-global-views",
         type=int,
         default=2,
@@ -171,10 +183,24 @@ def _benchmark_image_pretrain(
             heads=pred_heads,
         ).to(device)
         min_keep = min(10, max(1, encoder.num_patches // 4))
+        k_targets = max(1, args.num_targets)
+        keep_floor = min(max(1, min_keep), max(1, encoder.num_patches - k_targets))
+        max_mb = max(1, (encoder.num_patches - keep_floor) // k_targets)
+        default_mb = min(max(1, int(round(encoder.num_patches * 0.15))), max_mb)
+        fixed_target_len = (
+            args.fixed_target_len if args.fixed_target_len is not None else default_mb
+        )
+        remaining = max(1, encoder.num_patches - k_targets * fixed_target_len)
+        default_mc = min(max(keep_floor, int(round(encoder.num_patches * 0.35))), remaining)
+        fixed_context_len = (
+            args.fixed_context_len if args.fixed_context_len is not None else default_mc
+        )
         masker = MultiBlock2DMasker(
             grid_size=encoder.grid_size,
             num_targets=args.num_targets,
             min_keep=min_keep,
+            fixed_context_len=fixed_context_len,
+            fixed_target_len=fixed_target_len,
         )
         enc_run = maybe_compile(encoder, args.compile)
         pred_run = maybe_compile(predictor, args.compile)

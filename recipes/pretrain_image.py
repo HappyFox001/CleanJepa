@@ -129,6 +129,30 @@ RESUME_FREE_KEYS = {
 MAX_VAL_BATCHES = 20
 
 
+def default_fixed_mask_lens(
+    num_patches: int,
+    num_targets: int,
+    target_scale: tuple[float, float] = (0.15, 0.2),
+    min_keep: int = 10,
+) -> tuple[int, int]:
+    """Choose compile-safe `(fixed_context_len, fixed_target_len)` with `Mc + K * Mb <= N`.
+
+    `fixed_target_len` is the per-block token count `Mb`. Targets track the lower bound of
+    `target_scale` while reserving room for visible context tokens so `torch.compile` sees
+    constant tensor shapes across steps without recompilation.
+    """
+    k = max(1, num_targets)
+    keep_floor = min(max(1, min_keep), max(1, num_patches - k))
+    max_mb = max(1, (num_patches - keep_floor) // k)
+    raw_mb = max(1, int(round(num_patches * target_scale[0])))
+    fixed_target_len = min(raw_mb, max_mb)
+
+    remaining = max(1, num_patches - k * fixed_target_len)
+    raw_mc = max(keep_floor, int(round(num_patches * 0.35)))
+    fixed_context_len = min(raw_mc, remaining)
+    return fixed_context_len, fixed_target_len
+
+
 def resolve_config(cfg: TrainConfig) -> TrainConfig:
     """Validate and resolve derived defaults on `cfg` before training or resume checking.
 
@@ -154,6 +178,7 @@ def resolve_config(cfg: TrainConfig) -> TrainConfig:
         )
 
     if cfg.masking.name == "multiblock_2d":
+        num_patches: int | None = None
         if cfg.encoder.name == "vit":
             cfg.encoder.extra.setdefault("use_cls_token", False)
             if cfg.encoder.img_size % cfg.encoder.patch_size != 0:
@@ -164,6 +189,16 @@ def resolve_config(cfg: TrainConfig) -> TrainConfig:
             num_patches = (cfg.encoder.img_size // cfg.encoder.patch_size) ** 2
             if cfg.predictor.name == "masked":
                 cfg.predictor.num_tokens = num_patches
+        if cfg.system.compile:
+            n_tok = num_patches if num_patches is not None else cfg.predictor.num_tokens
+            default_mc, default_mb = default_fixed_mask_lens(
+                n_tok,
+                cfg.masking.num_targets,
+                cfg.masking.target_scale,
+                cfg.masking.min_keep,
+            )
+            cfg.masking.extra.setdefault("fixed_context_len", default_mc)
+            cfg.masking.extra.setdefault("fixed_target_len", default_mb)
         cfg.predictor.embed_dim = cfg.encoder.embed_dim
         cfg.predictor.extra.setdefault("independent_targets", False)
     else:

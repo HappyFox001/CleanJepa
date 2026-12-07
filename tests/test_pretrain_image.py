@@ -221,6 +221,61 @@ def test_presets_load_and_resolve_and_validate() -> None:
         mod.resolve_config(bad_rdm)
 
 
+def test_compile_mode_auto_sets_safe_fixed_mask_lengths() -> None:
+    mod = _load_recipe("pretrain_image")
+
+    # Known-answer checks across standard and tiny grids: Mc + K * Mb <= N.
+    cases = ((196, 4, 10), (256, 4, 10), (64, 4, 10), (16, 2, 2), (4, 2, 1))
+    for num_patches, k, min_keep in cases:
+        mc, mb = mod.default_fixed_mask_lens(num_patches, k, (0.15, 0.2), min_keep)
+        assert mc >= 1 and mb >= 1
+        assert mc + k * mb <= num_patches
+
+    # Non-compiled I-JEPA leaves fixed lengths unset; compiled I-JEPA auto-fills them.
+    eager_cfg = load_config(TrainConfig, REPO_ROOT / "configs" / "ijepa_vit_b.yaml")
+    eager_cfg.system.compile = False
+    mod.resolve_config(eager_cfg)
+    assert "fixed_context_len" not in eager_cfg.masking.extra
+    assert "fixed_target_len" not in eager_cfg.masking.extra
+
+    comp_cfg = load_config(TrainConfig, REPO_ROOT / "configs" / "ijepa_vit_b.yaml")
+    comp_cfg.system.compile = True
+    mod.resolve_config(comp_cfg)
+    mc = comp_cfg.masking.extra["fixed_context_len"]
+    mb = comp_cfg.masking.extra["fixed_target_len"]
+    assert mc == 69 and mb == 29 and mc + 4 * mb <= 196
+
+    # Explicit user overrides are preserved under compile=True.
+    custom_cfg = load_config(TrainConfig, REPO_ROOT / "configs" / "ijepa_vit_b.yaml")
+    custom_cfg.system.compile = True
+    custom_cfg.masking.extra["fixed_context_len"] = 64
+    custom_cfg.masking.extra["fixed_target_len"] = 30
+    mod.resolve_config(custom_cfg)
+    assert custom_cfg.masking.extra["fixed_context_len"] == 64
+    assert custom_cfg.masking.extra["fixed_target_len"] == 30
+
+
+def test_pretrain_image_ijepa_fixed_mask_lengths_end_to_end(tmp_path: Path) -> None:
+    mod = _load_recipe("pretrain_image")
+    save_dir = tmp_path / "ijepa_fixed"
+    args = _tiny_ijepa_args(save_dir, epochs=1)
+    args.extend(
+        [
+            "--set",
+            "masking.extra.fixed_context_len=6",
+            "--set",
+            "masking.extra.fixed_target_len=2",
+        ]
+    )
+    mod.main(args)
+    ckpt = torch.load(save_dir / "epoch_01.pt", map_location="cpu")
+    assert ckpt["config"]["masking"]["extra"]["fixed_context_len"] == 6
+    assert ckpt["config"]["masking"]["extra"]["fixed_target_len"] == 2
+    rows = _read_jsonl(save_dir / "metrics.jsonl")
+    train_rows = [r for r in rows if "loss" in r]
+    assert train_rows and all(math.isfinite(float(r["loss"])) for r in train_rows)
+
+
 def test_pretrain_image_ijepa_end_to_end_and_keep_last(tmp_path: Path) -> None:
     mod = _load_recipe("pretrain_image")
     save_dir = tmp_path / "ijepa_run"
