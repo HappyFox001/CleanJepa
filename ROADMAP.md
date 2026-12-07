@@ -20,9 +20,12 @@ apples-to-apples benchmarks — with a clean upgrade path to multi-GPU scaling a
 2. **Orthogonal JEPA primitives**: decouple `Modality Encoder` × `Masking / Conditioning` ×
    `Latent Predictor` × `Target / Anti-Collapse Objective` via lightweight registries so new
    combinations take one config change, not a new codebase.
-3. **Lightweight core, pluggable extras**: `pip install cleanjepa` keeps core model and objective
-   dependencies minimal (`torch`); modality datasets (`[vision]`, `[video]`, `[multimodal]`,
-   `[wm]`), Triton kernels (`[kernels]`), and logging remain optional extras.
+3. **Two-layer dependency policy**: modeling code (`models/`, `masking/`, `regularizers/`,
+   `planners/`) stays strictly pure PyTorch (`torch` only, no `einops` or black-box wrappers),
+   while `pip install cleanjepa` ships lightweight universal infrastructure (`torch`, `safetensors`,
+   `huggingface_hub`, `pyyaml`, `numpy`) so `from_pretrained` and YAML configs work out of the box.
+   Heavy, platform-sensitive, or modality-specific dependencies (`[vision]`, `[video]`,
+   `[multimodal]`, `[wm]`, `[kernels]`, `[logging]`) remain optional extras imported lazily.
 4. **Fair, reproducible evaluation**: every architecture and optimization is judged on unified
    benchmarks, strong non-trivial baselines (including retrieval/lookup baselines where appropriate),
    and measured speed and memory numbers.

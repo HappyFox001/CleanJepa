@@ -13,14 +13,17 @@ blocks with readable, explicit training and evaluation recipes.
 Current layout (evolved progressively per [ROADMAP.md](ROADMAP.md)):
 
 ```text
-cleanjepa/            # Library: minimal torch core, optional extras imported lazily
+cleanjepa/            # Library: pure-PyTorch modeling core + lightweight universal infra
+  configs/            # Typed dataclass schemas, YAML/JSON I/O, CLI overrides
   models/             # Encoders (ViT, VideoViT, frozen DINOv2), predictors, JEPAWorldModel, LeWAM
+  masking/            # Multi-block 2D/3D maskers and multi-view generators
   regularizers/       # SIGReg, RDMReg, VICReg, SADL, DSReg rotation head, EMA target encoder
   planners/           # CEM, MPPI, gradient planner, LeWAM planner, MPC policy, build_planner
   data/               # Datasets, matched pairs, episode splits, --data resolution (local or Hub)
   worlds/             # Planning worlds behind one interface (toy square, Grid9, swm adapter)
   accel.py            # Fast math, determinism, compile, fused AdamW, GPU pixel normalization
-  checkpoint.py       # Checkpoints and safetensors export: build_world_model, load_world_model
+  checkpoint.py       # Legacy v1 world-model checkpoints: build_world_model, load_world_model
+  hub.py              # cleanjepa/v2 safetensors Hub format, from_pretrained, official weight loaders
   disentangle.py      # Post-hoc rotations of a frozen representation (DSReg, SplitJEPA), recovery scores
   distributed.py      # DDP setup and the differentiable all-gather
   evaluation.py       # Collapse diagnostics, rollout error
@@ -36,10 +39,13 @@ tests/                # One test file per area; shared fixtures in tests/helpers
 ## Setup
 
 ```bash
-pip install -e ".[dev,wm]"     # dev: pytest, ruff; wm: h5py, hdf5plugin, huggingface_hub, numpy
+pip install -e ".[dev,wm]"     # dev: pytest, ruff; wm: h5py, hdf5plugin
 ```
 
-Optional extras: `logging` (wandb).
+Core dependencies (`torch`, `safetensors`, `huggingface_hub`, `pyyaml`, `numpy`) install with
+`pip install -e .`. Optional extras: `vision` (`pillow`, `datasets`, `webdataset`), `video`,
+`multimodal`, `wm` (`h5py`, `hdf5plugin`), `kernels` (`triton`), `logging` (`wandb`), `dev`
+(`pytest`, `ruff`).
 
 ## Commands
 
@@ -58,9 +64,15 @@ PyTorch 2.1 (`test-min-versions`). CI is CPU-only.
 ## Architecture rules
 
 - **Library (`cleanjepa/`)**:
-  - Keep core model and objective modules depending only on `torch`. Optional dependencies (modality
-    data loaders, config CLI tools, `safetensors`, Triton kernels, logging) belong in
-    `pyproject.toml` extras and must be imported lazily inside the module or function that needs them.
+  - Two-layer dependency policy:
+    - **Modeling core**: `models/`, `masking/`, `regularizers/`, and `planners/` remain strictly
+      pure PyTorch (`torch` only — no `einops`, no black-box wrappers, no third-party ML frameworks).
+    - **Package core & optional extras**: `pip install cleanjepa` ships lightweight universal
+      infrastructure (`torch`, `safetensors`, `huggingface_hub`, `pyyaml`, `numpy`) so
+      `from_pretrained`, safetensors bundles, and YAML configs work out of the box. Heavy,
+      platform-sensitive, or modality-specific dependencies (`[vision]`, `[video]`, `[multimodal]`,
+      `[wm]`, `[kernels]`, `[logging]`) belong in `pyproject.toml` extras and must be imported
+      lazily inside the module or function that needs them.
   - Prefer orthogonal, registry-driven primitives (`encoders`, `masking`, `predictors`,
     `regularizers`/`objectives`, `planners`) over per-paper `if/elif` branching.
   - Modules are flat and self-contained (no deep inheritance) and never import from `recipes/`.
@@ -163,7 +175,7 @@ PyTorch 2.1 (`test-min-versions`). CI is CPU-only.
 ## Testing instructions
 
 - Add or update tests for every change, in the file for its area:
-  - `test_models.py`, `test_regularizers.py`, `test_planners.py`, `test_data.py`
+  - `test_models.py`, `test_regularizers.py`, `test_planners.py`, `test_data.py`, `test_hub.py`
   - `test_evaluation.py`, `test_train_wm.py`, `test_eval_wm.py`, `test_eval_latents.py`, `test_masked_recipes.py`,
     `test_infra.py`
   - `test_train_lewam.py`

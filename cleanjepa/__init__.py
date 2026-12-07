@@ -66,6 +66,15 @@ from cleanjepa.evaluation import (
     rollout_mse,
 )
 
+# Hub & pretrained weights
+from cleanjepa.hub import (
+    HUB_FORMAT,
+    convert_official_ijepa_state_dict,
+    from_pretrained,
+    load_official_ijepa_encoder,
+    save_pretrained,
+)
+
 # Models
 from cleanjepa.models import (
     ACPredictor,
@@ -180,6 +189,12 @@ __all__ = [
     "effective_rank",
     "latent_diagnostics",
     "rollout_mse",
+    # Hub & pretrained weights
+    "HUB_FORMAT",
+    "convert_official_ijepa_state_dict",
+    "from_pretrained",
+    "load_official_ijepa_encoder",
+    "save_pretrained",
     # Models
     "ACPredictor",
     "ActionEmbedder",

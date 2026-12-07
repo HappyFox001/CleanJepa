@@ -11,6 +11,10 @@ license = { file = "LICENSE" }
 requires-python = ">=3.10"
 dependencies = [
     "torch>=2.1",
+    "safetensors>=0.4",
+    "huggingface_hub>=0.25",
+    "pyyaml>=6.0",
+    "numpy>=1.24",
 ]
 
 [project.urls]
@@ -19,27 +23,34 @@ Repository = "https://github.com/HappyFox001/CleanJepa"
 Issues = "https://github.com/HappyFox001/CleanJepa/issues"
 
 [project.optional-dependencies]
-configs = [
-    "pyyaml>=6.0",
+vision = [
+    "pillow>=10.0",
+    "datasets>=2.18",
+    "webdataset>=0.2",
 ]
-export = [
-    "safetensors>=0.4",
+video = [
+    # Reserved for video decoding backends (v0.6).
+]
+multimodal = [
+    # Reserved for multimodal tokenizers and dataset adapters (v0.7).
 ]
 wm = [
     "h5py>=3.10",
     "hdf5plugin>=4.4",
-    "huggingface_hub>=0.34",  # `--data <owner>/<repo>/<file>` downloads from the Hugging Face Hub
-    "numpy>=1.24",
+]
+kernels = [
+    "triton>=2.1",
 ]
 logging = [
     "wandb>=0.16",
 ]
 dev = [
-    "pyyaml>=6.0",
-    "safetensors>=0.4",
     "pytest>=8.0",
     "ruff>=0.4",
 ]
+# Legacy extra names kept as empty aliases now that pyyaml and safetensors are core dependencies.
+configs = []
+export = []
 
 [tool.setuptools.packages.find]
 include = ["cleanjepa*"]
