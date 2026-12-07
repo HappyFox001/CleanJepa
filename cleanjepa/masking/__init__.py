@@ -107,6 +107,7 @@ def _build_multiblock_2d(cfg: Mapping[str, object]) -> MultiBlock2DMasker:
         grid_size = int(grid)
 
     fixed_ctx = cfg.get("fixed_context_len")
+    fixed_tgt = cfg.get("fixed_target_len")
     return MultiBlock2DMasker(
         grid_size=grid_size,
         num_targets=int(cfg.get("num_targets", 4)),
@@ -116,6 +117,7 @@ def _build_multiblock_2d(cfg: Mapping[str, object]) -> MultiBlock2DMasker:
         context_aspect_ratio=_as_pair(cfg.get("context_aspect_ratio"), (1.0, 1.0)),
         min_keep=int(cfg.get("min_keep", 10)),
         fixed_context_len=None if fixed_ctx is None else int(fixed_ctx),
+        fixed_target_len=None if fixed_tgt is None else int(fixed_tgt),
     )
 
 

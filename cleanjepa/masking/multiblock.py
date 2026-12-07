@@ -6,9 +6,10 @@ Papers:
   - "Revisiting Feature Prediction for Learning Visual Representations from Video"
     (V-JEPA, Bardes et al., 2024)
 
-Both maskers return dense, rectangular, batch-aligned int64 index tensors `(B, Mc)` and `(B, Mt)`
-so downstream encoders and predictors avoid ragged tensors and dynamic-shape `torch.compile` graph
-breaks. Context and target index sets are strictly disjoint for every sample in the batch.
+Both maskers are fully vectorized over the batch dimension and return dense, rectangular,
+batch-aligned int64 index tensors `(B, Mc)` and `(B, Mt)` so downstream encoders and predictors
+avoid ragged tensors and dynamic-shape `torch.compile` graph breaks. Context and target index sets
+are strictly disjoint for every sample in the batch.
 """
 
 from __future__ import annotations
@@ -55,27 +56,34 @@ def _rand_scalar(gen: torch.Generator | None) -> float:
     return float(torch.rand(1, generator=gen, device=dev).item())
 
 
-def _randint_scalar(low: int, high: int, gen: torch.Generator | None) -> int:
-    if high <= low + 1:
-        return low
-    dev = gen.device if gen is not None else torch.device("cpu")
-    return int(torch.randint(low, high, (1,), generator=gen, device=dev).item())
-
-
-def _trim_indices(
-    indices: list[torch.Tensor], keep: int, gen: torch.Generator | None
+def _randint_cpu(
+    low: int, high: int, shape: tuple[int, ...], gen: torch.Generator | None
 ) -> torch.Tensor:
-    """Trim each 1D index tensor in `indices` to `keep` elements (sorted) and stack to (B, keep)."""
+    if high <= low + 1:
+        return torch.full(shape, low, dtype=torch.long)
     dev = gen.device if gen is not None else torch.device("cpu")
-    trimmed: list[torch.Tensor] = []
-    for idx in indices:
-        n = idx.numel()
-        if n == keep:
-            trimmed.append(idx.sort().values)
-        else:
-            perm = torch.randperm(n, generator=gen, device=dev)[:keep].to(idx.device)
-            trimmed.append(idx[perm].sort().values)
-    return torch.stack(trimmed, dim=0)
+    out = torch.randint(low, high, shape, generator=gen, device=dev, dtype=torch.long)
+    return out.cpu() if out.device.type != "cpu" else out
+
+
+def _rand_cpu(shape: tuple[int, ...], gen: torch.Generator | None) -> torch.Tensor:
+    dev = gen.device if gen is not None else torch.device("cpu")
+    out = torch.rand(shape, generator=gen, device=dev, dtype=torch.float32)
+    return out.cpu() if out.device.type != "cpu" else out
+
+
+def _select_masked_indices(
+    mask: torch.Tensor, keep: int, gen: torch.Generator | None
+) -> torch.Tensor:
+    """Vectorized uniform random subset of `keep` True positions per row of `mask` (B, N).
+
+    Every True position receives an i.i.d. score in [0, 1) while False positions receive -1.0.
+    Since each row has >= `keep` True entries, `topk(keep)` selects a strictly valid uniform random
+    subset without replacement in a single batched op, returned sorted ascending as (B, keep).
+    """
+    scores = _rand_cpu(tuple(mask.shape), gen)
+    scores = scores.masked_fill(~mask, -1.0)
+    return scores.topk(keep, dim=1, largest=True, sorted=False).indices.sort(dim=1).values
 
 
 def _sample_block_size_2d(
@@ -103,40 +111,88 @@ def _sample_block_size_2d(
     return bh, bw
 
 
-def _place_block_2d(
+def _sample_fixed_target_block_2d(
+    h_grid: int,
+    w_grid: int,
+    fixed_target_len: int,
+    aspect_ratio: tuple[float, float],
+    gen: torch.Generator | None,
+) -> tuple[int, int]:
+    """Choose a 2D block `(bh, bw)` fitting inside `(h_grid, w_grid)` for `fixed_target_len`.
+
+    Prefers exact factor pairs `bh * bw == fixed_target_len` closest to the sampled aspect ratio so
+    blocks stay exact 2D rectangles with varying aspect ratios across steps. When no exact factor
+    pair fits (e.g. prime `fixed_target_len`), picks the smallest bounding rectangle with
+    `bh * bw >= fixed_target_len` so slicing to `fixed_target_len` yields exact constant length.
+    """
+    r = _rand_scalar(gen)
+    ratio = aspect_ratio[0] + r * (aspect_ratio[1] - aspect_ratio[0])
+    num_patches = h_grid * w_grid
+
+    factors: list[tuple[int, int]] = []
+    for bh in range(1, min(h_grid, fixed_target_len) + 1):
+        if fixed_target_len % bh == 0:
+            bw = fixed_target_len // bh
+            if 1 <= bw <= w_grid and bh * bw < num_patches:
+                factors.append((bh, bw))
+
+    if factors:
+        return min(factors, key=lambda hw: abs(math.log((hw[0] / hw[1]) / ratio)))
+
+    bh = min(h_grid, max(1, round(math.sqrt(fixed_target_len * ratio))))
+    bw = min(w_grid, max(1, math.ceil(fixed_target_len / bh)))
+    if bh * bw < fixed_target_len:
+        bh = min(h_grid, math.ceil(fixed_target_len / bw))
+    return bh, bw
+
+
+def _place_blocks_2d_batch(
+    batch_size: int,
+    num_blocks: int,
     h_grid: int,
     w_grid: int,
     bh: int,
     bw: int,
     gen: torch.Generator | None,
+    *,
+    trim_len: int | None = None,
 ) -> torch.Tensor:
-    """Sample a contiguous (bh, bw) block of flat patch indices in [0, h_grid * w_grid)."""
-    top = _randint_scalar(0, h_grid - bh + 1, gen)
-    left = _randint_scalar(0, w_grid - bw + 1, gen)
-    rows = torch.arange(top, top + bh, dtype=torch.long).view(-1, 1)
-    cols = torch.arange(left, left + bw, dtype=torch.long).view(1, -1)
-    return (rows * w_grid + cols).reshape(-1)
+    """Sample `(batch_size, num_blocks, M)` flat 2D block patch indices in one batched op."""
+    tops = _randint_cpu(0, h_grid - bh + 1, (batch_size, num_blocks), gen)
+    lefts = _randint_cpu(0, w_grid - bw + 1, (batch_size, num_blocks), gen)
+    dr = torch.arange(bh, dtype=torch.long).view(1, 1, bh, 1)
+    dc = torch.arange(bw, dtype=torch.long).view(1, 1, 1, bw)
+    rows = tops.view(batch_size, num_blocks, 1, 1) + dr
+    cols = lefts.view(batch_size, num_blocks, 1, 1) + dc
+    flat = (rows * w_grid + cols).reshape(batch_size, num_blocks, bh * bw)
+    if trim_len is not None and flat.size(2) > trim_len:
+        flat = flat[:, :, :trim_len]
+    return flat
 
 
 class MultiBlock2DMasker:
     """I-JEPA 2D multi-block context and target mask sampler.
 
     Samples `num_targets` target blocks of shared `(bh, bw)` shape across the batch and one context
-    block per sample with all target patches excluded. Context indices are trimmed to a common
-    length `Mc` across the batch so both context `(B, Mc)` and target `(B, Mt)` tensors have dense,
-    rectangular shapes.
+    block per sample with all target patches excluded. Fully vectorized across the batch dimension
+    and returns dense rectangular tensors `(B, Mc)` and `(B, K * Mt_block)` (or `K` tensors of
+    shape `(B, Mt_block)` when `return_blocks=True`).
+
+    Setting both `fixed_context_len` and `fixed_target_len` guarantees constant shapes across steps
+    so `torch.compile` runs with zero shape-induced recompilations.
 
     Args:
         grid_size: Default patch grid size `H` (for square `H x H`) or `(H, W)`. Optional if passed
             at call time.
         num_targets: Number of target blocks per image (`K`, default 4).
-        target_scale: `(min, max)` area fraction of each target block.
+        target_scale: `(min, max)` area fraction of each target block (used when
+            `fixed_target_len` is None).
         context_scale: `(min, max)` area fraction of the context block before target removal.
         aspect_ratio: `(min, max)` aspect ratio for target blocks.
         context_aspect_ratio: `(min, max)` aspect ratio for the context block.
         min_keep: Minimum desired context patches kept per sample after excluding target blocks.
-        fixed_context_len: Optional hard cap/target for `Mc` across batches so `ctx_idx` keeps a
-            constant shape across steps under `torch.compile`.
+        fixed_context_len: Optional constant context length `Mc` across batches.
+        fixed_target_len: Optional constant per-block target length `Mt_block` across batches.
     """
 
     def __init__(
@@ -149,6 +205,7 @@ class MultiBlock2DMasker:
         context_aspect_ratio: tuple[float, float] = (1.0, 1.0),
         min_keep: int = 10,
         fixed_context_len: int | None = None,
+        fixed_target_len: int | None = None,
     ) -> None:
         if num_targets < 1:
             raise ValueError(f"num_targets must be >= 1, got {num_targets}.")
@@ -156,6 +213,8 @@ class MultiBlock2DMasker:
             raise ValueError(f"min_keep must be >= 1, got {min_keep}.")
         if fixed_context_len is not None and fixed_context_len < 1:
             raise ValueError(f"fixed_context_len must be >= 1, got {fixed_context_len}.")
+        if fixed_target_len is not None and fixed_target_len < 1:
+            raise ValueError(f"fixed_target_len must be >= 1, got {fixed_target_len}.")
 
         self.grid_size = _parse_grid_2d(grid_size) if grid_size is not None else None
         self.num_targets = int(num_targets)
@@ -165,6 +224,7 @@ class MultiBlock2DMasker:
         self.context_aspect_ratio = _validate_range("context_aspect_ratio", context_aspect_ratio)
         self.min_keep = int(min_keep)
         self.fixed_context_len = None if fixed_context_len is None else int(fixed_context_len)
+        self.fixed_target_len = None if fixed_target_len is None else int(fixed_target_len)
 
     def __call__(
         self,
@@ -205,10 +265,19 @@ class MultiBlock2DMasker:
             raise ValueError(
                 f"fixed_context_len={self.fixed_context_len} must be < num_patches={num_patches}."
             )
+        if self.fixed_target_len is not None and self.fixed_target_len >= num_patches:
+            raise ValueError(
+                f"fixed_target_len={self.fixed_target_len} must be < num_patches={num_patches}."
+            )
 
-        th, tw = _sample_block_size_2d(
-            h_grid, w_grid, self.target_scale, self.aspect_ratio, generator, strict_subgrid=True
-        )
+        if self.fixed_target_len is not None:
+            th, tw = _sample_fixed_target_block_2d(
+                h_grid, w_grid, self.fixed_target_len, self.aspect_ratio, generator
+            )
+        else:
+            th, tw = _sample_block_size_2d(
+                h_grid, w_grid, self.target_scale, self.aspect_ratio, generator, strict_subgrid=True
+            )
         ch, cw = _sample_block_size_2d(
             h_grid,
             w_grid,
@@ -222,70 +291,93 @@ class MultiBlock2DMasker:
         if self.fixed_context_len is not None:
             required_keep = max(required_keep, self.fixed_context_len)
 
-        contexts: list[torch.Tensor] = []
-        per_block_targets: list[list[torch.Tensor]] = [[] for _ in range(self.num_targets)]
+        # Sample all B x K target blocks in one batched tensor op.
+        best_tgt = _place_blocks_2d_batch(
+            batch_size,
+            self.num_targets,
+            h_grid,
+            w_grid,
+            th,
+            tw,
+            generator,
+            trim_len=self.fixed_target_len,
+        )  # (B, K, Mt_block)
+        best_union = torch.zeros((batch_size, num_patches), dtype=torch.bool)
+        best_union.scatter_(1, best_tgt.reshape(batch_size, -1), True)
+        best_avail = (~best_union).sum(dim=1)  # (B,)
 
-        for _ in range(batch_size):
-            # Sample target blocks while guaranteeing at least one patch remains outside targets
-            # so context and targets are always strictly disjoint.
-            best_blocks: list[torch.Tensor] | None = None
-            best_union: torch.Tensor | None = None
-            best_avail_count = -1
+        # Vectorized retry ONLY for rows whose targets leave fewer than required_keep patches.
+        for attempt in range(25):
+            threshold = required_keep if attempt < 15 else 1
+            bad = (best_avail < threshold).nonzero(as_tuple=False).squeeze(1)
+            if bad.numel() == 0:
+                break
+            cand_tgt = _place_blocks_2d_batch(
+                int(bad.numel()),
+                self.num_targets,
+                h_grid,
+                w_grid,
+                th,
+                tw,
+                generator,
+                trim_len=self.fixed_target_len,
+            )
+            cand_union = torch.zeros((int(bad.numel()), num_patches), dtype=torch.bool)
+            cand_union.scatter_(1, cand_tgt.reshape(int(bad.numel()), -1), True)
+            cand_avail = (~cand_union).sum(dim=1)
+            improved = cand_avail > best_avail[bad]
+            if improved.any():
+                upd = bad[improved]
+                best_tgt[upd] = cand_tgt[improved]
+                best_union[upd] = cand_union[improved]
+                best_avail[upd] = cand_avail[improved]
 
-            for attempt in range(100):
-                blocks_b = [
-                    _place_block_2d(h_grid, w_grid, th, tw, generator)
-                    for _ in range(self.num_targets)
-                ]
-                union = torch.zeros(num_patches, dtype=torch.bool)
-                for blk in blocks_b:
-                    union[blk] = True
-                avail_count = int((~union).sum().item())
-                if avail_count > best_avail_count:
-                    best_blocks = blocks_b
-                    best_union = union
-                    best_avail_count = avail_count
-                if avail_count >= required_keep or (attempt >= 50 and avail_count >= 1):
-                    break
+        if (best_avail < 1).any():
+            raise ValueError(
+                f"{self.num_targets} target blocks of size ({th}, {tw}) covered the entire "
+                f"({h_grid}, {w_grid}) grid."
+            )
 
-            assert best_blocks is not None and best_union is not None
-            if best_avail_count < 1:
-                raise ValueError(
-                    f"{self.num_targets} target blocks of size ({th}, {tw}) covered the entire "
-                    f"({h_grid}, {w_grid}) grid."
-                )
+        target_keep = best_avail.clamp(max=required_keep)  # (B,)
 
-            available = (~best_union).nonzero(as_tuple=False).squeeze(1)
-            target_keep = min(required_keep, available.numel())
+        # Sample context block for all B images in one batched op, excluding all target patches.
+        ctx_raw = _place_blocks_2d_batch(batch_size, 1, h_grid, w_grid, ch, cw, generator).squeeze(
+            1
+        )
+        best_ctx_mask = torch.zeros((batch_size, num_patches), dtype=torch.bool)
+        best_ctx_mask.scatter_(1, ctx_raw, True)
+        best_ctx_mask &= ~best_union
+        best_ctx_counts = best_ctx_mask.sum(dim=1)
 
-            best_ctx: torch.Tensor | None = None
-            for _ in range(20):
-                ctx_mask = torch.zeros(num_patches, dtype=torch.bool)
-                ctx_mask[_place_block_2d(h_grid, w_grid, ch, cw, generator)] = True
-                # Always exclude every target patch to preserve strict disjointness.
-                ctx_mask &= ~best_union
-                cand = ctx_mask.nonzero(as_tuple=False).squeeze(1)
-                if cand.numel() >= target_keep:
-                    best_ctx = cand
-                    break
-                if best_ctx is None or cand.numel() > best_ctx.numel():
-                    best_ctx = cand
+        for _ in range(5):
+            short = (best_ctx_counts < target_keep).nonzero(as_tuple=False).squeeze(1)
+            if short.numel() == 0:
+                break
+            cand_raw = _place_blocks_2d_batch(
+                int(short.numel()), 1, h_grid, w_grid, ch, cw, generator
+            ).squeeze(1)
+            cand_mask = torch.zeros((int(short.numel()), num_patches), dtype=torch.bool)
+            cand_mask.scatter_(1, cand_raw, True)
+            cand_mask &= ~best_union[short]
+            cand_counts = cand_mask.sum(dim=1)
+            improved = cand_counts > best_ctx_counts[short]
+            if improved.any():
+                upd = short[improved]
+                best_ctx_mask[upd] = cand_mask[improved]
+                best_ctx_counts[upd] = cand_counts[improved]
 
-            if best_ctx is None or best_ctx.numel() < target_keep:
-                best_ctx = available
+        # Strict fallback: any row still below target_keep keeps all non-target patches (100% disjoint).
+        still_short = best_ctx_counts < target_keep
+        if still_short.any():
+            best_ctx_mask[still_short] = ~best_union[still_short]
+            best_ctx_counts[still_short] = best_avail[still_short]
 
-            contexts.append(best_ctx)
-            for k, blk in enumerate(best_blocks):
-                per_block_targets[k].append(blk)
-
-        keep = min(c.numel() for c in contexts)
+        keep = int(best_ctx_counts.min().item())
         if self.fixed_context_len is not None:
             keep = min(keep, self.fixed_context_len)
 
-        ctx_idx = _trim_indices(contexts, keep, generator)  # (B, Mc)
-        tgt_blocks = [
-            torch.stack(blocks_k, dim=0) for blocks_k in per_block_targets
-        ]  # K x (B, Mt_block)
+        ctx_idx = _select_masked_indices(best_ctx_mask, keep, generator)  # (B, Mc)
+        tgt_blocks = [best_tgt[:, k, :] for k in range(self.num_targets)]  # K x (B, Mt_block)
 
         if device is not None:
             target_dev = torch.device(device)
@@ -297,14 +389,44 @@ class MultiBlock2DMasker:
         return ctx_idx, torch.cat(tgt_blocks, dim=1)  # (B, Mc), (B, K * Mt_block)
 
 
+def _place_blocks_3d_union_batch(
+    batch_size: int,
+    num_blocks: int,
+    t_grid: int,
+    h_grid: int,
+    w_grid: int,
+    bt: int,
+    bh: int,
+    bw: int,
+    gen: torch.Generator | None,
+) -> torch.Tensor:
+    """Sample union mask `(batch_size, T * H * W)` of `num_blocks` 3D blocks in one batched op."""
+    t0 = _randint_cpu(0, t_grid - bt + 1, (batch_size, num_blocks), gen)
+    h0 = _randint_cpu(0, h_grid - bh + 1, (batch_size, num_blocks), gen)
+    w0 = _randint_cpu(0, w_grid - bw + 1, (batch_size, num_blocks), gen)
+
+    dt = torch.arange(bt, dtype=torch.long).view(1, 1, bt, 1, 1)
+    dh = torch.arange(bh, dtype=torch.long).view(1, 1, 1, bh, 1)
+    dw = torch.arange(bw, dtype=torch.long).view(1, 1, 1, 1, bw)
+
+    tt = t0.view(batch_size, num_blocks, 1, 1, 1) + dt
+    hh = h0.view(batch_size, num_blocks, 1, 1, 1) + dh
+    ww = w0.view(batch_size, num_blocks, 1, 1, 1) + dw
+    flat = (tt * (h_grid * w_grid) + hh * w_grid + ww).reshape(batch_size, -1)
+
+    mask = torch.zeros((batch_size, t_grid * h_grid * w_grid), dtype=torch.bool)
+    mask.scatter_(1, flat, True)
+    return mask
+
+
 class MultiBlock3DMasker:
     """V-JEPA 3D tubelet multi-block mask sampler.
 
     Places `num_targets` spatiotemporal blocks of shared `(bt, bh, bw)` size across a
-    `(T_grid, H_grid, W_grid)` tubelet grid (flat index `t * (H * W) + h * W + w`). The union of
-    masked blocks forms the target set and its complement forms the visible context set; both are
-    trimmed to fixed batch-aligned lengths `(B, Mc)` and `(B, Mt)` while remaining strictly
-    disjoint for every clip in the batch.
+    `(T_grid, H_grid, W_grid)` tubelet grid (flat index `t * (H * W) + h * W + w`). Fully
+    vectorized across the batch dimension: the union of masked blocks forms the target set and its
+    complement forms the visible context set; both are trimmed to fixed batch-aligned lengths
+    `(B, Mc)` and `(B, Mt)` while remaining strictly disjoint for every clip in the batch.
 
     Args:
         grid_size: Default 3D tubelet grid `(T_grid, H_grid, W_grid)`. Optional if passed at call
@@ -409,52 +531,60 @@ class MultiBlock3DMasker:
             required_ctx = max(required_ctx, self.fixed_context_len)
         required_tgt = self.fixed_target_len if self.fixed_target_len is not None else 1
 
-        contexts: list[torch.Tensor] = []
-        targets: list[torch.Tensor] = []
+        def _score_mask(mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            tgt_c = mask.sum(dim=1)
+            ctx_c = num_tokens - tgt_c
+            valid = (ctx_c >= 1) & (tgt_c >= 1)
+            score = torch.where(
+                valid,
+                ctx_c.clamp(max=required_ctx) + tgt_c.clamp(max=required_tgt),
+                torch.full_like(tgt_c, -1),
+            )
+            return ctx_c, tgt_c, score
 
-        for _ in range(batch_size):
-            best_mask: torch.Tensor | None = None
-            best_score = -1
+        best_mask = _place_blocks_3d_union_batch(
+            batch_size, self.num_targets, t_grid, h_grid, w_grid, bt, bh, bw, generator
+        )
+        best_ctx_c, best_tgt_c, best_score = _score_mask(best_mask)
 
-            for attempt in range(200):
-                mask = torch.zeros((t_grid, h_grid, w_grid), dtype=torch.bool)
-                for _ in range(self.num_targets):
-                    t0 = _randint_scalar(0, t_grid - bt + 1, generator)
-                    h0 = _randint_scalar(0, h_grid - bh + 1, generator)
-                    w0 = _randint_scalar(0, w_grid - bw + 1, generator)
-                    mask[t0 : t0 + bt, h0 : h0 + bh, w0 : w0 + bw] = True
-
-                tgt_count = int(mask.sum().item())
-                ctx_count = num_tokens - tgt_count
-                if ctx_count >= 1 and tgt_count >= 1:
-                    score = min(ctx_count, required_ctx) + min(tgt_count, required_tgt)
-                    if score > best_score:
-                        best_score = score
-                        best_mask = mask
-                    if ctx_count >= required_ctx and tgt_count >= required_tgt:
-                        break
-                    if attempt >= 100 and ctx_count >= 1 and tgt_count >= 1:
-                        break
-
-            if best_mask is None:
-                raise ValueError(
-                    f"{self.num_targets} blocks of size ({bt}, {bh}, {bw}) keep covering the "
-                    f"({t_grid}, {h_grid}, {w_grid}) tubelet grid."
+        for attempt in range(25):
+            if attempt < 15:
+                bad = (
+                    ((best_ctx_c < required_ctx) | (best_tgt_c < required_tgt))
+                    .nonzero(as_tuple=False)
+                    .squeeze(1)
                 )
+            else:
+                bad = ((best_ctx_c < 1) | (best_tgt_c < 1)).nonzero(as_tuple=False).squeeze(1)
+            if bad.numel() == 0:
+                break
+            cand_mask = _place_blocks_3d_union_batch(
+                int(bad.numel()), self.num_targets, t_grid, h_grid, w_grid, bt, bh, bw, generator
+            )
+            cand_ctx_c, cand_tgt_c, cand_score = _score_mask(cand_mask)
+            improved = cand_score > best_score[bad]
+            if improved.any():
+                upd = bad[improved]
+                best_mask[upd] = cand_mask[improved]
+                best_ctx_c[upd] = cand_ctx_c[improved]
+                best_tgt_c[upd] = cand_tgt_c[improved]
+                best_score[upd] = cand_score[improved]
 
-            flat = best_mask.reshape(-1)
-            targets.append(flat.nonzero(as_tuple=False).squeeze(1))
-            contexts.append((~flat).nonzero(as_tuple=False).squeeze(1))
+        if (best_ctx_c < 1).any() or (best_tgt_c < 1).any():
+            raise ValueError(
+                f"{self.num_targets} blocks of size ({bt}, {bh}, {bw}) keep covering the "
+                f"({t_grid}, {h_grid}, {w_grid}) tubelet grid."
+            )
 
-        mc = min(c.numel() for c in contexts)
-        mt = min(t.numel() for t in targets)
+        mc = int(best_ctx_c.min().item())
+        mt = int(best_tgt_c.min().item())
         if self.fixed_context_len is not None:
             mc = min(mc, self.fixed_context_len)
         if self.fixed_target_len is not None:
             mt = min(mt, self.fixed_target_len)
 
-        ctx_idx = _trim_indices(contexts, mc, generator)  # (B, Mc)
-        tgt_idx = _trim_indices(targets, mt, generator)  # (B, Mt)
+        ctx_idx = _select_masked_indices(~best_mask, mc, generator)  # (B, Mc)
+        tgt_idx = _select_masked_indices(best_mask, mt, generator)  # (B, Mt)
 
         if device is not None:
             target_dev = torch.device(device)

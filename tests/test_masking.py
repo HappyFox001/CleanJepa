@@ -81,21 +81,41 @@ def test_multiblock_2d_reproducibility_and_concat_equivalence() -> None:
 
 
 def test_multiblock_2d_fixed_batch_shapes_compile_friendly() -> None:
-    masker = MultiBlock2DMasker(
+    # Both fixed_context_len and fixed_target_len keep shapes strictly constant across steps.
+    for grid, ctx_len, tgt_len, k in [(14, 64, 30, 4), (14, 64, 29, 4), (4, 4, 2, 4)]:
+        masker = MultiBlock2DMasker(
+            grid_size=grid,
+            num_targets=k,
+            fixed_context_len=ctx_len,
+            fixed_target_len=tgt_len,
+            min_keep=ctx_len,
+        )
+        gen = torch.Generator().manual_seed(7)
+        for _ in range(15):
+            ctx, blocks = masker(batch_size=8, generator=gen, return_blocks=True)
+            assert ctx.shape == (8, ctx_len)
+            assert len(blocks) == k
+            assert all(blk.shape == (8, tgt_len) for blk in blocks)
+            tgt_cat = torch.cat(blocks, dim=1)
+            for b in range(8):
+                assert set(ctx[b].tolist()).isdisjoint(set(tgt_cat[b].tolist()))
+
+    # Also verified through build_masker via both overrides and MaskingConfig.extra
+    m_over = build_masker(
+        MaskingConfig(name="multiblock_2d"),
         grid_size=14,
-        num_targets=4,
-        target_scale=(0.15, 0.15),
-        aspect_ratio=(1.0, 1.0),
-        fixed_context_len=32,
-        min_keep=32,
+        fixed_context_len=64,
+        fixed_target_len=30,
     )
-    gen = torch.Generator().manual_seed(7)
-    shapes = set()
-    for _ in range(8):
-        ctx, tgt = masker(batch_size=5, generator=gen)
-        shapes.add((tuple(ctx.shape), tuple(tgt.shape)))
-        assert ctx.shape == (5, 32)
-    assert len(shapes) == 1, f"Expected constant shapes across batches, got {shapes}"
+    assert m_over.fixed_context_len == 64 and m_over.fixed_target_len == 30
+    m_extra = build_masker(
+        MaskingConfig(
+            name="multiblock_2d",
+            extra={"grid_size": 14, "fixed_context_len": 48, "fixed_target_len": 24},
+        )
+    )
+    ctx_e, tgt_e = m_extra(4, generator=torch.Generator().manual_seed(3))
+    assert ctx_e.shape == (4, 48) and tgt_e.shape == (4, 4 * 24)
 
 
 def test_multiblock_2d_end_to_end_with_vit_and_masked_predictor() -> None:
@@ -225,13 +245,34 @@ def test_multiview_generator_known_answer_identity_flip_and_reproducibility() ->
     g3, _ = mv(uint8_imgs, generator=torch.Generator().manual_seed(88))
 
     assert len(g1) == 2 and len(l1) == 4
-    assert all(v.shape == (3, 3, 32, 32) and v.dtype == torch.float32 for v in g1)
-    assert all(v.shape == (3, 3, 16, 16) and v.dtype == torch.float32 for v in l1)
+    assert all(
+        v.shape == (3, 3, 32, 32) and v.dtype == torch.float32 and v.is_contiguous() for v in g1
+    )
+    assert all(
+        v.shape == (3, 3, 16, 16) and v.dtype == torch.float32 and v.is_contiguous() for v in l1
+    )
     for a, b in zip(g1, g2, strict=True):
         assert torch.equal(a, b)
     for a, b in zip(l1, l2, strict=True):
         assert torch.equal(a, b)
     assert not torch.equal(g1[0], g3[0])
+
+    # Fused same-resolution path (g_size == l_size): exact identity across all global + local views
+    fused_id = MultiViewGenerator(
+        num_global_views=2,
+        num_local_views=3,
+        global_size=H,
+        local_size=H,
+        global_scale=(1.0, 1.0),
+        local_scale=(1.0, 1.0),
+        aspect_ratio=(1.0, 1.0),
+        hflip_prob=0.0,
+    )
+    fg, fl = fused_id(ramp, generator=torch.Generator().manual_seed(0))
+    assert len(fg) == 2 and len(fl) == 3
+    for v in fg + fl:
+        assert v.is_contiguous()
+        assert torch.allclose(v, ramp, atol=1e-5)
 
 
 def test_masker_registry_and_config_compatibility(monkeypatch: pytest.MonkeyPatch) -> None:

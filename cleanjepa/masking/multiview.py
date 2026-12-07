@@ -3,9 +3,10 @@
 Paper: "LeJEPA: Provable and Scalable Self-Supervised Learning Without the Heuristics"
 (Balestriero & LeCun, 2025).
 
-Generates global and local random resized crops using batched `F.affine_grid` + `F.grid_sample`
-tensor ops so preprocessing runs directly on GPU without per-image Python loops or PIL roundtrips,
-stays deterministic under a `torch.Generator`, and avoids dynamic-shape `torch.compile` breaks.
+Generates global and local random resized crops using batched `F.grid_sample` tensor ops. All views
+sharing the same output spatial resolution are sampled in a single `F.grid_sample` kernel by
+stacking their coordinate grids along the height axis (zero input-tensor duplication), keeping GPU
+preprocessing fast, deterministic under a `torch.Generator`, and free of `torch.compile` breaks.
 """
 
 from __future__ import annotations
@@ -39,71 +40,56 @@ def _validate_bounds(
     return lo, hi
 
 
-def _rand_vec(
-    batch_size: int,
+def _rand_tensor(
+    shape: tuple[int, ...],
     *,
     device: torch.device,
     generator: torch.Generator | None,
 ) -> torch.Tensor:
-    """Sample a (B,) float32 Uniform[0, 1) vector on `device` respecting `generator.device`."""
+    """Sample a float32 Uniform[0, 1) tensor of `shape` on `device` respecting `generator.device`."""
     gen_dev = generator.device if generator is not None else device
-    u = torch.rand((batch_size,), dtype=torch.float32, device=gen_dev, generator=generator)
+    u = torch.rand(shape, dtype=torch.float32, device=gen_dev, generator=generator)
     return u.to(device=device) if u.device != device else u
 
 
-def random_resized_crop_batch(
-    images: torch.Tensor,
-    size: int | tuple[int, int],
+def _prepare_float_images(images: torch.Tensor) -> tuple[torch.Tensor, torch.dtype]:
+    """Convert uint8/integer image batches once to float32 while preserving floating dtypes."""
+    if images.dtype == torch.uint8:
+        return images.to(dtype=torch.float32).mul_(1.0 / 255.0), torch.float32
+    if images.is_floating_point():
+        return images, images.dtype
+    return images.to(dtype=torch.float32), torch.float32
+
+
+def _batched_axis_aligned_crops(
+    x: torch.Tensor,
+    out_dtype: torch.dtype,
+    out_size: tuple[int, int],
+    scales: list[tuple[float, float]],
     *,
-    scale: tuple[float, float] = (0.08, 1.0),
-    ratio: tuple[float, float] = (0.75, 4.0 / 3.0),
-    hflip_prob: float = 0.5,
-    generator: torch.Generator | None = None,
+    ratio: tuple[float, float],
+    hflip_prob: float,
+    generator: torch.Generator | None,
 ) -> torch.Tensor:
-    """Apply vectorized per-image random resized crop + optional horizontal flip to a batch.
+    """Sample `V = len(scales)` views of `(B, C, H, W)` in a single `F.grid_sample` kernel.
 
-    Uses a single batched `F.affine_grid` + `F.grid_sample` call so cropping runs directly on GPU
-    without per-image Python loops.
-
-    Args:
-        images: Image batch of shape `(B, C, H, W)`. Floating-point tensors keep their scale and
-            dtype; `uint8` tensors are scaled to `float32` in `[0, 1]`.
-        size: Output spatial size `S` (square `S x S`) or `(H_out, W_out)`.
-        scale: `(min, max)` fraction of original area to crop.
-        ratio: `(min, max)` aspect ratio (width / height), sampled log-uniformly.
-        hflip_prob: Probability in `[0, 1]` of horizontally flipping each cropped image.
-        generator: Optional `torch.Generator` for deterministic crops and flips.
+    Stacking the `V` sampling grids along the height axis `(B, V * out_h, out_w, 2)` lets one
+    `F.grid_sample` call read `x` directly without duplicating `x` across views.
 
     Returns:
-        Cropped and resized batch of shape `(B, C, H_out, W_out)`.
+        Contiguous tensor of shape `(V, B, C, out_h, out_w)` with dtype `out_dtype`.
     """
-    if images.ndim != 4:
-        raise ValueError(f"Expected 4D image batch (B, C, H, W), got shape {tuple(images.shape)}.")
-    if not 0.0 <= hflip_prob <= 1.0:
-        raise ValueError(f"hflip_prob must be in [0, 1], got {hflip_prob}.")
+    B, C, H, W = x.shape
+    V = len(scales)
+    out_h, out_w = out_size
+    device = x.device
+    r_lo, r_hi = ratio
 
-    out_h, out_w = _parse_size(size)
-    s_lo, s_hi = _validate_bounds("scale", scale, upper=1.0)
-    r_lo, r_hi = _validate_bounds("ratio", ratio)
+    u = _rand_tensor((5, B, V), device=device, generator=generator)
+    u_scale, u_ratio, u_x, u_y, u_flip = u.unbind(0)
 
-    B, C, H, W = images.shape
-    device = images.device
-
-    if images.dtype == torch.uint8:
-        x = images.to(dtype=torch.float32).mul_(1.0 / 255.0)
-        out_dtype = torch.float32
-    elif images.is_floating_point():
-        x = images
-        out_dtype = images.dtype
-    else:
-        x = images.to(dtype=torch.float32)
-        out_dtype = torch.float32
-
-    u_scale = _rand_vec(B, device=device, generator=generator)
-    u_ratio = _rand_vec(B, device=device, generator=generator)
-    u_x = _rand_vec(B, device=device, generator=generator)
-    u_y = _rand_vec(B, device=device, generator=generator)
-    u_flip = _rand_vec(B, device=device, generator=generator)
+    s_lo = torch.tensor([s[0] for s in scales], dtype=torch.float32, device=device).view(1, V)
+    s_hi = torch.tensor([s[1] for s in scales], dtype=torch.float32, device=device).view(1, V)
 
     area = (s_lo + u_scale * (s_hi - s_lo)) * float(H * W)
     log_r_lo, log_r_hi = math.log(r_lo), math.log(r_hi)
@@ -122,20 +108,78 @@ def random_resized_crop_batch(
     ty = 2.0 * y0_frac + sy - 1.0
     sx_signed = torch.where(u_flip < hflip_prob, -sx, sx)
 
-    theta = torch.zeros((B, 2, 3), dtype=torch.float32, device=device)
-    theta[:, 0, 0] = sx_signed
-    theta[:, 0, 2] = tx
-    theta[:, 1, 1] = sy
-    theta[:, 1, 2] = ty
+    base_x = torch.linspace(
+        -1.0 + 1.0 / out_w, 1.0 - 1.0 / out_w, out_w, device=device, dtype=torch.float32
+    )
+    base_y = torch.linspace(
+        -1.0 + 1.0 / out_h, 1.0 - 1.0 / out_h, out_h, device=device, dtype=torch.float32
+    )
 
-    # CPU grid_sample on PyTorch 2.1+ only supports fp32/fp64; always compute grid in fp32.
+    gx = sx_signed.view(B, V, 1, 1) * base_x.view(1, 1, 1, out_w) + tx.view(B, V, 1, 1)
+    gy = sy.view(B, V, 1, 1) * base_y.view(1, 1, out_h, 1) + ty.view(B, V, 1, 1)
+    grid = torch.stack(
+        (gx.expand(B, V, out_h, out_w), gy.expand(B, V, out_h, out_w)), dim=-1
+    ).reshape(B, V * out_h, out_w, 2)
+
+    # CPU grid_sample on PyTorch 2.1+ only supports fp32/fp64; always build grids in fp32.
     needs_fp32_sample = x.dtype not in (torch.float32, torch.float64) and device.type == "cpu"
     x_sample = x.to(dtype=torch.float32) if needs_fp32_sample else x
-    grid = F.affine_grid(theta, size=(B, C, out_h, out_w), align_corners=False)
     if grid.dtype != x_sample.dtype:
         grid = grid.to(dtype=x_sample.dtype)
-    out = F.grid_sample(x_sample, grid, mode="bilinear", padding_mode="border", align_corners=False)
-    return out.to(dtype=out_dtype) if out.dtype != out_dtype else out
+
+    sampled = F.grid_sample(
+        x_sample, grid, mode="bilinear", padding_mode="border", align_corners=False
+    )  # (B, C, V * out_h, out_w)
+    views = sampled.reshape(B, C, V, out_h, out_w).permute(2, 0, 1, 3, 4).contiguous()
+    return views.to(dtype=out_dtype) if views.dtype != out_dtype else views
+
+
+def random_resized_crop_batch(
+    images: torch.Tensor,
+    size: int | tuple[int, int],
+    *,
+    scale: tuple[float, float] = (0.08, 1.0),
+    ratio: tuple[float, float] = (0.75, 4.0 / 3.0),
+    hflip_prob: float = 0.5,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    """Apply vectorized per-image random resized crop + optional horizontal flip to a batch.
+
+    Uses a single batched `F.grid_sample` call so cropping runs directly on GPU without per-image
+    Python loops.
+
+    Args:
+        images: Image batch of shape `(B, C, H, W)`. Floating-point tensors keep their scale and
+            dtype; `uint8` tensors are scaled to `float32` in `[0, 1]`.
+        size: Output spatial size `S` (square `S x S`) or `(H_out, W_out)`.
+        scale: `(min, max)` fraction of original area to crop.
+        ratio: `(min, max)` aspect ratio (width / height), sampled log-uniformly.
+        hflip_prob: Probability in `[0, 1]` of horizontally flipping each cropped image.
+        generator: Optional `torch.Generator` for deterministic crops and flips.
+
+    Returns:
+        Cropped and resized batch of shape `(B, C, H_out, W_out)`.
+    """
+    if images.ndim != 4:
+        raise ValueError(f"Expected 4D image batch (B, C, H, W), got shape {tuple(images.shape)}.")
+    if not 0.0 <= hflip_prob <= 1.0:
+        raise ValueError(f"hflip_prob must be in [0, 1], got {hflip_prob}.")
+
+    out_size = _parse_size(size)
+    scale_bounds = _validate_bounds("scale", scale, upper=1.0)
+    ratio_bounds = _validate_bounds("ratio", ratio)
+
+    x, out_dtype = _prepare_float_images(images)
+    views = _batched_axis_aligned_crops(
+        x,
+        out_dtype,
+        out_size,
+        [scale_bounds],
+        ratio=ratio_bounds,
+        hflip_prob=hflip_prob,
+        generator=generator,
+    )
+    return views[0]
 
 
 def color_jitter_batch(
@@ -170,20 +214,21 @@ def color_jitter_batch(
     orig_dtype = images.dtype
     x = images.to(dtype=torch.float32)
 
-    apply_mask = (_rand_vec(B, device=device, generator=generator) < prob).view(B, 1, 1, 1)
+    u = _rand_tensor((4, B), device=device, generator=generator)
+    apply_mask = (u[0] < prob).view(B, 1, 1, 1)
     y = x
 
     if brightness > 0.0:
-        b_factor = 1.0 + (2.0 * _rand_vec(B, device=device, generator=generator) - 1.0) * brightness
+        b_factor = 1.0 + (2.0 * u[1] - 1.0) * brightness
         y = y * b_factor.view(B, 1, 1, 1)
 
     if contrast > 0.0:
-        c_factor = 1.0 + (2.0 * _rand_vec(B, device=device, generator=generator) - 1.0) * contrast
+        c_factor = 1.0 + (2.0 * u[2] - 1.0) * contrast
         mean = y.mean(dim=(-2, -1), keepdim=True)
         y = (y - mean) * c_factor.view(B, 1, 1, 1) + mean
 
     if saturation > 0.0 and C == 3:
-        s_factor = 1.0 + (2.0 * _rand_vec(B, device=device, generator=generator) - 1.0) * saturation
+        s_factor = 1.0 + (2.0 * u[3] - 1.0) * saturation
         luma = torch.tensor((0.2989, 0.5870, 0.1140), device=device, dtype=torch.float32).view(
             1, 3, 1, 1
         )
@@ -198,8 +243,10 @@ class MultiViewGenerator:
     """LeJEPA-style global + local multi-view crop generator in pure PyTorch.
 
     Produces `num_global_views` wide-scale crops and `num_local_views` tight-scale crops for a
-    batch of images `(B, C, H, W)`. By default `local_size` matches `global_size` (which defaults
-    to input `(H, W)`), so every view can be passed directly into a fixed-`pos_embed` `ViTEncoder`.
+    batch of images `(B, C, H, W)`. Views sharing the same output spatial resolution are sampled in
+    a single batched `F.grid_sample` kernel (zero input duplication) and jittered together. By
+    default `local_size` matches `global_size` (which defaults to input `(H, W)`), so every view
+    can be passed directly into a fixed-`pos_embed` `ViTEncoder`.
 
     Args:
         num_global_views: Number of global views per image (`>= 1`, default 2).
@@ -244,6 +291,35 @@ class MultiViewGenerator:
         self.hflip_prob = float(hflip_prob)
         self.color_jitter = float(color_jitter)
 
+    def _sample_view_group(
+        self,
+        x: torch.Tensor,
+        out_dtype: torch.dtype,
+        size: tuple[int, int],
+        scales: list[tuple[float, float]],
+        generator: torch.Generator | None,
+    ) -> list[torch.Tensor]:
+        views = _batched_axis_aligned_crops(
+            x,
+            out_dtype,
+            size,
+            scales,
+            ratio=self.aspect_ratio,
+            hflip_prob=self.hflip_prob,
+            generator=generator,
+        )  # (V, B, C, H_out, W_out)
+        if self.color_jitter > 0.0:
+            V, B, C, oh, ow = views.shape
+            views = color_jitter_batch(
+                views.reshape(V * B, C, oh, ow),
+                brightness=self.color_jitter,
+                contrast=self.color_jitter,
+                saturation=0.5 * self.color_jitter,
+                prob=0.8,
+                generator=generator,
+            ).reshape(V, B, C, oh, ow)
+        return list(views.unbind(0))
+
     def __call__(
         self,
         images: torch.Tensor,
@@ -269,26 +345,21 @@ class MultiViewGenerator:
         g_size = self.global_size if self.global_size is not None else (H, W)
         l_size = self.local_size if self.local_size is not None else g_size
 
-        def _make_view(size: tuple[int, int], scale: tuple[float, float]) -> torch.Tensor:
-            view = random_resized_crop_batch(
-                images,
-                size,
-                scale=scale,
-                ratio=self.aspect_ratio,
-                hflip_prob=self.hflip_prob,
-                generator=generator,
-            )
-            if self.color_jitter > 0.0:
-                view = color_jitter_batch(
-                    view,
-                    brightness=self.color_jitter,
-                    contrast=self.color_jitter,
-                    saturation=0.5 * self.color_jitter,
-                    prob=0.8,
-                    generator=generator,
-                )
-            return view
+        x, out_dtype = _prepare_float_images(images)
 
-        global_views = [_make_view(g_size, self.global_scale) for _ in range(self.num_global_views)]
-        local_views = [_make_view(l_size, self.local_scale) for _ in range(self.num_local_views)]
+        g_scales = [self.global_scale] * self.num_global_views
+        l_scales = [self.local_scale] * self.num_local_views
+
+        if self.num_local_views == 0:
+            return self._sample_view_group(x, out_dtype, g_size, g_scales, generator), []
+
+        # When global and local views share resolution (default), fuse all views into 1 kernel.
+        if g_size == l_size:
+            all_views = self._sample_view_group(
+                x, out_dtype, g_size, g_scales + l_scales, generator
+            )
+            return all_views[: self.num_global_views], all_views[self.num_global_views :]
+
+        global_views = self._sample_view_group(x, out_dtype, g_size, g_scales, generator)
+        local_views = self._sample_view_group(x, out_dtype, l_size, l_scales, generator)
         return global_views, local_views
