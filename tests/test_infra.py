@@ -125,10 +125,12 @@ def test_bench_speed_reports_protocol(monkeypatch, tmp_path):
     assert result["config"]["steps"] == 3 and "provenance" in result
 
 
-def test_bench_speed_plan_mode_reports_protocol(monkeypatch, tmp_path):
+@pytest.mark.parametrize("planner", ["cem", "mppi", "grad"])
+@pytest.mark.parametrize("amp", ["none", "bf16"])
+def test_bench_speed_plan_mode_reports_protocol(monkeypatch, tmp_path, planner, amp):
     out = tmp_path / "bench_plan.json"
     argv = [
-        "bench_speed.py", "--mode", "plan", "--planner", "cem",
+        "bench_speed.py", "--mode", "plan", "--planner", planner, "--amp", amp,
         "--img-size", "28", "--patch-size", "7", "--embed-dim", "32", "--enc-depth", "1",
         "--enc-heads", "4", "--pred-depth", "1", "--batch-size", "2", "--history-size", "2",
         "--action-dim", "2", "--horizon", "2", "--num-samples", "4", "--plan-iters", "1",
@@ -137,10 +139,17 @@ def test_bench_speed_plan_mode_reports_protocol(monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "argv", argv)
     _load_recipe("bench_speed").main()
     result = json.loads(out.read_text())
-    assert result["mode"] == "plan" and result["planner"] == "cem"
+    assert result["mode"] == "plan" and result["planner"] == planner
     assert result["p10_ms"] <= result["median_ms"] <= result["p90_ms"]
-    assert result["config"]["steps"] == 3 and result["config"]["amp"] == "none"
+    assert result["config"]["steps"] == 3 and result["config"]["amp"] == amp
     assert "provenance" in result and "peak_memory_mb" in result
+
+
+def test_bench_speed_plan_mode_rejects_fp16(monkeypatch):
+    argv = ["bench_speed.py", "--mode", "plan", "--amp", "fp16"]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit, match="fp16"):
+        _load_recipe("bench_speed").main()
 
 
 def test_public_api_exports_resolve():

@@ -4,7 +4,8 @@ import pytest
 import torch
 from helpers import TINY_MODEL, _AdditiveModel, _planners, _tiny_encoder
 
-from cleanjepa import CEMSolver, GradientPlanner, JEPAWorldModel, MPPISolver
+from cleanjepa import CEMSolver, GradientPlanner, JEPAWorldModel, MPPISolver, build_planner
+from cleanjepa.planners import MPCPolicy
 from cleanjepa.planners._common import prepare_context, rollout_costs
 
 
@@ -259,10 +260,45 @@ def test_mppi_control_cost_is_optional():
 
 
 def test_build_planner_forwards_mppi_noise_std():
-    from cleanjepa import build_planner
-
     planner = build_planner("mppi", _AdditiveModel(), horizon=1, num_samples=8, n_steps=2, noise_std=0.25)
     assert planner.noise_std == 0.25
+
+
+def test_planner_options_compose_with_bf16():
+    torch.manual_seed(0)
+    model = JEPAWorldModel(
+        _tiny_encoder(), action_dim=2, embed_dim=32, history_size=2, representation="cls", **TINY_MODEL
+    ).eval()
+    init_px, goal_px = torch.randn(2, 2, 3, 28, 28), torch.randn(2, 1, 3, 28, 28)
+    init_mean = torch.randn(2, 2, 2)
+
+    cem = CEMSolver(model, horizon=3, num_samples=8, topk=2, n_steps=2, amp="bf16")
+    plan = cem.plan(init_px, goal_px, action_dim=2, init_mean=init_mean)
+    assert plan.dtype == torch.float32 and torch.isfinite(plan).all()
+
+    mppi = MPPISolver(model, horizon=3, num_samples=8, n_steps=2, noise_std=0.25, amp="bf16")
+    plan = mppi.plan(init_px, goal_px, action_dim=2)
+    assert plan.dtype == torch.float32 and torch.isfinite(plan).all()
+
+    built = build_planner("mppi", model, 3, 8, 2, noise_std=0.25, amp="bf16")
+    assert built.noise_std == 0.25 and built.amp == "bf16"
+
+
+def test_mpc_warm_start_with_bf16_cem():
+    torch.manual_seed(0)
+    model = JEPAWorldModel(_tiny_encoder(), action_dim=2, embed_dim=32, history_size=1, **TINY_MODEL).eval()
+    planner = CEMSolver(model, horizon=2, num_samples=4, topk=1, n_steps=1, amp="bf16")
+    policy = MPCPolicy(
+        planner, torch.zeros(2), torch.ones(2), img_size=28, history_size=1, receding_horizon=1, warm_start=True
+    )
+    policy.set_goal(torch.zeros(1, 3, 28, 28, dtype=torch.uint8))
+    frames = torch.zeros(1, 3, 28, 28, dtype=torch.uint8)
+    on = torch.ones(1, dtype=torch.bool)
+    first = policy.act(frames, on)
+    second = policy.act(frames, on)
+    assert first.shape == second.shape == (1, 2)
+    assert torch.isfinite(first).all() and torch.isfinite(second).all()
+    assert policy.next_init.shape == (1, 1, 2)
 
 
 

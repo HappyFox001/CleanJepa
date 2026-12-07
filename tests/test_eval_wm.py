@@ -669,9 +669,18 @@ def test_eval_plan_grid9_writes_a_result(tmp_path):
 
     warm_out = tmp_path / "warm.json"
     eval_plan.main(["--env", "grid9-l1", "--ckpt", str(path), "--num-eval", "4", "--num-samples", "8",
-                    "--n-steps", "2", "--budget", "3", "--device", "cpu", "--warm-start", "--out", str(warm_out)])  # fmt: skip
+                    "--n-steps", "2", "--budget", "3", "--device", "cpu", "--warm-start", "--amp", "bf16",
+                    "--out", str(warm_out)])  # fmt: skip
     warm = json.loads(warm_out.read_text())
-    assert warm["config"]["warm_start"] is True and warm["metrics"]["success_rate"] in {0.0, 0.25, 0.5, 0.75, 1.0}
+    assert warm["config"]["warm_start"] is True and warm["config"]["amp"] == "bf16"
+    assert warm["metrics"]["success_rate"] in {0.0, 0.25, 0.5, 0.75, 1.0}
+
+    mppi_out = tmp_path / "mppi.json"
+    eval_plan.main(["--env", "grid9-l1", "--ckpt", str(path), "--planner", "mppi", "--num-eval", "4",
+                    "--num-samples", "8", "--n-steps", "2", "--budget", "3", "--device", "cpu",
+                    "--mppi-noise-std", "0.25", "--amp", "bf16", "--out", str(mppi_out)])  # fmt: skip
+    mppi = json.loads(mppi_out.read_text())
+    assert mppi["config"]["mppi_noise_std"] == 0.25 and mppi["config"]["amp"] == "bf16"
 
     # A toy checkpoint's 2-D actions fit Grid9, but a frameskip-5 one does not.
     args5 = {**args, "frameskip": 5}
@@ -715,14 +724,25 @@ def test_eval_plan_world_defaults():
     assert eval_plan.parse_args(["--env", "toy", "--warm-start"]).warm_start is True
     with pytest.raises(SystemExit):
         eval_plan.parse_args(["--env", "toy", "--planner", "mppi", "--warm-start"])
-    assert toy.amp == "none" and eval_plan.parse_args(["--env", "toy", "--amp", "bf16"]).amp == "bf16"
-    assert toy.mppi_noise_std == 1.0
-    mppi = eval_plan.parse_args(["--env", "toy", "--planner", "mppi", "--mppi-noise-std", "0.25"])
-    assert mppi.mppi_noise_std == 0.25
+    assert toy.amp == "none" and toy.mppi_noise_std == 1.0
+    cem = eval_plan.parse_args(["--env", "toy", "--planner", "cem", "--amp", "bf16", "--warm-start"])
+    assert cem.amp == "bf16" and cem.warm_start is True
+    mppi = eval_plan.parse_args(
+        ["--env", "toy", "--planner", "mppi", "--amp", "bf16", "--mppi-noise-std", "0.25"]
+    )
+    assert mppi.amp == "bf16" and mppi.mppi_noise_std == 0.25
     swm = eval_plan.parse_args(["--env", "pusht", "--data", "x.h5", "--ckpt", "x.pt"])
     assert (swm.topk, swm.horizon, swm.receding_horizon, swm.action_block, swm.budget, swm.seed) == (30, 5, 5, 5, 50, 42)
     with pytest.raises(SystemExit):
         eval_plan.parse_args(["--env", "pusht", "--ckpt", "x.pt"])  # swm needs --data
+
+
+def test_eval_plan_rejects_amp_for_the_direct_planner():
+    eval_plan = _load_recipe("eval_plan")
+    args = eval_plan.parse_args(["--env", "toy", "--planner", "direct", "--amp", "bf16"])
+    model = types.SimpleNamespace(intent_actor=object())
+    with pytest.raises(SystemExit, match="does not apply"):
+        eval_plan.make_planner(args, model, {}, torch.device("cpu"))
 
 
 def test_grid9_policy_gives_lewam_the_history_padding_and_goal_steps():
