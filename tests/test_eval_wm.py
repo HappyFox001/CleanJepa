@@ -645,6 +645,31 @@ def test_eval_plan_grid9_writes_a_result(tmp_path):
         eval_plan.main(["--env", "grid9-l1", "--ckpt", str(path), "--device", "cpu"])
 
 
+def test_eval_plan_imports_the_encoder_module_a_checkpoint_needs(monkeypatch, tmp_path):
+    from cleanjepa.models.encoders import ENCODERS
+
+    (tmp_path / "cleanjepa_eval_plugin.py").write_text(
+        "from cleanjepa.models import register_encoder\n"
+        "from cleanjepa.models.encoders import ENCODERS\n"
+        "register_encoder('eval-plugin', ENCODERS['vit'])\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    args = {**TINY_CFG, "img_size": 24, "patch_size": 8, "frameskip": 1, "data": "grid_l1.h5",
+            "encoder": "eval-plugin", "encoder_module": ["cleanjepa_eval_plugin"]}  # fmt: skip
+    path = tmp_path / "plugin.pt"
+    save_world_model(path, build_world_model({**args, "encoder": "vit"}, 2), args, None)
+    eval_plan = _load_recipe("eval_plan")
+    argv = ["--env", "grid9-l1", "--ckpt", str(path), "--device", "cpu", "--dry-run"]
+    try:
+        with pytest.raises(ValueError, match="--encoder-module cleanjepa_eval_plugin"):
+            eval_plan.main(argv)
+        eval_plan.main([*argv, "--encoder-module", "cleanjepa_eval_plugin", "--out", str(tmp_path / "r.json")])
+        assert json.loads((tmp_path / "r.json").read_text())["config"]["model"]["encoder"] == "eval-plugin"
+    finally:
+        ENCODERS.pop("eval-plugin", None)
+        sys.modules.pop("cleanjepa_eval_plugin", None)
+
+
 def test_eval_plan_world_defaults():
     eval_plan = _load_recipe("eval_plan")
     grid9 = eval_plan.parse_args(["--env", "grid9-l1"])

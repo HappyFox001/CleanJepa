@@ -6,16 +6,26 @@
 rebuilds it from the saved `args["encoder"]`, so a third-party encoder can train, save, and be
 evaluated without a hard-coded branch.
 
-Register an encoder at import time before loading or training with it:
+A module registers its encoder at import time:
 
+    # my_encoders.py
     from cleanjepa.models import register_encoder
 
     register_encoder("my-encoder", lambda cfg: MyEncoder(img_size=cfg["img_size"]))
+
+A registration lives only in the process that made it, and training and evaluation run in
+separate processes, so every process that builds the model imports that module first: a script
+with `import my_encoders`, a recipe with `--encoder-module my_encoders` (`import_encoder_modules`).
+`train_wm.py` records the flag in the checkpoint so an unknown name can say which module it needs.
+
+A checkpoint names its encoder but never chooses code to import: loading one imports nothing the
+caller did not name, which keeps `torch.load`'s weights-only protection meaningful.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+import importlib
+from collections.abc import Callable, Iterable, Mapping
 
 from torch import nn
 
@@ -44,12 +54,23 @@ def register_encoder(name: str, builder: EncoderBuilder) -> None:
     ENCODERS[name] = builder
 
 
+def import_encoder_modules(modules: Iterable[str]) -> None:
+    """Import modules that call `register_encoder` at import time.
+
+    Args:
+        modules: Dotted module names importable from `sys.path`, e.g. `["my_pkg.encoders"]`.
+    """
+    for module in modules:
+        importlib.import_module(module)
+
+
 def build_encoder(cfg: Mapping[str, object]) -> nn.Module:
     """Build the encoder named by `cfg["encoder"]` (default "vit").
 
     Args:
         cfg: Resolved training config with `img_size`, `patch_size`, and the keys the registered
-            builder reads.
+            builder reads. `cfg["encoder_module"]`, when present, names the modules that registered
+            the encoder in training; it is only quoted in the error for an unknown name.
 
     Returns:
         The encoder module, not yet moved to a device or wrapped in DDP.
@@ -60,7 +81,12 @@ def build_encoder(cfg: Mapping[str, object]) -> nn.Module:
     name = str(cfg.get("encoder", "vit"))
     builder = ENCODERS.get(name)
     if builder is None:
-        raise ValueError(f"Unknown encoder {name!r}; registered encoders are {sorted(ENCODERS)}.")
+        hint = "import the module that calls register_encoder first (recipes: --encoder-module MODULE)"
+        modules = cfg.get("encoder_module") or []
+        if modules:
+            flags = " ".join(f"--encoder-module {module}" for module in modules)
+            hint = f"it was trained with {flags}; pass the same flag or import that module first"
+        raise ValueError(f"Unknown encoder {name!r}; registered encoders are {sorted(ENCODERS)}: {hint}.")
     try:
         return builder(cfg)
     except KeyError as error:

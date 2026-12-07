@@ -106,7 +106,7 @@ import argparse
 
 import torch
 
-from cleanjepa import pick_device
+from cleanjepa import import_encoder_modules, pick_device
 from cleanjepa.accel import gpu_normalize_pixels
 from cleanjepa.checkpoint import load_world_model
 from cleanjepa.disentangle import (
@@ -156,6 +156,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="State recovery from a frozen encoder: DSReg and SplitJEPA.")
     p.add_argument("--env", choices=("toy", *GRID9_ENVS), default="toy")
     p.add_argument("--ckpt", type=str, required=True, help="train_wm.py world-model checkpoint.")
+    p.add_argument(
+        "--encoder-module", action="append", default=[], metavar="MODULE",
+        help="Import MODULE before building the model, for an encoder it registers with register_encoder (repeatable).",
+    )  # fmt: skip
     p.add_argument("--num-fit", type=int, default=1024, help="Samples the whitening and the rotation are fitted on.")
     p.add_argument("--num-test", type=int, default=4096, help="Held-out samples the metrics are computed on.")
     p.add_argument("--dims", type=int, default=None, help="Whitened directions kept (default: the number of latents; 0: all).")
@@ -263,6 +267,7 @@ def encode(model: torch.nn.Module, frames: torch.Tensor, img_size: int, batch_si
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     device = pick_device(args.device)
+    import_encoder_modules(args.encoder_module)
     model, cfg, _ = load_world_model(args.ckpt, device)
     if isinstance(model, LeWAM):
         raise SystemExit("eval_latents.py needs a train_wm.py checkpoint; LeWAM checkpoints are not supported.")

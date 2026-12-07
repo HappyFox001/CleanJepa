@@ -1,7 +1,8 @@
 """CleanRL-style standalone training script for JEPA World Models.
 
 Supports composing any combination of:
-  - Encoder        : vit (trainable ViT) | dinov2 (frozen DINOv2 for DINO-WM)
+  - Encoder        : vit (trainable ViT) | dinov2 (frozen DINOv2 for DINO-WM) | a name registered
+                     with `register_encoder` in an `--encoder-module`
   - Representation : cls (LeWM) | patches (Token-JEPA)
   - Prediction head: direct | residual
   - Anti-collapse  : sigreg (LeWM) | rdmreg (LpWM) | vicreg | none (frozen targets or ablations),
@@ -134,6 +135,7 @@ from cleanjepa import (
     eval_mode,
     file_fingerprint,
     gpu_normalize_pixels,
+    import_encoder_modules,
     init_distributed,
     latent_diagnostics,
     make_adamw,
@@ -231,8 +233,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--encoder",
         default="vit",
-        help="Trainable ViT (vit), frozen DINOv2 (dinov2), or a name registered with register_encoder.",
+        help="Trainable ViT (vit), frozen DINOv2 (dinov2), or a registered name (see --encoder-module).",
     )
+    p.add_argument(
+        "--encoder-module", action="append", default=[], metavar="MODULE",
+        help="Import MODULE before building the model, for an encoder it registers with register_encoder (repeatable).",
+    )  # fmt: skip
     p.add_argument("--dinov2-model", type=str, default="dinov2_vits14")
     p.add_argument("--rep", choices=["cls", "patches"], default="cls")
     p.add_argument("--pool", type=int, default=2, help="Spatial avg-pool factor when --rep patches.")
@@ -593,6 +599,7 @@ def main() -> None:
             num_workers=args.num_workers, pin_memory=(device.type == "cuda"),
         )  # fmt: skip
 
+    import_encoder_modules(args.encoder_module)
     encoder = build_encoder({**vars(args), "img_size": img_size, "patch_size": patch_size})
     model = JEPAWorldModel(
         encoder=encoder,

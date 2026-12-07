@@ -63,6 +63,7 @@ from cleanjepa.models import (
     ViTEncoder,
     VJEPA2ACWorldModel,
     build_encoder,
+    import_encoder_modules,
     register_encoder,
 )
 
@@ -145,6 +146,7 @@ __all__ = [
     "ViTEncoder",
     "VJEPA2ACWorldModel",
     "build_encoder",
+    "import_encoder_modules",
     "register_encoder",
     # Planners
     "CEMSolver",

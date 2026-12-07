@@ -50,7 +50,7 @@ import argparse
 
 import torch
 
-from cleanjepa import file_fingerprint, pick_device
+from cleanjepa import file_fingerprint, import_encoder_modules, pick_device
 from cleanjepa.checkpoint import load_world_model
 from cleanjepa.data import resolve_data
 from cleanjepa.models import LeWAM
@@ -85,6 +85,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Closed-loop planning evaluation in toy, Grid9, and swm worlds.")
     p.add_argument("--env", choices=ENVS, required=True)
     p.add_argument("--ckpt", type=str, default=None, help="World-model checkpoint; omit to run only the random baseline.")
+    p.add_argument(
+        "--encoder-module", action="append", default=[], metavar="MODULE",
+        help="Import MODULE before building the model, for an encoder it registers with register_encoder (repeatable).",
+    )  # fmt: skip
     p.add_argument("--planner", choices=["cem", "mppi", "grad", "direct", "lewam"], default="cem")
     p.add_argument("--num-eval", type=int, default=None, help="Number of tasks (toy: 100, otherwise 50).")
     p.add_argument("--horizon", type=int, default=None, help="Planned model steps (toy: --reach-steps, Grid9: 8, swm: 5).")
@@ -214,6 +218,7 @@ def main(argv: list[str] | None = None) -> None:
         config["planner"] = None
     else:
         device = pick_device(args.device)
+        import_encoder_modules(args.encoder_module)
         model, cfg, action_stats = load_world_model(args.ckpt, device)
         check_compatible(cfg, model, world)
         config["model"] = {k: cfg.get(k) for k in (

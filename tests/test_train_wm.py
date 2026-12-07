@@ -96,44 +96,63 @@ def test_safetensors_export_matches_the_checkpoint(monkeypatch, tmp_path):
     assert all(torch.equal(v, loaded.state_dict()[k]) for k, v in rebuilt.state_dict().items())
 
 
-def test_custom_encoder_round_trips_through_a_checkpoint(monkeypatch, tmp_path):
-    from cleanjepa.models import ViTEncoder, register_encoder
+_PLUGIN = """
+from cleanjepa.models import ViTEncoder, register_encoder
+
+
+class PluginEncoder(ViTEncoder):
+    pass
+
+
+register_encoder("plugin-test", lambda c: PluginEncoder(
+    img_size=int(c["img_size"]), patch_size=int(c["patch_size"]), embed_dim=int(c["embed_dim"]),
+    depth=int(c["enc_depth"]), heads=int(c["enc_heads"]),
+))
+"""
+
+_LOAD_IN_FRESH_PROCESS = """
+import sys
+from cleanjepa import import_encoder_modules
+from cleanjepa.checkpoint import load_world_model
+try:
+    load_world_model(sys.argv[1])
+except ValueError as error:
+    print("REFUSED:", error)
+import_encoder_modules(["cleanjepa_plugin_test"])
+model, cfg, _ = load_world_model(sys.argv[1])
+print("LOADED:", type(model.encoder).__name__, cfg["encoder"])
+"""
+
+
+def test_custom_encoder_checkpoint_loads_in_a_fresh_process(monkeypatch, tmp_path):
     from cleanjepa.models.encoders import ENCODERS
 
-    class RegisteredEncoder(ViTEncoder):
-        pass
-
-    register_encoder(
-        "registered-test",
-        lambda c: RegisteredEncoder(
-            img_size=int(c["img_size"]),
-            patch_size=int(c["patch_size"]),
-            embed_dim=int(c["embed_dim"]),
-            depth=int(c["enc_depth"]),
-            heads=int(c["enc_heads"]),
-        ),
-    )
+    (tmp_path / "cleanjepa_plugin_test.py").write_text(_PLUGIN)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    train_wm = _load_recipe("train_wm")
+    monkeypatch.setattr(train_wm, "HDF5TrajectoryDataset", _NormalizedDataset)
+    run = tmp_path / "run"
     try:
-        train_wm = _load_recipe("train_wm")
-        monkeypatch.setattr(train_wm, "HDF5TrajectoryDataset", _NormalizedDataset)
-        run = tmp_path / "run"
         _train(
-            monkeypatch,
-            train_wm,
-            "--data",
-            _placeholder_data(tmp_path),
-            "--epochs",
-            "1",
-            "--encoder",
-            "registered-test",
-            "--save-dir",
-            str(run),
-        )
+            monkeypatch, train_wm, "--data", _placeholder_data(tmp_path), "--epochs", "1",
+            "--encoder", "plugin-test", "--encoder-module", "cleanjepa_plugin_test", "--save-dir", str(run),
+        )  # fmt: skip
         model, cfg, _ = load_world_model(str(run / "epoch_01.pt"))
-        assert isinstance(model.encoder, RegisteredEncoder)
-        assert cfg["encoder"] == "registered-test"
+        assert type(model.encoder).__name__ == "PluginEncoder"
+        assert cfg["encoder"] == "plugin-test" and cfg["encoder_module"] == ["cleanjepa_plugin_test"]
     finally:
-        ENCODERS.pop("registered-test")
+        ENCODERS.pop("plugin-test", None)
+        sys.modules.pop("cleanjepa_plugin_test", None)
+
+    # Training and evaluation run in separate processes, where an in-process registration is gone:
+    # the checkpoint alone does not import the plugin, and its error names the flag that does.
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(tmp_path), *sys.path])}
+    cmd = [sys.executable, "-c", _LOAD_IN_FRESH_PROCESS, str(run / "epoch_01.pt")]
+    out = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=300)
+    assert out.returncode == 0, out.stderr
+    assert "REFUSED: Unknown encoder 'plugin-test'" in out.stdout
+    assert "--encoder-module cleanjepa_plugin_test" in out.stdout
+    assert "LOADED: PluginEncoder plugin-test" in out.stdout
 
 
 def test_resume_refuses_an_inference_only_export(monkeypatch, tmp_path):

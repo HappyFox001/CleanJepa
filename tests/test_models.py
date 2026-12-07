@@ -185,6 +185,9 @@ def test_encoder_registry_dispatches_and_reports_errors():
     assert isinstance(build_encoder({**cfg, "encoder": "vit"}), ViTEncoder)
     with pytest.raises(ValueError, match="Unknown encoder"):
         build_encoder({**cfg, "encoder": "missing"})
+    # An unknown name points to the module flag the checkpoint recorded in training.
+    with pytest.raises(ValueError, match="trained with --encoder-module my_pkg.enc; pass the same flag"):
+        build_encoder({**cfg, "encoder": "missing", "encoder_module": ["my_pkg.enc"]})
     with pytest.raises(ValueError, match="patch_size"):
         build_encoder({"encoder": "vit", "img_size": 28})
     with pytest.raises(ValueError, match="already registered"):
