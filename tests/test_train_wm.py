@@ -393,7 +393,20 @@ def test_train_wm_ddp_two_cpu_ranks(tmp_path, extra):
     # outside DDP from the same gathered batch; --splitjepa adds each rank's matched frames.
     root = Path(__file__).resolve().parents[1]
     env = {**os.environ, "PYTHONPATH": str(root), "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1"}
-    cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc_per_node=2",
+    if sys.platform == "darwin":
+        # On macOS, gloo can bind a non-loopback interface and hang, and --standalone's c10d
+        # rendezvous fails/hangs on Darwin; static loopback rendezvous with lo0 avoids both.
+        import socket
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        env["GLOO_SOCKET_IFNAME"] = "lo0"
+        env["MASTER_ADDR"] = "127.0.0.1"
+        rdzv_args = ["--master_addr=127.0.0.1", f"--master_port={port}"]
+    else:
+        rdzv_args = ["--standalone"]
+    cmd = [sys.executable, "-m", "torch.distributed.run", *rdzv_args, "--nproc_per_node=2",
            str(root / "recipes" / "train_wm.py"), *_toy_args(tmp_path), *TINY_TRAIN_ARGS, "--batch-size", "16",
            "--epochs", "2", "--save-dir", str(tmp_path), *extra]  # fmt: skip
     result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600)
