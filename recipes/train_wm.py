@@ -54,10 +54,9 @@ Examples:
   python recipes/eval_plan.py --env toy --ckpt runs/toy_intact/epoch_10.pt --planner direct
 
 Memory: `--batch-size` and `--img-size` set the training activation footprint, and patch
-representations cost more than CLS. The parser defaults (224 px, batch 128) target a large card;
-on an 8 GB card, start from `--batch-size 32`, and lower `--img-size` (for example 112 at patch
-size 14) before lowering the batch further. `--amp bf16` also lowers activation memory.
-8 GB LeWM example:
+representations cost more than CLS. The parser defaults (224 px, batch 128) target a large card.
+When training runs out of memory, lower `--batch-size`, or `--img-size` (for example 112 at patch
+size 14), and use `--amp bf16`, which also lowers activation memory. For example:
   python recipes/train_wm.py --preset lewm --data CleanJepa/grid9-l1-maze/grid_l1.h5 --frameskip 1 \
       --batch-size 32 --amp bf16 --save-dir runs/grid9_l1
 
