@@ -129,6 +129,121 @@ def test_rollout_matches_legacy_loop_with_and_without_grad(representation, histo
     assert torch.equal(grad_got, grad_expected) and grad_got.abs().sum() > 0
 
 
+class _ActionModel(torch.nn.Module):
+    """Exact dynamics s' = s + a with a linear action encoder, so bf16 autocast changes rounding."""
+
+    history_size = 2
+
+    def __init__(self):
+        super().__init__()
+        self.action_encoder = torch.nn.Linear(2, 2, bias=False)
+        with torch.no_grad():
+            self.action_encoder.weight.copy_(torch.eye(2))
+
+    def encode_pixels(self, pixels):
+        return pixels.flatten(2)  # (B, T, 1, 1, 2) -> (B, T, 2)
+
+    def encode_actions(self, actions):
+        return self.action_encoder(actions)
+
+    def predict(self, emb, act_emb):
+        return emb + act_emb
+
+    def rollout(self, init_emb, action_seq):
+        # s_final = s_{H-1} + sum of the future actions; the past actions led to s_{H-1}.
+        final = init_emb[:, -1:] + action_seq[:, self.history_size - 1 :].sum(dim=1, keepdim=True)
+        return torch.cat([init_emb[:, :1], final], dim=1)
+
+    def goal_cost(self, pred_emb, goal_emb):
+        return (pred_emb[:, :, -1] - goal_emb).square().sum(dim=-1)
+
+
+def test_bf16_costs_match_fp32_and_select_the_same_elites():
+    # The candidates' final positions are 0.1, 0.7, ..., 3.1, so their costs differ by at least
+    # 0.48: bf16 rounding cannot reorder them. CEM's elite choices must therefore be identical,
+    # and with the same candidate draws its FP32 mean/std update must give exactly the same plan.
+    model = _ActionModel()
+    pixels = torch.zeros(1, 2, 1, 1, 2)
+    goal = torch.zeros(1, 1, 1, 1, 2)
+    scales = torch.tensor([0.1, 0.7, 1.3, 1.9, 2.5, 3.1])
+    candidates = torch.zeros(1, len(scales), 2, 2)
+    candidates[0, :, 0, 0] = scales
+
+    with torch.no_grad():
+        init_32, past_32, goal_32 = prepare_context(model, pixels, goal, 2, None, 1)
+        costs_32 = rollout_costs(model, init_32, past_32, candidates, goal_32)
+        init_16, past_16, goal_16 = prepare_context(model, pixels, goal, 2, None, 1, amp="bf16")
+        costs_16 = rollout_costs(model, init_16, past_16, candidates, goal_16, amp="bf16")
+
+    assert costs_32.dtype == costs_16.dtype == torch.float32
+    torch.testing.assert_close(costs_32[0], scales.square(), rtol=0, atol=1e-6)
+    # bf16 rounds the action encoder's output; 2e-2 is far below the 0.48 gap between costs.
+    torch.testing.assert_close(costs_16, costs_32, rtol=0, atol=2e-2)
+    elites_32 = costs_32.topk(3, dim=1, largest=False).indices
+    elites_16 = costs_16.topk(3, dim=1, largest=False).indices
+    assert torch.equal(elites_16, elites_32)
+
+    plans = []
+    for amp in (None, "bf16"):  # None exercises the FP32 default.
+        torch.manual_seed(0)
+        kwargs = {} if amp is None else {"amp": amp}
+        planner = CEMSolver(model, horizon=2, num_samples=len(scales), topk=2, n_steps=3, **kwargs)
+        plans.append(planner.plan(pixels, goal, action_dim=2))
+    assert plans[0].dtype == torch.float32
+    assert torch.equal(plans[1], plans[0])
+
+
+def test_bf16_costs_stay_close_to_fp32_on_the_world_model():
+    torch.manual_seed(0)
+    model = JEPAWorldModel(
+        _tiny_encoder(), action_dim=2, embed_dim=32, history_size=2, representation="cls", **TINY_MODEL
+    ).eval()
+    # AdaLN-zero starts with every action gate at 0, so actions would not change the costs.
+    for module in model.predictor.modules():
+        if hasattr(module, "ada"):
+            torch.nn.init.normal_(module.ada[-1].weight, std=0.2)
+    init_px, goal_px = torch.randn(1, 2, 3, 28, 28), torch.randn(1, 1, 3, 28, 28)
+    candidates = torch.randn(1, 8, 2, 2)
+
+    with torch.no_grad():
+        init_32, past_32, goal_32 = prepare_context(model, init_px, goal_px, 2, None, 1)
+        costs_32 = rollout_costs(model, init_32, past_32, candidates, goal_32)
+        init_16, past_16, goal_16 = prepare_context(model, init_px, goal_px, 2, None, 1, amp="bf16")
+        costs_16 = rollout_costs(model, init_16, past_16, candidates, goal_16, amp="bf16")
+
+    assert costs_32.dtype == costs_16.dtype == torch.float32
+    # bf16 changes the encoder and predictor forward passes only; costs are ranked in FP32.
+    torch.testing.assert_close(costs_16, costs_32, rtol=0.02, atol=0.05)
+
+
+def test_gradient_planner_bf16_reaches_the_goal_with_fp32_actions():
+    model = _ActionModel()
+    start = torch.zeros(1, 2, 1, 1, 2)
+    goal = torch.zeros(1, 1, 1, 1, 2)
+    goal[0, 0, 0, 0] = torch.tensor([0.3, -0.2])
+    torch.manual_seed(0)
+    planner = GradientPlanner(model, horizon=1, n_steps=300, lr=0.1, num_restarts=2, amp="bf16")
+    plan = planner.plan(start, goal, action_dim=2)
+    assert plan.dtype == torch.float32
+    torch.testing.assert_close(plan[:, 0], goal.reshape(1, 2), rtol=0, atol=0.05)
+
+
+def test_planners_reject_unknown_amp_and_the_direct_planner():
+    from cleanjepa import build_planner
+
+    model = _ActionModel()
+    for make in (
+        lambda: CEMSolver(model, amp="fp16"),
+        lambda: MPPISolver(model, amp="fp16"),
+        lambda: GradientPlanner(model, amp="fp16"),
+    ):
+        with pytest.raises(ValueError, match="amp"):
+            make()
+    with pytest.raises(ValueError, match="amp"):
+        build_planner("direct", model, horizon=2, num_samples=0, n_steps=0, amp="bf16")
+    assert build_planner("cem", model, horizon=2, num_samples=4, n_steps=1, amp="bf16").amp == "bf16"
+
+
 def test_mppi_control_cost_is_optional():
     model = JEPAWorldModel(_tiny_encoder(), action_dim=2, embed_dim=32, history_size=2, **TINY_MODEL).eval()
     history, goal = torch.randn(1, 2, 3, 28, 28), torch.randn(1, 1, 3, 28, 28)

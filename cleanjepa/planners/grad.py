@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import torch
 
+from cleanjepa.accel import disable_autocast
 from cleanjepa.models.jepa import JEPAWorldModel, autoregressive_rollout
-from cleanjepa.planners._common import prepare_context
+from cleanjepa.planners._common import _autocast, check_amp, prepare_context
 from cleanjepa.utils import eval_mode
 
 
@@ -19,6 +20,8 @@ class GradientPlanner:
         lr: Learning rate for action optimization.
         num_restarts: Number of parallel random initializations per batch item (best is returned).
         action_clip: Optional symmetric bound [-action_clip, action_clip].
+        amp: Run the differentiable rollout under bf16 autocast (`none` or `bf16`); the loss and
+            the optimized actions stay FP32.
     """
 
     def __init__(
@@ -29,6 +32,7 @@ class GradientPlanner:
         lr: float = 0.1,
         num_restarts: int = 8,
         action_clip: float | None = None,
+        amp: str = "none",
     ):
         self.model = model
         self.horizon = horizon
@@ -36,6 +40,7 @@ class GradientPlanner:
         self.lr = lr
         self.num_restarts = num_restarts
         self.action_clip = action_clip
+        self.amp = check_amp(amp)
 
     @torch.no_grad()
     def _project(self, actions: torch.Tensor) -> None:
@@ -72,14 +77,18 @@ class GradientPlanner:
 
         try:
             init_flat, past_flat, goal_emb = prepare_context(
-                self.model, init_pixels, goal_pixels, action_dim, past_actions, S
+                self.model, init_pixels, goal_pixels, action_dim, past_actions, S, amp=self.amp
             )
 
             def plan_costs(actions: torch.Tensor) -> torch.Tensor:
                 """(B, S, horizon, A) candidate plans -> (B, S) goal costs, differentiable in actions."""
                 act_seq = torch.cat([past_flat, actions.reshape(B * S, self.horizon, action_dim)], dim=1)
-                rollout_emb = autoregressive_rollout(self.model, init_flat, act_seq)
-                return self.model.goal_cost(rollout_emb.reshape(B, S, *rollout_emb.shape[1:]), goal_emb)
+                # bf16 has FP32's exponent range, so no GradScaler is needed; the actions and the
+                # loss stay FP32, and only the model forward runs autocast.
+                with _autocast(self.amp, actions.device):
+                    rollout_emb = autoregressive_rollout(self.model, init_flat, act_seq)
+                with disable_autocast(actions.device):
+                    return self.model.goal_cost(rollout_emb.reshape(B, S, *rollout_emb.shape[1:]).float(), goal_emb)
 
             actions = torch.randn(B, S, self.horizon, action_dim, device=device) * 0.1
             # Project the actions themselves: clamping inside the loss has zero gradient outside the

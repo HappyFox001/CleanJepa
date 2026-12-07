@@ -2,9 +2,33 @@
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
+
 import torch
 
+from cleanjepa.accel import disable_autocast
 from cleanjepa.models.jepa import JEPAWorldModel
+
+AMP_DTYPES = {"bf16": torch.bfloat16}
+
+
+def check_amp(amp: str) -> str:
+    """Validate a planner autocast setting (`none` or `bf16`)."""
+    if amp not in ("none", *AMP_DTYPES):
+        raise ValueError(f"amp must be 'none' or one of {tuple(AMP_DTYPES)}, got {amp!r}")
+    return amp
+
+
+def _autocast(amp: str, device: torch.device) -> AbstractContextManager:
+    """Autocast the world-model forward pass only; callers run cost math outside it."""
+    if amp == "none":
+        # Explicitly disable an ambient autocast so the default path stays FP32.
+        return disable_autocast(device)
+    if amp not in AMP_DTYPES:
+        raise ValueError(f"amp must be 'none' or one of {tuple(AMP_DTYPES)}, got {amp!r}")
+    if device.type not in ("cpu", "cuda"):
+        raise RuntimeError(f"amp={amp} needs a CPU or CUDA device, got {device.type}")
+    return torch.autocast(device_type=device.type, dtype=AMP_DTYPES[amp])
 
 
 @torch.no_grad()
@@ -15,6 +39,7 @@ def prepare_context(
     action_dim: int,
     past_actions: torch.Tensor | None,
     num_candidates: int,
+    amp: str = "none",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Encode the history and goal, and repeat the history for S candidate plans.
 
@@ -25,6 +50,7 @@ def prepare_context(
         action_dim: Action dimension A.
         past_actions: Optional (B, H - 1, A) actions between history frames (zeros if omitted).
         num_candidates: Number of candidate plans S per batch item.
+        amp: Autocast dtype for the encoder (`none` or `bf16`). The returned latents are FP32.
 
     Returns:
         Initial latents (B * S, H, ...), past actions (B * S, H - 1, A), and goal latents (B, 1, ...).
@@ -39,9 +65,15 @@ def prepare_context(
     elif tuple(past_actions.shape) != expected:
         raise ValueError(f"past_actions must have shape (B, H - 1, A) = {expected}, got {tuple(past_actions.shape)}")
 
-    init_emb = model.encode_pixels(init_pixels)  # (B, H, ...)
-    goal_emb = model.encode_pixels(goal_pixels)[:, -1:]  # (B, 1, ...)
-    return init_emb.repeat_interleave(S, dim=0), past_actions.repeat_interleave(S, dim=0), goal_emb
+    with _autocast(amp, init_pixels.device):
+        init_emb = model.encode_pixels(init_pixels)  # (B, H, ...)
+        goal_emb = model.encode_pixels(goal_pixels)[:, -1:]  # (B, 1, ...)
+    # Autocast may return bf16 latents; the planner and goal cost always work in FP32.
+    return (
+        init_emb.float().repeat_interleave(S, dim=0),
+        past_actions.repeat_interleave(S, dim=0),
+        goal_emb.float(),
+    )
 
 
 @torch.no_grad()
@@ -52,6 +84,7 @@ def rollout_costs(
     candidates: torch.Tensor,
     goal_emb: torch.Tensor,
     max_batch: int | None = None,
+    amp: str = "none",
 ) -> torch.Tensor:
     """Roll out every candidate plan and score it against the goal.
 
@@ -67,6 +100,7 @@ def rollout_costs(
         candidates: (B, S, K, A) candidate action plans.
         goal_emb: (B, 1, ...) goal latents.
         max_batch: Candidate rollouts per chunk (None: all B * S at once).
+        amp: Autocast dtype for the rollout (`none` or `bf16`). Costs stay FP32.
 
     Returns:
         (B, S) goal costs.
@@ -78,6 +112,9 @@ def rollout_costs(
     for i in range(0, B * S, step):
         item = torch.arange(i, min(i + step, B * S), device=candidates.device) // S  # batch item of each row
         act_seq = torch.cat([past_actions[item], flat[i : i + step]], dim=1)  # (rows, H - 1 + K, A)
-        finals.append(model.rollout(init_emb[item], act_seq)[:, -1:])
-    final = torch.cat(finals)
-    return model.goal_cost(final.reshape(B, S, *final.shape[1:]), goal_emb)  # (B, S, 1, ...) -> (B, S)
+        with _autocast(amp, candidates.device):
+            finals.append(model.rollout(init_emb[item], act_seq)[:, -1:])
+    # Costs rank the candidates, so they run in FP32 even when the rollout was autocast.
+    with disable_autocast(candidates.device):
+        final = torch.cat(finals).float()
+        return model.goal_cost(final.reshape(B, S, *final.shape[1:]), goal_emb)  # (B, S, 1, ...) -> (B, S)

@@ -125,6 +125,24 @@ def test_bench_speed_reports_protocol(monkeypatch, tmp_path):
     assert result["config"]["steps"] == 3 and "provenance" in result
 
 
+def test_bench_speed_plan_mode_reports_protocol(monkeypatch, tmp_path):
+    out = tmp_path / "bench_plan.json"
+    argv = [
+        "bench_speed.py", "--mode", "plan", "--planner", "cem",
+        "--img-size", "28", "--patch-size", "7", "--embed-dim", "32", "--enc-depth", "1",
+        "--enc-heads", "4", "--pred-depth", "1", "--batch-size", "2", "--history-size", "2",
+        "--action-dim", "2", "--horizon", "2", "--num-samples", "4", "--plan-iters", "1",
+        "--warmup", "0", "--steps", "3", "--out", str(out),
+    ]  # fmt: skip
+    monkeypatch.setattr(sys, "argv", argv)
+    _load_recipe("bench_speed").main()
+    result = json.loads(out.read_text())
+    assert result["mode"] == "plan" and result["planner"] == "cem"
+    assert result["p10_ms"] <= result["median_ms"] <= result["p90_ms"]
+    assert result["config"]["steps"] == 3 and result["config"]["amp"] == "none"
+    assert "provenance" in result and "peak_memory_mb" in result
+
+
 def test_public_api_exports_resolve():
     assert len(set(cleanjepa.__all__)) == len(cleanjepa.__all__)
     assert all(hasattr(cleanjepa, name) for name in cleanjepa.__all__)
