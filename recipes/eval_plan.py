@@ -22,7 +22,8 @@ same dynamics draws (the chance level; toy and Grid9 only); the world's final di
 Without `--ckpt` only the random baseline runs.
 
 Planners: `cem` (`--topk` elites, the best tenth by default; LeWM's 30 on swm; `--warm-start`
-carries the unexecuted plan tail into the next initial mean), `mppi`, `grad`
+carries the unexecuted plan tail into the next initial mean), `mppi` (`--mppi-noise-std`, the
+fixed sampling std), `grad`
 (JEPAWorldModel only), `direct` (`train_wm.py --intact` checkpoints only: INTACT's search-free
 `DirectPlanner` takes the actor's mean action for the goal intent; the actor's previous action is
 the last of the history's past actions, zeros on swm), and `lewam` (LeWAM checkpoints only:
@@ -30,6 +31,10 @@ the last of the history's past actions, zeros on swm), and `lewam` (LeWAM checkp
 planner the model's frame history, whose first frames repeat the start frame with the world's rest
 action between copies (`LeWAMPlanner` treats them as padding); swm shows only the newest frame, as
 LeWM's evaluation does.
+
+Precision: `--amp bf16` runs the encoder and world-model rollout under autocast; goal costs and the
+CEM/MPPI elite or weight computations stay FP32. The default is `none`, so existing protocols and
+timings keep their FP32 behavior.
 
 Memory: `--max-batch` caps how many candidate rollouts are evaluated at once and is the
 peak-memory knob; it splits the rollouts into chunks and leaves the plan unchanged. `--num-samples`
@@ -107,6 +112,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--var-scale", type=float, default=1.0, help="CEM initial std (normalized action units).")
     p.add_argument("--warm-start", action="store_true", help="CEM: carry the unexecuted plan tail as the next initial mean.")
     p.add_argument("--max-batch", type=int, default=None, help="Candidate rollouts at once (bounds memory).")
+    p.add_argument("--mppi-noise-std", type=float, default=1.0, help="mppi: fixed sampling std of the action perturbations.")
+    p.add_argument("--amp", choices=["none", "bf16"], default="none",
+                   help="Autocast dtype for planner rollouts; costs stay FP32 (default: none).")  # fmt: skip
     p.add_argument("--num-proposals", type=int, default=32, help="lewam: policy samples per replanning step.")
     p.add_argument("--grad-tr", type=float, default=0.0, help="lewam: trust-region weight to the policy sample.")
     p.add_argument("--seed", type=int, default=None, help="Seeds the tasks and the planner (swm: 42, otherwise 0).")
@@ -201,16 +209,18 @@ def make_planner(args: argparse.Namespace, model: torch.nn.Module, cfg: dict, de
         raise SystemExit("--planner direct needs a train_wm.py --intact checkpoint.")
     if args.planner == "grad" and lewam:
         raise SystemExit("--planner grad differentiates JEPAWorldModel.predict; use lewam, cem, or mppi for LeWAM.")
+    if args.amp != "none" and args.planner in ("lewam", "direct"):
+        raise SystemExit(f"--amp {args.amp} does not apply to --planner {args.planner}, which does not roll out candidates.")
     if args.planner == "lewam":
         flow_rng = torch.Generator(device=device).manual_seed(args.seed)
         return LeWAMPlanner(model, horizon=args.horizon, num_proposals=args.num_proposals, grad_steps=args.n_steps,
                             trust_region=args.grad_tr, h_max=cfg["h_max"], generator=flow_rng)  # fmt: skip
     if args.planner == "cem":
         return CEMSolver(model, horizon=args.horizon, num_samples=args.num_samples, topk=args.topk,
-                         n_steps=args.n_steps, var_scale=args.var_scale, max_batch=args.max_batch)  # fmt: skip
+                         n_steps=args.n_steps, var_scale=args.var_scale, max_batch=args.max_batch, amp=args.amp)  # fmt: skip
     return build_planner(
         args.planner, model, args.horizon, args.num_samples, args.n_steps, args.max_batch,
-        intent_mode=cfg.get("intact_mode", "goal_displacement"),
+        intent_mode=cfg.get("intact_mode", "goal_displacement"), noise_std=args.mppi_noise_std, amp=args.amp,
     )  # fmt: skip
 
 
@@ -219,9 +229,11 @@ def main(argv: list[str] | None = None) -> None:
     world = make_world(args)
     config: dict[str, object] = {k: getattr(args, k) for k in (
         "env", "ckpt", "planner", "num_eval", "horizon", "budget", "num_samples", "n_steps", "topk",
-        "warm_start", "seed",
+        "warm_start", "amp", "seed",
     )}  # fmt: skip
     config.update(world.protocol)
+    if args.planner == "mppi":
+        config["mppi_noise_std"] = args.mppi_noise_std
     if args.planner == "lewam":
         config.update(num_proposals=args.num_proposals, grad_tr=args.grad_tr)
 

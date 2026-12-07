@@ -657,6 +657,7 @@ def test_eval_plan_grid9_writes_a_result(tmp_path):
         assert result["data"]["world"] == "cleanjepa.grid9.l1"
         assert result["config"]["level"] == "l1" and result["config"]["min_dist"] == 4
         assert result["config"]["warm_start"] is False
+        assert result["config"]["amp"] == "none"
         metrics = result["metrics"]
         if ckpt is None:
             assert set(metrics) == {"random/success_rate"} and result["config"]["planner"] is None
@@ -714,6 +715,10 @@ def test_eval_plan_world_defaults():
     assert eval_plan.parse_args(["--env", "toy", "--warm-start"]).warm_start is True
     with pytest.raises(SystemExit):
         eval_plan.parse_args(["--env", "toy", "--planner", "mppi", "--warm-start"])
+    assert toy.amp == "none" and eval_plan.parse_args(["--env", "toy", "--amp", "bf16"]).amp == "bf16"
+    assert toy.mppi_noise_std == 1.0
+    mppi = eval_plan.parse_args(["--env", "toy", "--planner", "mppi", "--mppi-noise-std", "0.25"])
+    assert mppi.mppi_noise_std == 0.25
     swm = eval_plan.parse_args(["--env", "pusht", "--data", "x.h5", "--ckpt", "x.pt"])
     assert (swm.topk, swm.horizon, swm.receding_horizon, swm.action_block, swm.budget, swm.seed) == (30, 5, 5, 5, 50, 42)
     with pytest.raises(SystemExit):

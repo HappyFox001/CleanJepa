@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 
 from cleanjepa.models.jepa import JEPAWorldModel
-from cleanjepa.planners._common import prepare_context, rollout_costs
+from cleanjepa.planners._common import check_amp, prepare_context, rollout_costs
 from cleanjepa.utils import eval_mode
 
 
@@ -22,6 +22,8 @@ class CEMSolver:
         min_std: Lower bound on sampling std to avoid premature collapse.
         action_clip: Optional symmetric bound [-action_clip, action_clip] on sampled actions.
         max_batch: Candidate rollouts evaluated at once (None: all B * S); bounds memory, same result.
+        amp: Run encoder and rollout under bf16 autocast (`none` or `bf16`); costs and the elite
+            updates stay FP32.
     """
 
     supports_warm_start = True
@@ -37,6 +39,7 @@ class CEMSolver:
         min_std: float = 1e-3,
         action_clip: float | None = None,
         max_batch: int | None = None,
+        amp: str = "none",
     ):
         if not 1 <= topk <= num_samples:
             raise ValueError(f"topk={topk} must be in [1, num_samples={num_samples}]")
@@ -49,6 +52,7 @@ class CEMSolver:
         self.min_std = min_std
         self.action_clip = action_clip
         self.max_batch = max_batch
+        self.amp = check_amp(amp)
 
     @torch.no_grad()
     def plan(
@@ -76,7 +80,9 @@ class CEMSolver:
             device = init_pixels.device
 
             # One copy of the history per batch item; rollout_costs gathers it per chunk of candidates.
-            init_emb, past, goal_emb = prepare_context(self.model, init_pixels, goal_pixels, action_dim, past_actions, 1)
+            init_emb, past, goal_emb = prepare_context(
+                self.model, init_pixels, goal_pixels, action_dim, past_actions, 1, amp=self.amp
+            )
 
             mean = self._initial_mean(init_mean, B, action_dim, device)
             std = torch.full((B, self.horizon, action_dim), self.var_scale, device=device)
@@ -86,7 +92,9 @@ class CEMSolver:
                 candidates = mean.unsqueeze(1) + std.unsqueeze(1) * noise  # (B, S, horizon, A)
                 if self.action_clip is not None:
                     candidates = candidates.clamp(-self.action_clip, self.action_clip)
-                costs = rollout_costs(self.model, init_emb, past, candidates, goal_emb, self.max_batch)  # (B, S)
+                costs = rollout_costs(
+                    self.model, init_emb, past, candidates, goal_emb, self.max_batch, amp=self.amp
+                )  # (B, S)
 
                 elite_idx = costs.topk(self.topk, dim=1, largest=False).indices  # (B, topk)
                 gather_idx = elite_idx.unsqueeze(-1).unsqueeze(-1).expand(-1, -1, self.horizon, action_dim)

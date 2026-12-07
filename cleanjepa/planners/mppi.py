@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 
 from cleanjepa.models.jepa import JEPAWorldModel
-from cleanjepa.planners._common import prepare_context, rollout_costs
+from cleanjepa.planners._common import check_amp, prepare_context, rollout_costs
 from cleanjepa.utils import eval_mode
 
 
@@ -23,6 +23,8 @@ class MPPISolver:
         control_cost: Weight gamma of the information-theoretic MPPI control term
             gamma * sum_t mean_t . noise_t / noise_std^2 (Williams et al., 2017). 0 disables it.
         max_batch: Candidate rollouts evaluated at once (None: all B * S); bounds memory, same result.
+        amp: Run encoder and rollout under bf16 autocast (`none` or `bf16`); costs and the softmax
+            weights stay FP32.
     """
 
     def __init__(
@@ -36,6 +38,7 @@ class MPPISolver:
         action_clip: float | None = None,
         control_cost: float = 0.0,
         max_batch: int | None = None,
+        amp: str = "none",
     ):
         self.model = model
         self.horizon = horizon
@@ -46,6 +49,7 @@ class MPPISolver:
         self.action_clip = action_clip
         self.max_batch = max_batch
         self.control_cost = control_cost
+        self.amp = check_amp(amp)
 
     @torch.no_grad()
     def plan(
@@ -62,7 +66,9 @@ class MPPISolver:
             device = init_pixels.device
 
             # One copy of the history per batch item; rollout_costs gathers it per chunk of candidates.
-            init_emb, past, goal_emb = prepare_context(self.model, init_pixels, goal_pixels, action_dim, past_actions, 1)
+            init_emb, past, goal_emb = prepare_context(
+                self.model, init_pixels, goal_pixels, action_dim, past_actions, 1, amp=self.amp
+            )
 
             mean = torch.zeros(B, self.horizon, action_dim, device=device)
 
@@ -72,7 +78,9 @@ class MPPISolver:
                 if self.action_clip is not None:
                     candidates = candidates.clamp(-self.action_clip, self.action_clip)
 
-                costs = rollout_costs(self.model, init_emb, past, candidates, goal_emb, self.max_batch)  # (B, S)
+                costs = rollout_costs(
+                    self.model, init_emb, past, candidates, goal_emb, self.max_batch, amp=self.amp
+                )  # (B, S)
                 if self.control_cost:
                     # Penalizes samples whose noise pushes along the current mean, as in IT-MPPI.
                     control = (mean.unsqueeze(1) * noise).sum(dim=(2, 3)) / self.noise_std**2
