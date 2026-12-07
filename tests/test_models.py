@@ -20,7 +20,7 @@ from cleanjepa.checkpoint import load_world_model
 from cleanjepa.models import MaskedPredictor, build_encoder, register_encoder
 from cleanjepa.models.ac_predictor import block_causal_mask, rope_rotate
 from cleanjepa.models.encoders import ENCODERS
-from cleanjepa.models.predictor import rep_relu
+from cleanjepa.models.predictor import ARPredictor, rep_relu
 from cleanjepa.models.vit import TransformerBlock
 
 
@@ -412,6 +412,31 @@ def test_masked_predictor_matches_official_ijepa_predictor():
     ])  # fmt: skip
     with torch.no_grad():
         assert torch.allclose(pred(ctx, ctx_idx, tgt_idx), official, atol=1e-5)
+
+
+def test_ar_predictor_matches_official_lewm_predictor():
+    # Reference output of the official LeWM ARPredictor (lucas-maes/le-wm at commit 8edfeb3,
+    # module.py) loaded with these weights. LeWM's config sets input_dim = hidden_dim = output_dim
+    # = embed_dim, so its input, condition, and output projections are identities; the official
+    # pos_embedding, attention norm, qkv, output projection, MLP, AdaLN modulation, and final norm
+    # map one to one onto frame_pos, attn_norm, to_qkv, to_out, mlp, ada, and norm.
+    pred = ARPredictor(num_frames=3, embed_dim=8, depth=2, heads=2, dim_head=4, mlp_dim=16).eval()
+    gen = torch.Generator().manual_seed(0)
+    with torch.no_grad():
+        for _, p in sorted(pred.named_parameters()):
+            p.copy_(torch.randn(p.shape, generator=gen) * 0.5)
+    x = torch.randn(2, 3, 8, generator=gen)  # (B, T, D) frame embeddings
+    cond = torch.randn(2, 3, 8, generator=gen)  # (B, T, D) action embeddings
+    official = torch.tensor([
+        [[0.759808, 0.634248, -0.928652, -0.628975, 0.543996, 0.119544, -0.075593, -0.095325],
+         [-0.344688, -0.368524, -0.414726, -0.637480, 0.781203, -0.358073, -0.164399, -0.345097],
+         [-0.260371, 0.142327, -0.358965, -0.522300, 0.982198, -0.294752, 0.051855, -0.099894]],
+        [[-0.544326, 0.945490, -0.345930, -0.451992, 0.597613, -0.343046, -0.250638, -0.141921],
+         [2.752300, 0.215275, -0.184629, -0.766986, 0.073072, -0.431623, 0.371011, -0.045410],
+         [1.478869, 0.015940, -0.196025, -0.630185, 0.833546, -0.490458, -0.786470, -0.238815]],
+    ])  # fmt: skip
+    with torch.no_grad():
+        assert torch.allclose(pred(x, cond), official, atol=1e-5)
 
 
 def test_block_causal_mask_known_answer():
