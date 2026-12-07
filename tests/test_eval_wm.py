@@ -553,27 +553,37 @@ def test_grid9_oracle_reaches_every_goal_in_the_fewest_moves(level):
     assert not still["success"].any() and torch.equal(still["final_l1"], gap.float())
 
 
+def _recorded_walks(tasks, spare=0):
+    """One recorded walk per L0 task from its start to its goal, rows first.
+
+    Returns frames (B, T, 3, 72, 72) uint8, moves (B, T) indices of ACTIONS, and the walk lengths (B,) in
+    moves, where T is the longest walk plus 1 + `spare` frames; after its walk an episode stays at the goal.
+    """
+    from cleanjepa.worlds import Grid9World
+
+    gap = tasks.goal_cell - tasks.start.agent  # (B, 2)
+    rows, fewest = gap[:, 0].abs(), gap.abs().sum(1)
+    down, right = 1 + (gap[:, 0] > 0).long(), 3 + (gap[:, 1] > 0).long()
+    world = Grid9World("l0", tasks.num_tasks)
+    world.agent = tasks.start.agent.clone()
+    frames, moves = [], []
+    for t in range(int(fewest.max()) + 1 + spare):
+        frames.append(world.render())
+        moves.append(torch.where(t < rows, down, torch.where(t < fewest, right, 0)))
+        world.step(moves[-1])
+    return torch.stack(frames, 1), torch.stack(moves, 1), fewest
+
+
 def test_lookup_policy_replays_the_recorded_way_to_each_goal():
     """Each task has one recorded walk from its start to its goal, so the lookup takes exactly as many moves."""
-    from cleanjepa.worlds import Grid9World, LookupPolicy, thumbnails
+    from cleanjepa.worlds import LookupPolicy, thumbnails
     from cleanjepa.worlds.grid9 import ACTIONS
 
     B = 8
     tasks = Grid9PlanningWorld("l0", B, seed=0)
-    gap = tasks.goal_cell - tasks.start.agent  # (B, 2)
-    rows, fewest = gap[:, 0].abs(), gap.abs().sum(1)
+    frames, moves, fewest = _recorded_walks(tasks, spare=2)
     assert fewest.min() < fewest.max()
-    down, right = 1 + (gap[:, 0] > 0).long(), 3 + (gap[:, 1] > 0).long()  # Move indices of ACTIONS.
-
-    # Episode b walks from start b to goal b, rows first, and is fewest[b] + 1 frames long.
-    T = int(fewest.max()) + 3
-    frames, moves = torch.empty(B, T, 243, dtype=torch.float64), torch.zeros(B, T, dtype=torch.long)
-    world = Grid9World("l0", B)
-    world.agent = tasks.start.agent.clone()
-    for t in range(T):
-        frames[:, t] = thumbnails(world.render())
-        moves[:, t] = torch.where(t < rows, down, torch.where(t < fewest, right, 0))
-        world.step(moves[:, t])
+    frames = thumbnails(frames.flatten(0, 1)).reshape(B, -1, 243)
     # Padding that would win if it were used: the start, then the goal one frame later, by a move away from the goal.
     for b in range(B):
         end = int(fewest[b]) + 1
@@ -591,6 +601,32 @@ def test_lookup_policy_replays_the_recorded_way_to_each_goal():
     short = int(fewest.min())
     out = tasks.rollout(lookup(short), budget=short)
     assert torch.equal(out["success"], fewest <= short)
+
+
+def test_eval_plan_grid9_reports_the_lookup_baseline(tmp_path):
+    """With a training file that records a walk to every goal, the lookup solves every task; without --data it is not run."""
+    h5py = pytest.importorskip("h5py")
+    from cleanjepa.worlds.grid9 import ACTIONS
+
+    frames, moves, fewest = _recorded_walks(Grid9PlanningWorld("l0", 4, seed=0))
+    lengths = fewest + 1  # Episodes of different lengths, stored end to end.
+    keep = torch.arange(frames.size(1)) < lengths[:, None]  # (B, T)
+    data = tmp_path / "walks.h5"
+    with h5py.File(data, "w") as f:
+        f["pixels"] = frames[keep].permute(0, 2, 3, 1).numpy()  # (N, H, W, 3)
+        f["action"] = ACTIONS[moves[keep]].float().numpy()
+        f["ep_len"], f["ep_offset"] = lengths.numpy(), (lengths.cumsum(0) - lengths).numpy()
+
+    eval_plan, out = _load_recipe("eval_plan"), tmp_path / "plan.json"
+    eval_plan.main(["--env", "grid9-l0", "--num-eval", "4", "--budget", "12", "--data", str(data), "--out", str(out)])
+    result = json.loads(out.read_text())
+    assert set(result["metrics"]) == {"random/success_rate", "lookup/success_rate"}
+    assert result["metrics"]["lookup/success_rate"] == 1.0
+    assert result["config"]["lookup_data"]["path"] == str(data) and result["config"]["lookup_data"]["fingerprint"]
+
+    eval_plan.main(["--env", "grid9-l0", "--num-eval", "4", "--budget", "12", "--out", str(out)])
+    result = json.loads(out.read_text())
+    assert set(result["metrics"]) == {"random/success_rate"} and "lookup_data" not in result["config"]
 
 
 def test_grid9_push_tasks_move_the_block():

@@ -17,9 +17,11 @@ Worlds (`--env`), each with its own task protocol, in its class docstring:
 Unset flags take the world's defaults (`WORLD_DEFAULTS`, and `ENV_PRESETS` for swm).
 
 Metrics: `success_rate`; `random/success_rate`, uniform random actions on the same tasks with the
-same dynamics draws (the chance level; toy and Grid9 only); the world's final distance (`final_dist`,
+same dynamics draws (the chance level; toy and Grid9 only); `lookup/success_rate`, `LookupPolicy`
+copying the actions recorded in the training file `--data` on the same tasks, with no model (the
+memory level; Grid9 only, and only with `--data`); the world's final distance (`final_dist`,
 `final_l1`); and `plan_ms`, the mean wall time of one planner call for all tasks that replan at once.
-Without `--ckpt` only the random baseline runs.
+Without `--ckpt` only the baselines run.
 
 Planners: `cem` (`--topk` elites, the best tenth by default; LeWM's 30 on swm; `--warm-start`
 carries the unexecuted plan tail into the next initial mean), `mppi` (`--mppi-noise-std`, the
@@ -50,6 +52,7 @@ Examples:
   python recipes/train_wm.py --preset lewm --data CleanJepa/grid9-l1-maze/grid_l1.h5 --frameskip 1 --amp bf16 \\
       --save-dir runs/grid9_l1
   python recipes/eval_plan.py --env grid9-l1 --ckpt runs/grid9_l1/epoch_10.pt --out runs/grid9_l1/plan.json
+  python recipes/eval_plan.py --env grid9-l1 --data CleanJepa/grid9-l1-maze/grid_l1.h5  # Random and lookup baselines.
 
   python recipes/eval_plan.py --env toy --ckpt runs/toy/epoch_30.pt --out runs/toy/plan.json
 
@@ -71,10 +74,12 @@ from cleanjepa.planners import CEMSolver, LeWAMPlanner, MPCPolicy, build_planner
 from cleanjepa.results import make_result, write_result
 from cleanjepa.worlds import (
     Grid9PlanningWorld,
+    LookupPolicy,
     PlanningWorld,
     RandomPolicy,
     SwmPlanningWorld,
     ToyPlanningWorld,
+    thumbnails,
 )
 from cleanjepa.worlds.grid9 import LEVELS
 from cleanjepa.worlds.swm import ENV_PRESETS
@@ -97,7 +102,12 @@ def family(env: str) -> str:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Closed-loop planning evaluation in toy, Grid9, and swm worlds.")
     p.add_argument("--env", choices=ENVS, required=True)
-    p.add_argument("--ckpt", type=str, default=None, help="World-model checkpoint; omit to run only the random baseline.")
+    p.add_argument("--ckpt", type=str, default=None, help="World-model checkpoint; omit to run only the baselines.")
+    p.add_argument(
+        "--data", type=str, default=None,
+        help="HDF5 file, a local path or <owner>/<repo>/<file> on the Hub. swm: the start and goal states come from it. "
+        "Grid9: the training file whose recorded actions the lookup baseline copies (omit to skip that baseline).",
+    )  # fmt: skip
     p.add_argument(
         "--encoder-module", action="append", default=[], metavar="MODULE",
         help="Import MODULE before building the model, for an encoder it registers with register_encoder (repeatable).",
@@ -130,7 +140,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     grid9.add_argument("--walk", type=int, default=12, help="Random moves from the start to the goal.")
     grid9.add_argument("--min-dist", type=int, default=None, help="Least goal distance in cells (default: 4, L3: 2).")
     swm = p.add_argument_group("swm")
-    swm.add_argument("--data", type=str, default=None, help="HDF5 file the start and goal states come from: a local path or <owner>/<repo>/<file> on the Hub.")
     swm.add_argument("--goal-offset", type=int, default=None, help="Steps from start to goal (preset: 25).")
     swm.add_argument("--receding-horizon", type=int, default=None, help="Blocks executed per plan (preset: 5).")
     swm.add_argument("--action-block", type=int, default=None, help="Env steps per block (preset: 5).")
@@ -179,6 +188,27 @@ def make_world(args: argparse.Namespace) -> PlanningWorld:
         raise SystemExit(str(exc)) from exc
     world.data = {"path": args.data, "fingerprint": file_fingerprint(path), "source": source}
     return world
+
+
+def load_recording(path: str, pool: int = 8) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Read a training file as the padded episodes that `LookupPolicy` takes.
+
+    Returns:
+        `thumbnails` (E, T, D) of the frames, actions (E, T, A), and lengths (E,), where T is the
+        longest episode. Rows after an episode's length are padding.
+    """
+    try:
+        import h5py
+        import hdf5plugin  # noqa: F401
+    except ImportError as exc:
+        raise SystemExit(f"Install the HDF5 extras (`pip install -e '.[wm]'`) for the lookup baseline ({exc}).") from exc
+    with h5py.File(path, "r") as f:
+        lengths, offsets = torch.from_numpy(f["ep_len"][:]).long(), torch.from_numpy(f["ep_offset"][:]).long()
+        actions = torch.from_numpy(f["action"][:]).float()  # (N, A)
+        chunks = (torch.from_numpy(f["pixels"][i : i + 1000]) for i in range(0, len(actions), 1000))  # (n, H, W, 3)
+        frames = torch.cat([thumbnails(chunk.permute(0, 3, 1, 2), pool) for chunk in chunks])  # (N, D)
+    rows = (offsets[:, None] + torch.arange(int(lengths.max()))).clamp(max=len(actions) - 1)  # (E, T)
+    return frames[rows], actions[rows], lengths
 
 
 def model_action_dim(model: torch.nn.Module) -> int:
@@ -237,7 +267,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.planner == "lewam":
         config.update(num_proposals=args.num_proposals, grad_tr=args.grad_tr)
 
-    device = model = cfg = action_stats = None  # Without --ckpt only the random baseline runs.
+    device = model = cfg = action_stats = None  # Without --ckpt only the baselines run.
     if args.ckpt is None:
         config["planner"] = None
     else:
@@ -266,6 +296,11 @@ def main(argv: list[str] | None = None) -> None:
     if world.random_actions(torch.Generator()) is not None:
         chance = world.rollout(RandomPolicy(world, torch.Generator().manual_seed(args.seed + 2)), args.budget)
         metrics["random/success_rate"] = chance["success"].float().mean().item()
+    if family(args.env) == "grid9" and args.data is not None:
+        path, source = resolve_data(args.data)
+        config["lookup_data"] = {"path": args.data, "fingerprint": file_fingerprint(path), "source": source}
+        lookup = LookupPolicy(*load_recording(path), args.budget, torch.Generator().manual_seed(args.seed + 3))
+        metrics["lookup/success_rate"] = world.rollout(lookup, args.budget)["success"].float().mean().item()
 
     if model is not None:
         if action_stats is None:
