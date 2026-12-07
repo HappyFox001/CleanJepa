@@ -212,7 +212,6 @@ class ViTEncoder(nn.Module):
             self.pos_embed = nn.Parameter(
                 torch.zeros(1, self.num_prefix + self.num_patches, embed_dim)
             )
-            nn.init.trunc_normal_(self.pos_embed, std=0.02)
         else:
             pos = sincos_pos_embed_2d(
                 embed_dim, self.grid_size, cls_token=use_cls_token
@@ -227,8 +226,11 @@ class ViTEncoder(nn.Module):
         )
         self.norm = nn.LayerNorm(embed_dim, eps=norm_eps)
 
+        # Keep RNG init order identical to v0.4: cls_token then learned pos_embed after blocks/norm.
         if self.cls_token is not None:
             nn.init.trunc_normal_(self.cls_token, std=0.02)
+        if pos_embed_type == "learned":
+            nn.init.trunc_normal_(self.pos_embed, std=0.02)
 
     def forward(
         self,

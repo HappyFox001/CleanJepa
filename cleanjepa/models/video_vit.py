@@ -140,7 +140,6 @@ class VideoViTEncoder(nn.Module):
         )
         if pos_embed_type == "learned":
             self.pos_embed = nn.Parameter(torch.zeros(1, self.num_tokens, embed_dim))
-            nn.init.trunc_normal_(self.pos_embed, std=0.02)
         else:
             pos = sincos_pos_embed_3d(
                 embed_dim,
@@ -156,6 +155,9 @@ class VideoViTEncoder(nn.Module):
             ]
         )
         self.norm = nn.LayerNorm(embed_dim, eps=norm_eps)
+        # Keep RNG init order identical to v0.4: learned pos_embed after blocks/norm.
+        if pos_embed_type == "learned":
+            nn.init.trunc_normal_(self.pos_embed, std=0.02)
 
     def forward(
         self,

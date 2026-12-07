@@ -123,7 +123,6 @@ class MaskedPredictor(nn.Module):
         self.mask_token = nn.Parameter(torch.zeros(num_mask_tokens, 1, pred_dim))
         if pos_embed_type == "learned":
             self.pos_embed = nn.Parameter(torch.zeros(1, num_tokens, pred_dim))
-            nn.init.trunc_normal_(self.pos_embed, std=0.02)
         else:
             pos = _build_predictor_sincos_pos_embed(
                 num_tokens, pred_dim, grid_size, uniform_power
@@ -134,8 +133,11 @@ class MaskedPredictor(nn.Module):
         )
         self.norm = nn.LayerNorm(pred_dim, eps=norm_eps)
         self.out_proj = nn.Linear(pred_dim, enc_dim)
+        # Keep RNG init order identical to v0.4: mask_token then pos_embed after blocks/norm.
         if not zero_init_mask_tokens:
             nn.init.trunc_normal_(self.mask_token, std=0.02)
+        if pos_embed_type == "learned":
+            nn.init.trunc_normal_(self.pos_embed, std=0.02)
 
     def _load_from_state_dict(
         self,
