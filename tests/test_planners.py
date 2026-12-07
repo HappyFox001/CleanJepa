@@ -139,6 +139,15 @@ def test_mppi_control_cost_is_optional():
 
     assert torch.equal(plan(), plan(control_cost=0.0))
     assert not torch.equal(plan(), plan(control_cost=50.0))
+    # noise_std=0 collapses every sample to the current mean, so the planner cannot move.
+    assert not torch.equal(plan(), plan(noise_std=0.0))
+
+
+def test_build_planner_forwards_mppi_noise_std():
+    from cleanjepa import build_planner
+
+    planner = build_planner("mppi", _AdditiveModel(), horizon=1, num_samples=8, n_steps=2, noise_std=0.25)
+    assert planner.noise_std == 0.25
 
 
 

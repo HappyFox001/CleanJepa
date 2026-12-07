@@ -676,6 +676,9 @@ def test_eval_plan_world_defaults():
     assert (grid9.num_samples, grid9.n_steps, grid9.topk, grid9.horizon, grid9.budget) == (200, 5, 20, 8, 25)
     toy = eval_plan.parse_args(["--env", "toy", "--reach-steps", "4"])
     assert (toy.num_eval, toy.num_samples, toy.n_steps, toy.horizon, toy.budget, toy.seed) == (100, 300, 30, 4, 8, 0)
+    assert toy.mppi_noise_std == 1.0
+    mppi = eval_plan.parse_args(["--env", "toy", "--planner", "mppi", "--mppi-noise-std", "0.25"])
+    assert mppi.mppi_noise_std == 0.25
     swm = eval_plan.parse_args(["--env", "pusht", "--data", "x.h5", "--ckpt", "x.pt"])
     assert (swm.topk, swm.horizon, swm.receding_horizon, swm.action_block, swm.budget, swm.seed) == (30, 5, 5, 5, 50, 42)
     with pytest.raises(SystemExit):

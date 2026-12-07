@@ -19,6 +19,7 @@ def build_planner(
     n_steps: int,
     max_batch: int | None = None,
     intent_mode: str = "goal_displacement",
+    noise_std: float = 1.0,
 ) -> CEMSolver | MPPISolver | GradientPlanner | DirectPlanner:
     """Build a planner by name (`cem` | `mppi` | `grad` | `direct`) with the evaluation recipes' settings.
 
@@ -30,12 +31,14 @@ def build_planner(
         n_steps: Optimization iterations.
         max_batch: Candidate rollouts evaluated at once by CEM and MPPI (None: all at once).
         intent_mode: `direct` only: the INTACT goal intent mode the actor was trained with.
+        noise_std: `mppi` only: fixed sampling standard deviation for the action perturbations.
     """
     if name == "cem":
         return CEMSolver(model, horizon=horizon, num_samples=num_samples, topk=max(1, num_samples // 10), n_steps=n_steps,
                          max_batch=max_batch)
     if name == "mppi":
-        return MPPISolver(model, horizon=horizon, num_samples=num_samples, n_steps=n_steps, max_batch=max_batch)
+        return MPPISolver(model, horizon=horizon, num_samples=num_samples, n_steps=n_steps, max_batch=max_batch,
+                          noise_std=noise_std)
     if name == "grad":
         return GradientPlanner(model, horizon=horizon, n_steps=n_steps)
     if name == "direct":

@@ -21,7 +21,8 @@ same dynamics draws (the chance level; toy and Grid9 only); the world's final di
 `final_l1`); and `plan_ms`, the mean wall time of one planner call for all tasks that replan at once.
 Without `--ckpt` only the random baseline runs.
 
-Planners: `cem` (`--topk` elites, the best tenth by default; LeWM's 30 on swm), `mppi`, `grad`
+Planners: `cem` (`--topk` elites, the best tenth by default; LeWM's 30 on swm), `mppi`
+(`--mppi-noise-std`, the fixed sampling std), `grad`
 (JEPAWorldModel only), `direct` (`train_wm.py --intact` checkpoints only: INTACT's search-free
 `DirectPlanner` takes the actor's mean action for the goal intent; the actor's previous action is
 the last of the history's past actions, zeros on swm), and `lewam` (LeWAM checkpoints only:
@@ -105,6 +106,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--topk", type=int, default=None, help="CEM elites (swm: 30, otherwise the best tenth).")
     p.add_argument("--var-scale", type=float, default=1.0, help="CEM initial std (normalized action units).")
     p.add_argument("--max-batch", type=int, default=None, help="Candidate rollouts at once (bounds memory).")
+    p.add_argument("--mppi-noise-std", type=float, default=1.0, help="mppi: fixed sampling std of the action perturbations.")
     p.add_argument("--num-proposals", type=int, default=32, help="lewam: policy samples per replanning step.")
     p.add_argument("--grad-tr", type=float, default=0.0, help="lewam: trust-region weight to the policy sample.")
     p.add_argument("--seed", type=int, default=None, help="Seeds the tasks and the planner (swm: 42, otherwise 0).")
@@ -206,7 +208,7 @@ def make_planner(args: argparse.Namespace, model: torch.nn.Module, cfg: dict, de
                          n_steps=args.n_steps, var_scale=args.var_scale, max_batch=args.max_batch)  # fmt: skip
     return build_planner(
         args.planner, model, args.horizon, args.num_samples, args.n_steps, args.max_batch,
-        intent_mode=cfg.get("intact_mode", "goal_displacement"),
+        intent_mode=cfg.get("intact_mode", "goal_displacement"), noise_std=args.mppi_noise_std,
     )  # fmt: skip
 
 
@@ -217,6 +219,8 @@ def main(argv: list[str] | None = None) -> None:
         "env", "ckpt", "planner", "num_eval", "horizon", "budget", "num_samples", "n_steps", "topk", "seed",
     )}  # fmt: skip
     config.update(world.protocol)
+    if args.planner == "mppi":
+        config["mppi_noise_std"] = args.mppi_noise_std
     if args.planner == "lewam":
         config.update(num_proposals=args.num_proposals, grad_tr=args.grad_tr)
 
