@@ -590,22 +590,39 @@ def test_lookup_policy_replays_the_recorded_way_to_each_goal():
         frames[b, end], frames[b, end + 1] = frames[b, 0], frames[b, end - 1]
         moves[b, end] = int(moves[b, 0]) + (1 if moves[b, 0] % 2 else -1)  # The opposite move.
 
-    def lookup(budget):
-        generator = torch.Generator().manual_seed(0)
-        return LookupPolicy(frames, ACTIONS[moves].float(), fewest + 1, budget, generator)
-
-    out = tasks.rollout(lookup(int(fewest.max())), budget=int(fewest.max()))
+    budget = int(fewest.max())
+    lookup = LookupPolicy(frames, ACTIONS[moves].float(), fewest + 1, budget, torch.Generator().manual_seed(0))
+    out = tasks.rollout(lookup, budget=budget)
     assert out["success"].all() and torch.equal(out["steps"], fewest)
+    each = torch.arange(B)
+    gap = lookup.to_goal[each, each, fewest] - lookup.time[fewest]  # Between each goal frame and the end of its walk.
+    assert gap.max() < lookup.TIE  # They are identical, but in float32 rounding puts them further apart than that.
 
-    # A walk that does not fit in the budget is not replayed to its end.
-    short = int(fewest.min())
-    out = tasks.rollout(lookup(short), budget=short)
-    assert torch.equal(out["success"], fewest <= short)
+
+def test_lookup_policy_prefers_the_shortest_stretch_that_fits_and_draws_ties():
+    """Three recorded ways lead from the start to the goal, and a fourth, shorter one ends close to it."""
+    from cleanjepa.worlds import LookupPolicy, thumbnails
+
+    start, other, near, goal = 0, 80, 250, 255  # Gray levels: each frame is one 8 x 8 square.
+    episodes = [[start, other, other, goal], [start, other, goal], [start, other, goal], [start, near]]
+    gray = torch.tensor([e + [goal] * (4 - len(e)) for e in episodes], dtype=torch.uint8)  # (E, T), padded with the goal
+    frames = gray[:, :, None, None, None].expand(-1, -1, 3, 8, 8)
+    actions = torch.arange(4.0)[:, None, None].expand(-1, 4, 1)  # (E, T, 1), each action is the number of its episode.
+    lengths, generator = torch.tensor([len(e) for e in episodes]), torch.Generator().manual_seed(0)
+    policy = LookupPolicy(thumbnails(frames.flatten(0, 1)).reshape(4, 4, 3), actions, lengths, 3, generator)
+
+    B = 64
+    now, active = frames[0, 0].expand(B, -1, -1, -1), torch.ones(B, dtype=torch.bool)
+    policy.set_goal(frames[0, 3].expand(B, -1, -1, -1))
+    for _ in range(2):  # With 3 and with 2 steps left, the two-step ways share the tasks.
+        assert set(policy.act(now, active).flatten().tolist()) == {1.0, 2.0}
+    assert (policy.act(now, active) == 3).all()  # With 1 step left, only the one-step way fits.
 
 
 def test_eval_plan_grid9_reports_the_lookup_baseline(tmp_path):
     """With a training file that records a walk to every goal, the lookup solves every task; without --data it is not run."""
     h5py = pytest.importorskip("h5py")
+    from cleanjepa.worlds import thumbnails
     from cleanjepa.worlds.grid9 import ACTIONS
 
     frames, moves, fewest = _recorded_walks(Grid9PlanningWorld("l0", 4, seed=0))
@@ -618,6 +635,9 @@ def test_eval_plan_grid9_reports_the_lookup_baseline(tmp_path):
         f["ep_len"], f["ep_offset"] = lengths.numpy(), (lengths.cumsum(0) - lengths).numpy()
 
     eval_plan, out = _load_recipe("eval_plan"), tmp_path / "plan.json"
+    loaded = eval_plan.load_recording(str(data))
+    assert torch.equal(loaded[0][keep], thumbnails(frames[keep])) and torch.equal(loaded[1][keep], ACTIONS[moves[keep]].float())
+    assert torch.equal(loaded[2], lengths)
     eval_plan.main(["--env", "grid9-l0", "--num-eval", "4", "--budget", "12", "--data", str(data), "--out", str(out)])
     result = json.loads(out.read_text())
     assert set(result["metrics"]) == {"random/success_rate", "lookup/success_rate"}

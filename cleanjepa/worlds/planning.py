@@ -141,7 +141,8 @@ def thumbnails(frames: torch.Tensor, pool: int = 8) -> torch.Tensor:
         pool: Side of the squares in pixels (Grid9: 8, one cell).
 
     Returns:
-        (N, 3 * (H // pool) * (W // pool)) float64 in [0, 1].
+        (N, 3 * (H // pool) * (W // pool)) float64 in [0, 1]. In float32, `torch.cdist` can put identical
+        frames further apart than `LookupPolicy.STEP_COST`.
     """
     return F.avg_pool2d(frames.double() / 255, pool).flatten(1)
 
