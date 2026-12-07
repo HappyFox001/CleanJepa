@@ -177,6 +177,25 @@ def test_chunked_rollouts_give_the_same_plan(representation):
         torch.testing.assert_close(plans[1], plans[0], rtol=1e-5, atol=1e-6)
 
 
+def test_cem_warm_start_uses_the_shifted_tail_and_pads_the_last_step():
+    model = _AdditiveModel()
+    history = torch.zeros(1, 1, 1, 1, 2)
+    goal = torch.zeros(1, 1, 1, 1, 2)
+    planner = CEMSolver(model, horizon=3, num_samples=8, topk=2, n_steps=0)
+    init_mean = torch.tensor([[[0.1, 0.2], [0.3, 0.4]]])  # Two carried steps, one new step.
+
+    plan = planner.plan(history, goal, action_dim=2, init_mean=init_mean)
+    torch.testing.assert_close(plan, torch.tensor([[[0.1, 0.2], [0.3, 0.4], [0.0, 0.0]]]), rtol=0, atol=0)
+    # Without the option the fixed zero mean is unchanged.
+    torch.testing.assert_close(planner.plan(history, goal, action_dim=2), torch.zeros(1, 3, 2), rtol=0, atol=0)
+    # A full-horizon mean is used as-is.
+    full = torch.ones(1, 3, 2)
+    torch.testing.assert_close(planner.plan(history, goal, action_dim=2, init_mean=full), full, rtol=0, atol=0)
+    for bad in (torch.zeros(1, 4, 2), torch.zeros(2, 2, 2)):
+        with pytest.raises(ValueError, match="init_mean"):
+            planner.plan(history, goal, action_dim=2, init_mean=bad)
+
+
 class _AdditiveLeWAM(torch.nn.Module):
     """LeWAM stand-in with exact dynamics z' = z + a (frameskip 1, A = z_dim = 2) and a policy that
     returns its flow noise, so the proposals are the generator's draws."""

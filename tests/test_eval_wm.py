@@ -612,6 +612,33 @@ def test_mpc_policy_plans_only_active_tasks_with_an_empty_buffer():
     assert policy.planner.sizes == [3, 2]
 
 
+def test_mpc_policy_warm_start_carries_the_unexecuted_tail():
+    class WarmPlanner:
+        supports_warm_start = True
+
+        def __init__(self):
+            self.inits = []
+
+        def plan(self, init_pixels, goal_pixels, action_dim, init_mean=None):
+            self.inits.append(None if init_mean is None else init_mean.clone())
+            return torch.arange(1.0, 4.0)[None, :, None].expand(init_pixels.size(0), 3, action_dim)
+
+    planner = WarmPlanner()
+    policy = MPCPolicy(
+        planner, torch.zeros(2), torch.ones(2), img_size=8, receding_horizon=1, warm_start=True
+    )
+    policy.set_goal(torch.zeros(2, 3, 8, 8, dtype=torch.uint8))
+    frames = torch.zeros(2, 3, 8, 8, dtype=torch.uint8)
+    on = torch.ones(2, dtype=torch.bool)
+    policy.act(frames, on)
+    policy.act(frames, on)
+    assert planner.inits[0] is None
+    torch.testing.assert_close(planner.inits[1], torch.tensor([[[2.0, 2.0], [3.0, 3.0]]]).expand(2, -1, -1))
+
+    with pytest.raises(ValueError, match="warm_start"):
+        MPCPolicy(_StubPlanner(horizon=3), torch.zeros(2), torch.ones(2), img_size=8, warm_start=True)
+
+
 def test_eval_plan_grid9_writes_a_result(tmp_path):
     eval_plan = _load_recipe("eval_plan")
     torch.manual_seed(0)
@@ -629,6 +656,7 @@ def test_eval_plan_grid9_writes_a_result(tmp_path):
         assert result["schema"] == "cleanjepa.result/v1" and result["kind"] == "plan_grid9"
         assert result["data"]["world"] == "cleanjepa.grid9.l1"
         assert result["config"]["level"] == "l1" and result["config"]["min_dist"] == 4
+        assert result["config"]["warm_start"] is False
         metrics = result["metrics"]
         if ckpt is None:
             assert set(metrics) == {"random/success_rate"} and result["config"]["planner"] is None
@@ -637,6 +665,12 @@ def test_eval_plan_grid9_writes_a_result(tmp_path):
             assert metrics["success_rate"] in {0.0, 0.25, 0.5, 0.75, 1.0} and metrics["plan_ms"] > 0
             assert result["config"]["model"]["img_size"] == 24 and result["config"]["train_data"] == "grid_l1.h5"
             assert len(result["episode_successes"]) == 4
+
+    warm_out = tmp_path / "warm.json"
+    eval_plan.main(["--env", "grid9-l1", "--ckpt", str(path), "--num-eval", "4", "--num-samples", "8",
+                    "--n-steps", "2", "--budget", "3", "--device", "cpu", "--warm-start", "--out", str(warm_out)])  # fmt: skip
+    warm = json.loads(warm_out.read_text())
+    assert warm["config"]["warm_start"] is True and warm["metrics"]["success_rate"] in {0.0, 0.25, 0.5, 0.75, 1.0}
 
     # A toy checkpoint's 2-D actions fit Grid9, but a frameskip-5 one does not.
     args5 = {**args, "frameskip": 5}
@@ -676,6 +710,10 @@ def test_eval_plan_world_defaults():
     assert (grid9.num_samples, grid9.n_steps, grid9.topk, grid9.horizon, grid9.budget) == (200, 5, 20, 8, 25)
     toy = eval_plan.parse_args(["--env", "toy", "--reach-steps", "4"])
     assert (toy.num_eval, toy.num_samples, toy.n_steps, toy.horizon, toy.budget, toy.seed) == (100, 300, 30, 4, 8, 0)
+    assert toy.warm_start is False
+    assert eval_plan.parse_args(["--env", "toy", "--warm-start"]).warm_start is True
+    with pytest.raises(SystemExit):
+        eval_plan.parse_args(["--env", "toy", "--planner", "mppi", "--warm-start"])
     swm = eval_plan.parse_args(["--env", "pusht", "--data", "x.h5", "--ckpt", "x.pt"])
     assert (swm.topk, swm.horizon, swm.receding_horizon, swm.action_block, swm.budget, swm.seed) == (30, 5, 5, 5, 50, 42)
     with pytest.raises(SystemExit):

@@ -24,6 +24,8 @@ class CEMSolver:
         max_batch: Candidate rollouts evaluated at once (None: all B * S); bounds memory, same result.
     """
 
+    supports_warm_start = True
+
     def __init__(
         self,
         model: JEPAWorldModel,
@@ -55,6 +57,7 @@ class CEMSolver:
         goal_pixels: torch.Tensor,
         action_dim: int,
         past_actions: torch.Tensor | None = None,
+        init_mean: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Optimize an action sequence of shape (B, horizon, action_dim) to reach goal_pixels.
 
@@ -63,6 +66,9 @@ class CEMSolver:
             goal_pixels: (B, 1, C, H_img, W_img) target goal frame.
             action_dim: Dimensionality of each action step.
             past_actions: Optional (B, H - 1, action_dim) past transitions between history frames.
+            init_mean: Optional (B, h, action_dim) warm-start mean with h <= horizon. Missing
+                steps are zero-padded, as LeWM does with a non-Actionable model. The sampling std
+                is still initialized to `var_scale`; only the mean carries over.
         """
         with eval_mode(self.model):
             B = init_pixels.size(0)
@@ -72,7 +78,7 @@ class CEMSolver:
             # One copy of the history per batch item; rollout_costs gathers it per chunk of candidates.
             init_emb, past, goal_emb = prepare_context(self.model, init_pixels, goal_pixels, action_dim, past_actions, 1)
 
-            mean = torch.zeros(B, self.horizon, action_dim, device=device)
+            mean = self._initial_mean(init_mean, B, action_dim, device)
             std = torch.full((B, self.horizon, action_dim), self.var_scale, device=device)
 
             for _ in range(self.n_steps):
@@ -91,3 +97,22 @@ class CEMSolver:
                 std = elites.std(dim=1, correction=min(1, self.topk - 1)).clamp_min(self.min_std)
 
             return mean
+
+    def _initial_mean(
+        self, init_mean: torch.Tensor | None, batch: int, action_dim: int, device: torch.device
+    ) -> torch.Tensor:
+        """Return (B, horizon, A): the carried plan tail, zero-padded to the horizon."""
+        if init_mean is None:
+            return torch.zeros(batch, self.horizon, action_dim, device=device)
+        if init_mean.ndim != 3 or init_mean.size(0) != batch or init_mean.size(2) != action_dim:
+            raise ValueError(
+                f"init_mean must have shape (B, h, A) = ({batch}, h, {action_dim}), got {tuple(init_mean.shape)}"
+            )
+        if init_mean.size(1) > self.horizon:
+            raise ValueError(f"init_mean has {init_mean.size(1)} steps, but horizon={self.horizon}")
+        mean = init_mean.detach().to(device=device, dtype=torch.float32)
+        if mean.size(1) < self.horizon:
+            mean = torch.cat(
+                [mean, torch.zeros(batch, self.horizon - mean.size(1), action_dim, device=device)], dim=1
+            )
+        return mean

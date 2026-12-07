@@ -21,7 +21,8 @@ same dynamics draws (the chance level; toy and Grid9 only); the world's final di
 `final_l1`); and `plan_ms`, the mean wall time of one planner call for all tasks that replan at once.
 Without `--ckpt` only the random baseline runs.
 
-Planners: `cem` (`--topk` elites, the best tenth by default; LeWM's 30 on swm), `mppi`, `grad`
+Planners: `cem` (`--topk` elites, the best tenth by default; LeWM's 30 on swm; `--warm-start`
+carries the unexecuted plan tail into the next initial mean), `mppi`, `grad`
 (JEPAWorldModel only), `direct` (`train_wm.py --intact` checkpoints only: INTACT's search-free
 `DirectPlanner` takes the actor's mean action for the goal intent; the actor's previous action is
 the last of the history's past actions, zeros on swm), and `lewam` (LeWAM checkpoints only:
@@ -104,6 +105,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--n-steps", type=int, default=None, help="Planner iterations per replanning step (Grid9: 5, otherwise 30).")
     p.add_argument("--topk", type=int, default=None, help="CEM elites (swm: 30, otherwise the best tenth).")
     p.add_argument("--var-scale", type=float, default=1.0, help="CEM initial std (normalized action units).")
+    p.add_argument("--warm-start", action="store_true", help="CEM: carry the unexecuted plan tail as the next initial mean.")
     p.add_argument("--max-batch", type=int, default=None, help="Candidate rollouts at once (bounds memory).")
     p.add_argument("--num-proposals", type=int, default=32, help="lewam: policy samples per replanning step.")
     p.add_argument("--grad-tr", type=float, default=0.0, help="lewam: trust-region weight to the policy sample.")
@@ -142,6 +144,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             setattr(args, key, value)
     if args.topk is None:
         args.topk = max(1, args.num_samples // 10)
+    if args.warm_start and args.planner != "cem":
+        p.error("--warm-start is implemented for --planner cem only")
     if kind == "swm" and not 1 <= args.receding_horizon <= args.horizon:
         p.error(f"--receding-horizon={args.receding_horizon} must be in [1, --horizon={args.horizon}]")
     return args
@@ -214,7 +218,8 @@ def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     world = make_world(args)
     config: dict[str, object] = {k: getattr(args, k) for k in (
-        "env", "ckpt", "planner", "num_eval", "horizon", "budget", "num_samples", "n_steps", "topk", "seed",
+        "env", "ckpt", "planner", "num_eval", "horizon", "budget", "num_samples", "n_steps", "topk",
+        "warm_start", "seed",
     )}  # fmt: skip
     config.update(world.protocol)
     if args.planner == "lewam":
@@ -258,6 +263,7 @@ def main(argv: list[str] | None = None) -> None:
             make_planner(args, model, cfg, device), action_stats["mean"], action_stats["std"], cfg["img_size"], device,
             history_size=model.history_size if world.use_history else 1, action_block=world.action_block,
             receding_horizon=world.receding_horizon, rest_action=world.rest_action, goal_steps=world.goal_steps,
+            warm_start=args.warm_start,
         )  # fmt: skip
         out = world.rollout(policy, args.budget)
         metrics["success_rate"] = out["success"].float().mean().item()

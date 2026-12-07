@@ -33,9 +33,11 @@ Remaining differences from LeWM's eval.py:
   - Action statistics: LeWM fits a StandardScaler on the dataset's `action` column at evaluation
     time; CleanJepa uses the mean and std saved in the checkpoint, fitted on the same non-NaN rows
     at training time. The std carries a 1e-6 offset, so de-normalized actions differ by ~1e-6.
-  - Planner internals: CleanJepa's `CEMSolver` (fixed initial mean 0, std floor 1e-3, no warm start
-    from the previous plan) and the torch RNG stream differ from LeWM's solver, so individual plans
-    differ even with the same seed.
+  - Planner internals: CleanJepa's `CEMSolver` starts from mean 0 with a 1e-3 std floor; with
+    `eval_plan.py --warm-start` it carries the previous plan's unexecuted tail as LeWM does, but
+    the default is off. CleanJepa also uses unbiased elite std and does not force a candidate to
+    equal the mean, and the torch RNG stream differs, so individual plans differ even with the
+    same seed.
   - Actions are not clipped by the policy; the environment applies its own action bounds.
 """
 
