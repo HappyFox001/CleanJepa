@@ -5,6 +5,7 @@ import torch
 from helpers import TINY_MODEL, _AdditiveModel, _planners, _tiny_encoder
 
 from cleanjepa import CEMSolver, GradientPlanner, JEPAWorldModel, MPPISolver
+from cleanjepa.planners._common import prepare_context, rollout_costs
 
 
 def test_planner_output_shapes():
@@ -145,10 +146,26 @@ def test_mppi_control_cost_is_optional():
 def test_chunked_rollouts_give_the_same_plan(representation):
     # Candidates are independent in eval mode, so evaluating them in chunks (here 7 rows, which does
     # not divide B * S = 32) only bounds memory: the costs, and therefore the plan, are unchanged.
+    torch.manual_seed(0)
     model = JEPAWorldModel(
         _tiny_encoder(), action_dim=2, embed_dim=32, history_size=2, representation=representation, **TINY_MODEL
     ).eval()
+    # AdaLN-zero starts with every action gate at 0, so every candidate would get the same cost and
+    # CEM's elites would be picked by float rounding, which differs across PyTorch builds.
+    for module in model.predictor.modules():
+        if hasattr(module, "ada"):
+            torch.nn.init.normal_(module.ada[-1].weight, std=0.2)
     init_px, goal_px = torch.randn(2, 2, 3, 28, 28), torch.randn(2, 1, 3, 28, 28)
+
+    with torch.no_grad():
+        init_emb, past, goal_emb = prepare_context(model, init_px, goal_px, 2, None, 1)
+        candidates = torch.randn(2, 16, 3, 2)
+        costs = rollout_costs(model, init_emb, past, candidates, goal_emb)  # (B, S)
+        chunked = rollout_costs(model, init_emb, past, candidates, goal_emb, max_batch=7)
+    torch.testing.assert_close(chunked, costs, rtol=1e-5, atol=1e-6)
+    # The candidates' costs differ by far more than rounding (~1e-7 here), so the elites are well defined.
+    assert costs.sort(dim=1).values.diff(dim=1).min() > 1e-5
+
     for make in (
         lambda chunk: CEMSolver(model, horizon=3, num_samples=16, topk=4, n_steps=3, max_batch=chunk),
         lambda chunk: MPPISolver(model, horizon=3, num_samples=16, n_steps=3, max_batch=chunk),
