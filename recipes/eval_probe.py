@@ -147,8 +147,27 @@ def _build_vit_from_cfg(cfg: Mapping[str, object]) -> nn.Module:
     return ViTEncoder(**kwargs)
 
 
-def _extract_encoder_module(model: nn.Module) -> nn.Module:
-    """Unwrap a world model or JEPA container to its underlying visual encoder."""
+def _extract_encoder_module(model: nn.Module, which: str = "auto") -> nn.Module:
+    """Unwrap a world model or JEPA container (`nn.ModuleDict`) to its visual encoder."""
+    if isinstance(model, nn.ModuleDict):
+        target_key = next((k for k in ("target_encoder", "target") if k in model), None)
+        if which == "target":
+            if target_key is None:
+                raise ValueError(
+                    "--which target requested, but bundle ModuleDict has no target encoder"
+                )
+            return model[target_key]
+        if which == "encoder":
+            if "encoder" not in model:
+                raise ValueError(
+                    "--which encoder requested, but bundle ModuleDict has no 'encoder'"
+                )
+            return model["encoder"]
+        if target_key is not None:
+            return model[target_key]
+        if "encoder" in model:
+            return model["encoder"]
+        raise ValueError(f"ModuleDict bundle has no encoder key; got {sorted(model)}")
     inner = getattr(model, "encoder", None)
     if isinstance(inner, nn.Module):
         return inner
@@ -193,8 +212,12 @@ def load_encoder_checkpoint(
             model, cfg = loaded
         else:
             model, cfg = loaded, {}
-        encoder = _extract_encoder_module(model).to(device).eval()
-        enc_cfg = dict(cfg.get("encoder", cfg)) if isinstance(cfg, Mapping) else {}
+        encoder = _extract_encoder_module(model, which=which).to(device).eval()
+        if isinstance(cfg, Mapping):
+            inner_cfg = cfg["config"] if isinstance(cfg.get("config"), Mapping) else cfg
+            enc_cfg = dict(inner_cfg.get("encoder", inner_cfg))
+        else:
+            enc_cfg = {}
         extra = enc_cfg.pop("extra", None)
         if isinstance(extra, Mapping):
             enc_cfg = {**extra, **enc_cfg}

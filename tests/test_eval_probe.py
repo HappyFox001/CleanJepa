@@ -362,36 +362,72 @@ def test_eval_probe_loads_pretrain_image_ijepa_and_hub_checkpoints(monkeypatch, 
         for k in target_enc.state_dict()
     )
 
-    # 3. cleanjepa/v2 directory via cleanjepa.hub.from_pretrained contract.
+    # 3. cleanjepa/v2 directory via cleanjepa.hub.from_pretrained contract:
+    #    both single-encoder bundle and kind="jepa" ModuleDict bundle with nested bundle["config"].
     bundle_dir = tmp_path / "v2_bundle"
     bundle_dir.mkdir()
+    jepa_bundle_dir = tmp_path / "v2_jepa_bundle"
+    jepa_bundle_dir.mkdir()
     calls: list[tuple[str, torch.device, bool]] = []
+    enc_spec = {
+        "name": "vit",
+        "img_size": 16,
+        "patch_size": 8,
+        "embed_dim": 24,
+        "depth": 1,
+        "heads": 2,
+        "extra": {"use_cls_token": False},
+    }
 
     def fake_from_pretrained(
         source, *, device="cpu", revision=None, strict=True, return_config=False
     ):
         calls.append((source, torch.device(device), return_config))
-        cfg = {
-            "encoder": {
-                "name": "vit",
-                "img_size": 16,
-                "patch_size": 8,
-                "embed_dim": 24,
-                "depth": 1,
-                "heads": 2,
-                "use_cls_token": False,
+        if source == str(jepa_bundle_dir):
+            bundle = {
+                "format": "cleanjepa/v2",
+                "kind": "jepa",
+                "config": {"encoder": enc_spec, "predictor": {"name": "masked"}},
             }
+            mod = torch.nn.ModuleDict({"encoder": online_enc, "target_encoder": target_enc})
+            return (mod, bundle) if return_config else mod
+        bundle = {
+            "format": "cleanjepa/v2",
+            "kind": "encoder",
+            "config": enc_spec,
         }
-        return (target_enc, cfg) if return_config else target_enc
+        return (target_enc, bundle) if return_config else target_enc
 
     fake_hub = types.ModuleType("cleanjepa.hub")
     fake_hub.from_pretrained = fake_from_pretrained
     monkeypatch.setitem(sys.modules, "cleanjepa.hub", fake_hub)
 
     loaded_v2, cfg_v2 = eval_probe.load_encoder_checkpoint(str(bundle_dir), device)
-    assert calls == [(str(bundle_dir), device, True)]
+    assert calls[-1] == (str(bundle_dir), device, True)
     assert loaded_v2 is target_enc
-    assert cfg_v2["embed_dim"] == 24
+    assert cfg_v2["embed_dim"] == 24 and cfg_v2["use_cls_token"] is False
+
+    # kind="jepa" ModuleDict: auto & target prefer target_encoder, encoder selects online encoder.
+    jepa_auto, jepa_cfg = eval_probe.load_encoder_checkpoint(
+        str(jepa_bundle_dir), device, which="auto"
+    )
+    assert jepa_auto is target_enc
+    assert jepa_cfg["embed_dim"] == 24 and jepa_cfg["use_cls_token"] is False
+
+    jepa_target, _ = eval_probe.load_encoder_checkpoint(
+        str(jepa_bundle_dir), device, which="target"
+    )
+    assert jepa_target is target_enc
+
+    jepa_online, _ = eval_probe.load_encoder_checkpoint(
+        str(jepa_bundle_dir), device, which="encoder"
+    )
+    assert jepa_online is online_enc
+
+    # make_random_baseline_encoder rebuilds a matching architecture from unwrapped v2 config.
+    rand_enc = eval_probe.make_random_baseline_encoder(jepa_auto, jepa_cfg, device, seed=99)
+    assert isinstance(rand_enc, ViTEncoder)
+    assert rand_enc.embed_dim == 24 and rand_enc.use_cls_token is False
 
 
 def test_eval_probe_dispatches_to_build_image_dataset(monkeypatch, tmp_path):
