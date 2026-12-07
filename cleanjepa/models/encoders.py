@@ -116,34 +116,47 @@ def build_encoder(cfg: Mapping[str, object] | EncoderConfig) -> nn.Module:
 
 
 def _build_vit(cfg: Mapping[str, object]) -> nn.Module:
-    depth = cfg["enc_depth"] if "enc_depth" in cfg else cfg["depth"]
-    heads = cfg["enc_heads"] if "enc_heads" in cfg else cfg["heads"]
+    img_size = int(cfg["img_size"])
+    patch_size = int(cfg["patch_size"])
+    embed_dim = int(cfg["embed_dim"])
+    depth = int(cfg["enc_depth"] if "enc_depth" in cfg else cfg["depth"])
+    heads = int(cfg["enc_heads"] if "enc_heads" in cfg else cfg["heads"])
     return ViTEncoder(
-        img_size=int(cfg["img_size"]),
-        patch_size=int(cfg["patch_size"]),
+        img_size=img_size,
+        patch_size=patch_size,
         in_chans=int(cfg.get("in_chans", 3)),
-        embed_dim=int(cfg["embed_dim"]),
-        depth=int(depth),
-        heads=int(heads),
+        embed_dim=embed_dim,
+        depth=depth,
+        heads=heads,
         mlp_ratio=float(cfg.get("mlp_ratio", 4.0)),
         dropout=float(cfg.get("dropout", 0.0)),
+        use_cls_token=bool(cfg.get("use_cls_token", True)),
+        pos_embed_type=str(cfg.get("pos_embed_type", "learned")),
+        norm_eps=float(cfg.get("norm_eps", 1e-5)),
     )
 
 
 def _build_video_vit(cfg: Mapping[str, object]) -> nn.Module:
-    depth = cfg["enc_depth"] if "enc_depth" in cfg else cfg["depth"]
-    heads = cfg["enc_heads"] if "enc_heads" in cfg else cfg["heads"]
+    num_frames = int(cfg["num_frames"])
+    img_size = int(cfg["img_size"])
+    patch_size = int(cfg["patch_size"])
+    embed_dim = int(cfg["embed_dim"])
+    depth = int(cfg["enc_depth"] if "enc_depth" in cfg else cfg["depth"])
+    heads = int(cfg["enc_heads"] if "enc_heads" in cfg else cfg["heads"])
     return VideoViTEncoder(
-        num_frames=int(cfg["num_frames"]),
-        img_size=int(cfg["img_size"]),
-        patch_size=int(cfg["patch_size"]),
+        num_frames=num_frames,
+        img_size=img_size,
+        patch_size=patch_size,
         tubelet_size=int(cfg.get("tubelet_size", 2)),
         in_chans=int(cfg.get("in_chans", 3)),
-        embed_dim=int(cfg["embed_dim"]),
-        depth=int(depth),
-        heads=int(heads),
+        embed_dim=embed_dim,
+        depth=depth,
+        heads=heads,
         mlp_ratio=float(cfg.get("mlp_ratio", 4.0)),
         dropout=float(cfg.get("dropout", 0.0)),
+        pos_embed_type=str(cfg.get("pos_embed_type", "learned")),
+        norm_eps=float(cfg.get("norm_eps", 1e-5)),
+        uniform_power=bool(cfg.get("uniform_power", False)),
     )
 
 

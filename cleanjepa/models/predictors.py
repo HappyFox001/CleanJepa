@@ -33,6 +33,17 @@ def _as_predictor_mapping(cfg: Mapping[str, object] | PredictorConfig) -> Mappin
         extra = raw.pop("extra", {}) or {}
         mapped: dict[str, Any] = {**extra, **raw}
         mapped["predictor"] = mapped.get("name", "masked")
+        if mapped["predictor"] == "masked":
+            if "grid_size" in extra:
+                mapped["grid_size"] = extra["grid_size"]
+            elif (
+                isinstance(cfg, PredictorConfig)
+                and cfg.grid_size == PredictorConfig.grid_size
+                and cfg.grid_size * cfg.grid_size != cfg.num_tokens
+            ):
+                # PredictorConfig.grid_size defaults to 14 for ACPredictor; avoid rejecting shrunk
+                # MaskedPredictor configs that did not set grid_size explicitly.
+                mapped["grid_size"] = None
         return mapped
     raise TypeError(f"Expected Mapping or PredictorConfig, got {type(cfg).__name__}")
 
@@ -69,6 +80,14 @@ def build_predictor(cfg: Mapping[str, object] | PredictorConfig) -> nn.Module:
 
 def _build_masked(cfg: Mapping[str, object]) -> nn.Module:
     enc_dim = cfg["enc_dim"] if "enc_dim" in cfg else cfg["embed_dim"]
+    raw_grid = cfg.get("grid_size")
+    grid_size: int | tuple[int, int] | tuple[int, int, int] | None
+    if raw_grid is None:
+        grid_size = None
+    elif isinstance(raw_grid, (list, tuple)):
+        grid_size = tuple(int(v) for v in raw_grid)
+    else:
+        grid_size = int(raw_grid)
     return MaskedPredictor(
         num_tokens=int(cfg["num_tokens"]),
         enc_dim=int(enc_dim),
@@ -77,6 +96,11 @@ def _build_masked(cfg: Mapping[str, object]) -> nn.Module:
         heads=int(cfg.get("heads", 3)),
         num_mask_tokens=int(cfg.get("num_mask_tokens", 1)),
         zero_init_mask_tokens=bool(cfg.get("zero_init_mask_tokens", False)),
+        pos_embed_type=str(cfg.get("pos_embed_type", "learned")),
+        grid_size=grid_size,
+        norm_eps=float(cfg.get("norm_eps", 1e-5)),
+        uniform_power=bool(cfg.get("uniform_power", False)),
+        independent_targets=bool(cfg.get("independent_targets", False)),
     )
 
 

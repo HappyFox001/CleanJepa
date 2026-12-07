@@ -9,10 +9,55 @@ Transformer, and the outputs at the target positions are projected back to the e
 
 from __future__ import annotations
 
+import math
+from collections.abc import Sequence
+
 import torch
 from torch import nn
 
-from cleanjepa.models.vit import TransformerBlock
+from cleanjepa.models.video_vit import sincos_pos_embed_3d
+from cleanjepa.models.vit import TransformerBlock, sincos_pos_embed_2d
+
+
+def _build_predictor_sincos_pos_embed(
+    num_tokens: int,
+    pred_dim: int,
+    grid_size: int | Sequence[int] | None,
+    uniform_power: bool,
+) -> torch.Tensor:
+    """Build `(1, num_tokens, pred_dim)` 2D or 3D sin-cos embeddings for `MaskedPredictor`."""
+    if grid_size is None:
+        side = math.isqrt(num_tokens)
+        if side * side != num_tokens:
+            raise ValueError(
+                f"grid_size is required for pos_embed_type='sincos' when num_tokens ({num_tokens}) "
+                "is not a perfect square"
+            )
+        return sincos_pos_embed_2d(pred_dim, side).unsqueeze(0)
+
+    if isinstance(grid_size, int):
+        if grid_size * grid_size != num_tokens:
+            raise ValueError(
+                f"grid_size={grid_size} yields {grid_size * grid_size} tokens, "
+                f"expected {num_tokens}"
+            )
+        return sincos_pos_embed_2d(pred_dim, grid_size).unsqueeze(0)
+
+    dims = tuple(int(d) for d in grid_size)
+    if len(dims) == 2:
+        if dims[0] * dims[1] != num_tokens:
+            raise ValueError(
+                f"grid_size={dims} yields {dims[0] * dims[1]} tokens, expected {num_tokens}"
+            )
+        return sincos_pos_embed_2d(pred_dim, dims).unsqueeze(0)
+    if len(dims) == 3:
+        if dims[0] * dims[1] * dims[2] != num_tokens:
+            raise ValueError(
+                f"grid_size={dims} yields {dims[0] * dims[1] * dims[2]} tokens, "
+                f"expected {num_tokens}"
+            )
+        return sincos_pos_embed_3d(pred_dim, dims, uniform_power=uniform_power).unsqueeze(0)
+    raise ValueError(f"grid_size must be an int, (H, W), or (T, H, W), got {grid_size!r}")
 
 
 class MaskedPredictor(nn.Module):
@@ -22,64 +67,264 @@ class MaskedPredictor(nn.Module):
     (I-JEPA) and video tubelets (V-JEPA); the masking strategy stays in the recipe.
 
     Args:
-        num_tokens: Number of token positions in the full (unmasked) input, N.
-        enc_dim: Encoder embedding width, D.
+        num_tokens: Number of token positions in the full (unmasked) input, `N`.
+        enc_dim: Encoder embedding width, `D`.
         pred_dim: Predictor width.
         depth: Number of Transformer blocks.
         heads: Attention heads; must divide `pred_dim`.
-        num_mask_tokens: Number of mask tokens, one per mask group, G.
+        num_mask_tokens: Number of mask tokens, one per mask group, `G`.
         zero_init_mask_tokens: Keep the mask tokens at zero instead of truncated-normal
             initialization, as the official V-JEPA predictor does.
+        pos_embed_type: `"learned"` (trainable parameter, default) or `"sincos"` (fixed 2D or 3D
+            sinusoidal non-trainable buffer matching official I-JEPA / V-JEPA).
+        grid_size: Spatial `(H, W)` / `G` or spatiotemporal `(T, H, W)` grid shape used when
+            `pos_embed_type="sincos"`. When omitted, a square 2D grid is inferred if `num_tokens`
+            is a perfect square.
+        norm_eps: Epsilon for all LayerNorm layers (`1e-5` default; `1e-6` in official
+            I-JEPA/V-JEPA).
+        uniform_power: Passed to `sincos_pos_embed_3d` for 3D sin-cos embeddings.
+        independent_targets: If True, default to per-block target prediction where each target
+            block attends only to the context and its own mask tokens (official I-JEPA behavior).
     """
 
-    def __init__(self, num_tokens: int, enc_dim: int, pred_dim: int = 192, depth: int = 4, heads: int = 3,
-                 num_mask_tokens: int = 1, zero_init_mask_tokens: bool = False):
+    def __init__(
+        self,
+        num_tokens: int,
+        enc_dim: int,
+        pred_dim: int = 192,
+        depth: int = 4,
+        heads: int = 3,
+        num_mask_tokens: int = 1,
+        zero_init_mask_tokens: bool = False,
+        pos_embed_type: str = "learned",
+        grid_size: int | tuple[int, int] | tuple[int, int, int] | None = None,
+        norm_eps: float = 1e-5,
+        uniform_power: bool = False,
+        independent_targets: bool = False,
+    ):
         super().__init__()
         if num_mask_tokens < 1:
             raise ValueError(f"num_mask_tokens must be at least 1, got {num_mask_tokens}.")
+        if pos_embed_type not in ("learned", "sincos"):
+            raise ValueError(
+                f"Unknown pos_embed_type={pos_embed_type!r}; expected 'learned' or 'sincos'"
+            )
+        self.num_tokens = num_tokens
+        self.enc_dim = enc_dim
+        self.pred_dim = pred_dim
+        self.pos_embed_type = pos_embed_type
+        self.grid_size = grid_size
+        self.norm_eps = norm_eps
+        self.uniform_power = uniform_power
+        self.independent_targets = independent_targets
+
         # Parameter names match the recipe classes this replaces, so their checkpoints still load.
         self.in_proj = nn.Linear(enc_dim, pred_dim)
         self.mask_token = nn.Parameter(torch.zeros(num_mask_tokens, 1, pred_dim))
-        self.pos_embed = nn.Parameter(torch.zeros(1, num_tokens, pred_dim))
-        self.blocks = nn.ModuleList([TransformerBlock(pred_dim, heads) for _ in range(depth)])
-        self.norm = nn.LayerNorm(pred_dim)
+        if pos_embed_type == "learned":
+            self.pos_embed = nn.Parameter(torch.zeros(1, num_tokens, pred_dim))
+            nn.init.trunc_normal_(self.pos_embed, std=0.02)
+        else:
+            pos = _build_predictor_sincos_pos_embed(
+                num_tokens, pred_dim, grid_size, uniform_power
+            )  # (1, N, D_p)
+            self.register_buffer("pos_embed", pos)
+        self.blocks = nn.ModuleList(
+            [TransformerBlock(pred_dim, heads, norm_eps=norm_eps) for _ in range(depth)]
+        )
+        self.norm = nn.LayerNorm(pred_dim, eps=norm_eps)
         self.out_proj = nn.Linear(pred_dim, enc_dim)
         if not zero_init_mask_tokens:
             nn.init.trunc_normal_(self.mask_token, std=0.02)
-        nn.init.trunc_normal_(self.pos_embed, std=0.02)
 
-    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict,
-                              missing_keys, unexpected_keys, error_msgs):
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ):
         key = f"{prefix}mask_token"
         token = state_dict.get(key)
         if token is not None and token.shape[0] == 1 and token.shape != self.mask_token.shape:
             # Checkpoints before per-group tokens hold one shared token; copy it to every group.
             state_dict[key] = token.repeat(self.mask_token.size(0), 1, 1)
-        super()._load_from_state_dict(state_dict, prefix, local_metadata, strict,
-                                      missing_keys, unexpected_keys, error_msgs)
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
 
-    def forward(self, ctx_tokens: torch.Tensor, ctx_idx: torch.Tensor, tgt_idx: torch.Tensor,
-                mask_group: int = 0) -> torch.Tensor:
+    def _run_transformer(self, x: torch.Tensor, ctx_len: int) -> torch.Tensor:
+        """Run Transformer blocks on `(B_eff, Mc + Mt, D_p)` and project `(B_eff, Mt, D)`."""
+        for blk in self.blocks:
+            x = blk(x)
+        return self.out_proj(self.norm(x[:, ctx_len:]))
+
+    def _predict_single(
+        self,
+        ctx_emb: torch.Tensor,
+        pos: torch.Tensor,
+        tgt_idx: torch.Tensor,
+        mask_token: torch.Tensor,
+    ) -> torch.Tensor:
+        """Predict one `(B, Mt)` block jointly with `ctx_emb` `(B, Mc, D_p)` -> `(B, Mt, D)`."""
+        D_p = pos.size(-1)
+        tgt_pos = torch.gather(pos, 1, tgt_idx.unsqueeze(-1).expand(-1, -1, D_p))  # (B, Mt, D_p)
+        x = torch.cat([ctx_emb, mask_token + tgt_pos], dim=1)  # (B, Mc + Mt, D_p)
+        return self._run_transformer(x, ctx_emb.size(1))  # (B, Mt, D)
+
+    def _predict_blocks_batched(
+        self,
+        ctx_emb: torch.Tensor,
+        pos: torch.Tensor,
+        tgt_blocks: torch.Tensor,
+        mask_token: torch.Tensor,
+    ) -> torch.Tensor:
+        """Predict `K` equal-length target blocks `(B, K, Mb)` independently -> `(B, K, Mb, D)`.
+
+        Folds `K` into the batch dimension so each block attends only to the context tokens and its
+        own mask tokens (matching official I-JEPA) in a single unmasked SDPA forward pass.
+        """
+        B, M_ctx, D_p = ctx_emb.shape
+        _, K, M_blk = tgt_blocks.shape
+        flat_idx = tgt_blocks.reshape(B, K * M_blk)  # (B, K * Mb)
+        tgt_idx_exp = flat_idx.unsqueeze(-1).expand(-1, -1, D_p)
+        tgt_pos = torch.gather(pos, 1, tgt_idx_exp)  # (B, K * Mb, D_p)
+        tgt_emb = (mask_token + tgt_pos).reshape(B * K, M_blk, D_p)  # (B * K, Mb, D_p)
+        ctx_rep = (
+            ctx_emb.unsqueeze(1).expand(-1, K, -1, -1).reshape(B * K, M_ctx, D_p)
+        )  # (B * K, Mc, D_p)
+        x = torch.cat([ctx_rep, tgt_emb], dim=1)  # (B * K, Mc + Mb, D_p)
+        out = self._run_transformer(x, M_ctx)  # (B * K, Mb, D)
+        return out.reshape(B, K, M_blk, -1)  # (B, K, Mb, D)
+
+    def forward(
+        self,
+        ctx_tokens: torch.Tensor,
+        ctx_idx: torch.Tensor,
+        tgt_idx: torch.Tensor | Sequence[torch.Tensor],
+        mask_group: int = 0,
+        *,
+        independent_targets: bool | None = None,
+        num_target_blocks: int | None = None,
+    ) -> torch.Tensor | list[torch.Tensor]:
         """Predict the target-position embeddings.
 
         Args:
-            ctx_tokens: (B, Mc, D) encoder outputs at the context positions.
-            ctx_idx: (B, Mc) int64 token indices in [0, N) of the context tokens.
-            tgt_idx: (B, Mt) int64 token indices in [0, N) to predict.
-            mask_group: Index in [0, G) of the mask token used at every target position.
+            ctx_tokens: `(B, Mc, D)` encoder outputs at the context positions.
+            ctx_idx: `(B, Mc)` int64 token indices in `[0, N)` of the context tokens.
+            tgt_idx: Target token indices in `[0, N)`, in one of three forms:
+                - 2D tensor `(B, Mt)`: returns `(B, Mt, D)`. Joint attention by default; if
+                  `num_target_blocks=K` is provided, splits into `K` equal blocks and predicts each
+                  independently (unless `independent_targets=False`).
+                - 3D tensor `(B, K, Mb)`: returns `(B, K, Mb, D)`. Predicts each of the `K` blocks
+                  independently by default (pass `independent_targets=False` for joint attention).
+                - Sequence of `K` tensors, each `(B, Mk)`: returns `list[Tensor]` of `K` tensors
+                  with shapes `(B, Mk, D)`. Predicts each block independently by default (pass
+                  `independent_targets=False` for joint attention).
+            mask_group: Index in `[0, G)` of the mask token used at every target position.
+            independent_targets: Per-call override for whether target blocks are predicted
+                independently. Defaults to `self.independent_targets` for 2D `tgt_idx` without
+                `num_target_blocks`, and to `True` for structured multi-block inputs (3D tensor,
+                sequence of tensors, or `num_target_blocks`).
+            num_target_blocks: When `tgt_idx` is a flat 2D `(B, K * Mb)` tensor, the number of
+                equal-length target blocks `K` packed along dim 1.
 
         Returns:
-            (B, Mt, D) predicted embeddings, in the order of `tgt_idx`.
+            Predicted embeddings matching `tgt_idx`: `(B, Mt, D)`, `(B, K, Mb, D)`, or a list of
+            `K` tensors `(B, Mk, D)`.
         """
         if not 0 <= mask_group < self.mask_token.size(0):
-            raise ValueError(f"mask_group must be in [0, {self.mask_token.size(0)}), got {mask_group}.")
+            raise ValueError(
+                f"mask_group must be in [0, {self.mask_token.size(0)}), got {mask_group}."
+            )
         B, M_ctx, _ = ctx_tokens.shape
         D_p = self.pos_embed.size(-1)
         pos = self.pos_embed.expand(B, -1, -1)  # (B, N, D_p)
         ctx_pos = torch.gather(pos, 1, ctx_idx.unsqueeze(-1).expand(-1, -1, D_p))  # (B, Mc, D_p)
-        tgt_pos = torch.gather(pos, 1, tgt_idx.unsqueeze(-1).expand(-1, -1, D_p))  # (B, Mt, D_p)
+        ctx_emb = self.in_proj(ctx_tokens) + ctx_pos  # (B, Mc, D_p)
         mask_token = self.mask_token[mask_group]  # (1, D_p)
-        x = torch.cat([self.in_proj(ctx_tokens) + ctx_pos, mask_token + tgt_pos], dim=1)
-        for blk in self.blocks:
-            x = blk(x)
-        return self.out_proj(self.norm(x[:, M_ctx:]))  # (B, Mt, D)
+
+        if isinstance(tgt_idx, torch.Tensor):
+            if tgt_idx.ndim == 2:
+                if num_target_blocks is not None:
+                    if num_target_blocks < 1 or tgt_idx.size(1) % num_target_blocks != 0:
+                        raise ValueError(
+                            f"num_target_blocks ({num_target_blocks}) must be >= 1 and divide "
+                            f"tgt_idx.size(1) ({tgt_idx.size(1)})"
+                        )
+                    isolate = True if independent_targets is None else independent_targets
+                    if isolate:
+                        blk_len = tgt_idx.size(1) // num_target_blocks
+                        blocks = tgt_idx.reshape(B, num_target_blocks, blk_len)  # (B, K, Mb)
+                        out = self._predict_blocks_batched(ctx_emb, pos, blocks, mask_token)
+                        return out.reshape(B, tgt_idx.size(1), -1)  # (B, Mt, D)
+                    return self._predict_single(ctx_emb, pos, tgt_idx, mask_token)
+
+                isolate = (
+                    self.independent_targets
+                    if independent_targets is None
+                    else independent_targets
+                )
+                if isolate:
+                    raise ValueError(
+                        "independent_targets=True with a 2D tgt_idx requires num_target_blocks, "
+                        "a 3D (B, K, Mb) tgt_idx, or a sequence of (B, Mk) target block tensors."
+                    )
+                return self._predict_single(ctx_emb, pos, tgt_idx, mask_token)
+
+            if tgt_idx.ndim == 3:
+                if num_target_blocks is not None:
+                    raise ValueError("num_target_blocks is only valid for 2D tgt_idx tensors.")
+                if tgt_idx.size(0) != B or tgt_idx.size(1) < 1:
+                    raise ValueError(
+                        f"3D tgt_idx must have shape ({B}, K>=1, Mb), got {tuple(tgt_idx.shape)}"
+                    )
+                isolate = True if independent_targets is None else independent_targets
+                if isolate:
+                    return self._predict_blocks_batched(ctx_emb, pos, tgt_idx, mask_token)
+                K, M_blk = tgt_idx.size(1), tgt_idx.size(2)
+                out = self._predict_single(ctx_emb, pos, tgt_idx.reshape(B, K * M_blk), mask_token)
+                return out.reshape(B, K, M_blk, -1)
+
+            raise ValueError(
+                f"tgt_idx tensor must be 2D (B, Mt) or 3D (B, K, Mb), got {tgt_idx.ndim}D"
+            )
+
+        # Sequence of K target block tensors [(B, M_0), ..., (B, M_{K-1})]
+        if num_target_blocks is not None:
+            raise ValueError("num_target_blocks is only valid for 2D tgt_idx tensors.")
+        block_list = list(tgt_idx)
+        if not block_list:
+            raise ValueError("tgt_idx sequence must contain at least one target block.")
+        for i, blk in enumerate(block_list):
+            if not isinstance(blk, torch.Tensor) or blk.ndim != 2 or blk.size(0) != B:
+                shape_info = tuple(blk.shape) if isinstance(blk, torch.Tensor) else ""
+                raise ValueError(
+                    f"tgt_idx[{i}] must be a 2D tensor with batch size {B}, "
+                    f"got {type(blk).__name__} {shape_info}"
+                )
+
+        isolate = True if independent_targets is None else independent_targets
+        if not isolate:
+            lengths = [blk.size(1) for blk in block_list]
+            joined = torch.cat(block_list, dim=1)  # (B, sum(Mk))
+            out = self._predict_single(ctx_emb, pos, joined, mask_token)  # (B, sum(Mk), D)
+            return list(out.split(lengths, dim=1))
+
+        # Batched fast path when all target blocks have equal length (standard I-JEPA).
+        first_len = block_list[0].size(1)
+        if all(blk.size(1) == first_len for blk in block_list):
+            stacked = torch.stack(block_list, dim=1)  # (B, K, Mb)
+            out = self._predict_blocks_batched(ctx_emb, pos, stacked, mask_token)  # (B, K, Mb, D)
+            return list(out.unbind(dim=1))
+
+        return [self._predict_single(ctx_emb, pos, blk, mask_token) for blk in block_list]

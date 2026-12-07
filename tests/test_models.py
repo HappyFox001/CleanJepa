@@ -851,3 +851,258 @@ def test_split_projector_concatenates_two_independent_heads():
         ViTEncoder(img_size=28, patch_size=7, embed_dim=32, depth=1, heads=4), 2, embed_dim=32, split_invariant=12, **TINY_MODEL
     )
     assert isinstance(model.projector, SplitProjector) and model.projector.invariant_dim == 12
+
+
+# --- Official I-JEPA / V-JEPA parity (#31, #32) -----------------------------------------------
+
+
+def test_sincos_2d_pos_embed_analytical_and_vit_buffer():
+    from cleanjepa.models.vit import sincos_pos_embed_1d, sincos_pos_embed_2d
+
+    # Known-answer 1D check: embed_dim=4 -> omega = [1.0, 0.01].
+    emb1 = sincos_pos_embed_1d(4, torch.tensor([0.0, 2.0]))
+    expected1 = torch.tensor(
+        [
+            [0.0, 0.0, 1.0, 1.0],
+            [math.sin(2.0), math.sin(0.02), math.cos(2.0), math.cos(0.02)],
+        ],
+        dtype=torch.float32,
+    )
+    assert torch.allclose(emb1, expected1, atol=1e-6)
+
+    # Known-answer 2D check on a non-square 2x3 grid with D=8 (D/2=4 per axis: omega=[1.0, 0.01]).
+    # Official MAE / I-JEPA encodes column x (c) in channels [0:4] and row y (r) in [4:8].
+    emb2 = sincos_pos_embed_2d(8, (2, 3))
+    assert emb2.shape == (6, 8)
+    for r in range(2):
+        for c in range(3):
+            expected = torch.tensor(
+                [
+                    math.sin(c), math.sin(c * 0.01), math.cos(c), math.cos(c * 0.01),
+                    math.sin(r), math.sin(r * 0.01), math.cos(r), math.cos(r * 0.01),
+                ],
+                dtype=torch.float32,
+            )
+            assert torch.allclose(emb2[r * 3 + c], expected, atol=1e-6)
+    # Every coordinate has a distinct embedding.
+    assert torch.cdist(emb2, emb2).fill_diagonal_(1.0).min().item() > 0.1
+
+    emb2_cls = sincos_pos_embed_2d(8, (2, 3), cls_token=True)
+    assert emb2_cls.shape == (7, 8)
+    assert torch.equal(emb2_cls[0], torch.zeros(8))
+    assert torch.equal(emb2_cls[1:], emb2)
+
+    # ViTEncoder with pos_embed_type="sincos" registers pos_embed as a persistent buffer.
+    enc = ViTEncoder(
+        img_size=28, patch_size=7, embed_dim=32, depth=2, heads=4,
+        use_cls_token=False, pos_embed_type="sincos", norm_eps=1e-6,
+    )
+    assert "pos_embed" in dict(enc.named_buffers())
+    assert "pos_embed" not in dict(enc.named_parameters())
+    assert "pos_embed" in enc.state_dict()
+    assert not enc.pos_embed.requires_grad
+    assert torch.equal(enc.pos_embed, sincos_pos_embed_2d(32, 4, cls_token=False).unsqueeze(0))
+
+    pos_before = enc.pos_embed.clone()
+    out = enc(torch.randn(2, 3, 28, 28), return_tokens="patches")
+    assert out.shape == (2, 16, 32)
+    out.sum().backward()
+    assert enc.pos_embed.grad is None and torch.equal(enc.pos_embed, pos_before)
+
+    # With CLS token enabled, slot 0 is the exact zero vector.
+    enc_cls = ViTEncoder(
+        img_size=28, patch_size=7, embed_dim=32, depth=1, heads=4,
+        use_cls_token=True, pos_embed_type="sincos",
+    )
+    assert enc_cls.pos_embed.shape == (1, 17, 32)
+    assert torch.equal(enc_cls.pos_embed[0, 0], torch.zeros(32))
+    assert enc_cls(torch.randn(2, 3, 28, 28), return_tokens="cls").shape == (2, 32)
+
+    with pytest.raises(ValueError, match="pos_embed_type"):
+        ViTEncoder(img_size=28, patch_size=7, embed_dim=32, depth=1, heads=4, pos_embed_type="rope")
+
+
+def test_sincos_3d_pos_embed_analytical_and_video_vit_buffer():
+    from cleanjepa.models.video_vit import sincos_pos_embed_3d
+
+    # Known-answer 3D check on (T=2, H=2, W=3) with D=16 (t: 8 dims, h: 4 dims, w: 4 dims).
+    emb3 = sincos_pos_embed_3d(16, (2, 2, 3), uniform_power=False)
+    assert emb3.shape == (12, 16)
+    omega_t = [10000.0 ** (-i / 4.0) for i in range(4)]
+    omega_hw = [1.0, 0.01]
+    for t in range(2):
+        for h in range(2):
+            for w in range(3):
+                expected = torch.tensor(
+                    [math.sin(t * o) for o in omega_t]
+                    + [math.cos(t * o) for o in omega_t]
+                    + [math.sin(h * o) for o in omega_hw]
+                    + [math.cos(h * o) for o in omega_hw]
+                    + [math.sin(w * o) for o in omega_hw]
+                    + [math.cos(w * o) for o in omega_hw],
+                    dtype=torch.float32,
+                )
+                assert torch.allclose(emb3[t * 6 + h * 3 + w], expected, atol=1e-6)
+    assert torch.cdist(emb3, emb3).fill_diagonal_(1.0).min().item() > 0.1
+
+    # uniform_power=True splits equally: D=12 -> 4 dims per axis (t, h, w).
+    emb3_u = sincos_pos_embed_3d(12, (2, 2, 2), uniform_power=True)
+    assert emb3_u.shape == (8, 12)
+    assert torch.cdist(emb3_u, emb3_u).fill_diagonal_(1.0).min().item() > 0.1
+
+    vid_enc = VideoViTEncoder(
+        num_frames=4, img_size=28, patch_size=7, tubelet_size=2,
+        embed_dim=32, depth=2, heads=4, pos_embed_type="sincos", norm_eps=1e-6,
+    )
+    assert "pos_embed" in dict(vid_enc.named_buffers())
+    assert "pos_embed" not in dict(vid_enc.named_parameters())
+    assert "pos_embed" in vid_enc.state_dict()
+    assert not vid_enc.pos_embed.requires_grad
+    assert torch.equal(vid_enc.pos_embed, sincos_pos_embed_3d(32, (2, 4, 4)).unsqueeze(0))
+    assert vid_enc(torch.randn(2, 3, 4, 28, 28)).shape == (2, 32, 32)
+
+    # MaskedPredictor supports both 2D and 3D sin-cos buffers.
+    pred2d = MaskedPredictor(16, enc_dim=32, pred_dim=24, depth=1, heads=3, pos_embed_type="sincos")
+    assert "pos_embed" in dict(pred2d.named_buffers())
+    assert not pred2d.pos_embed.requires_grad
+    pred3d = MaskedPredictor(
+        12, enc_dim=32, pred_dim=16, depth=1, heads=2, pos_embed_type="sincos", grid_size=(2, 2, 3),
+    )
+    assert torch.equal(pred3d.pos_embed, emb3.unsqueeze(0))
+    with pytest.raises(ValueError, match="grid_size"):
+        MaskedPredictor(12, enc_dim=32, pred_dim=16, depth=1, heads=2, pos_embed_type="sincos")
+    with pytest.raises(ValueError, match="grid_size"):
+        MaskedPredictor(
+            16, enc_dim=32, pred_dim=16, depth=1, heads=2, pos_embed_type="sincos", grid_size=5,
+        )
+
+
+def test_norm_eps_propagates_and_registries_forward_parity_kwargs():
+    from cleanjepa.configs import EncoderConfig, PredictorConfig
+    from cleanjepa.models import build_predictor
+
+    def layer_norm_eps(module: torch.nn.Module) -> list[float]:
+        return [m.eps for m in module.modules() if isinstance(m, torch.nn.LayerNorm)]
+
+    # Default remains 1e-5 everywhere for v0.4 backward compatibility.
+    vit_def = ViTEncoder(img_size=28, patch_size=7, embed_dim=32, depth=2, heads=4)
+    vid_def = VideoViTEncoder(
+        num_frames=4, img_size=28, patch_size=7, tubelet_size=2, embed_dim=32, depth=2, heads=4
+    )
+    pred_def = MaskedPredictor(16, enc_dim=32, pred_dim=24, depth=2, heads=3)
+    for mod in (vit_def, vid_def, pred_def):
+        eps_list = layer_norm_eps(mod)
+        assert len(eps_list) == 5 and all(e == 1e-5 for e in eps_list)
+
+    # norm_eps=1e-6 propagates to every block norm and final norm.
+    vit_ijepa = build_encoder(
+        EncoderConfig(
+            name="vit", img_size=28, patch_size=7, embed_dim=32, depth=2, heads=4,
+            extra={"use_cls_token": False, "pos_embed_type": "sincos", "norm_eps": 1e-6},
+        )
+    )
+    vid_vjepa = build_encoder(
+        EncoderConfig(
+            name="video_vit", num_frames=4, tubelet_size=2, img_size=28, patch_size=7,
+            embed_dim=32, depth=2, heads=4,
+            extra={"pos_embed_type": "sincos", "norm_eps": 1e-6, "uniform_power": True},
+        )
+    )
+    pred_ijepa = build_predictor(
+        PredictorConfig(
+            name="masked", num_tokens=16, embed_dim=32, pred_dim=24, depth=2, heads=3,
+            extra={"pos_embed_type": "sincos", "norm_eps": 1e-6, "independent_targets": True},
+        )
+    )
+    assert isinstance(vit_ijepa, ViTEncoder) and not vit_ijepa.use_cls_token
+    assert isinstance(vid_vjepa, VideoViTEncoder) and vid_vjepa.uniform_power
+    assert isinstance(pred_ijepa, MaskedPredictor) and pred_ijepa.independent_targets
+    for mod in (vit_ijepa, vid_vjepa, pred_ijepa):
+        eps_list = layer_norm_eps(mod)
+        assert len(eps_list) == 5 and all(e == 1e-6 for e in eps_list)
+        assert "pos_embed" in dict(mod.named_buffers())
+
+
+def test_masked_predictor_per_block_isolation_and_zero_cross_block_gradient():
+    torch.manual_seed(0)
+    pred = MaskedPredictor(num_tokens=16, enc_dim=12, pred_dim=16, depth=2, heads=2).eval()
+    gen = torch.Generator().manual_seed(42)
+    ctx = torch.randn(2, 4, 12, generator=gen)
+    ctx_idx = torch.tensor([[0, 1, 2, 3], [0, 1, 2, 3]])
+    blk_a = torch.tensor([[4, 5, 6], [4, 5, 6]])
+    blk_b = torch.tensor([[10, 11, 12], [10, 11, 12]])
+    blk_b_alt = torch.tensor([[13, 14, 15], [13, 14, 15]])
+    blk_c_unequal = torch.tensor([[10, 11, 12, 13, 14], [10, 11, 12, 13, 14]])
+
+    with torch.no_grad():
+        ref_a = pred(ctx, ctx_idx, blk_a)
+        ref_b = pred(ctx, ctx_idx, blk_b)
+        ref_c = pred(ctx, ctx_idx, blk_c_unequal)
+
+        # 1. Sequence of equal-length blocks (batched fast path) matches single-block passes.
+        out_list = pred(ctx, ctx_idx, [blk_a, blk_b])
+        assert len(out_list) == 2
+        assert torch.allclose(out_list[0], ref_a, atol=1e-6)
+        assert torch.allclose(out_list[1], ref_b, atol=1e-6)
+
+        # 2. Sequence of unequal-length blocks matches single-block passes exactly.
+        out_unequal = pred(ctx, ctx_idx, [blk_a, blk_c_unequal])
+        assert torch.allclose(out_unequal[0], ref_a, atol=1e-6)
+        assert torch.allclose(out_unequal[1], ref_c, atol=1e-6)
+
+        # 3. 3D (B, K, Mb) tensor and flat 2D + num_target_blocks match single-block passes.
+        tgt_3d = torch.stack([blk_a, blk_b], dim=1)  # (2, 2, 3)
+        out_3d = pred(ctx, ctx_idx, tgt_3d)
+        assert out_3d.shape == (2, 2, 3, 12)
+        assert torch.allclose(out_3d[:, 0], ref_a, atol=1e-6)
+        assert torch.allclose(out_3d[:, 1], ref_b, atol=1e-6)
+
+        out_flat = pred(ctx, ctx_idx, torch.cat([blk_a, blk_b], dim=1), num_target_blocks=2)
+        assert out_flat.shape == (2, 6, 12)
+        assert torch.allclose(out_flat[:, :3], ref_a, atol=1e-6)
+        assert torch.allclose(out_flat[:, 3:], ref_b, atol=1e-6)
+
+        # 4. Forward perturbation isolation: changing block B produces ZERO change in block A.
+        out_alt = pred(ctx, ctx_idx, [blk_a, blk_b_alt])
+        assert torch.equal(out_alt[0], out_list[0])
+        # Contrast: under joint mode (independent_targets=False), block B DOES affect block A.
+        out_joint = pred(ctx, ctx_idx, [blk_a, blk_b], independent_targets=False)
+        out_joint_alt = pred(ctx, ctx_idx, [blk_a, blk_b_alt], independent_targets=False)
+        assert not torch.allclose(out_joint[0], out_joint_alt[0], atol=1e-5)
+
+    # 5. Gradient isolation: loss on block A puts EXACTLY ZERO gradient on block B's pos_embed slots
+    #    and produces the exact same ctx gradient as predicting block A alone.
+    ctx_ref = ctx.clone().requires_grad_(True)
+    pred.zero_grad(set_to_none=True)
+    pred(ctx_ref, ctx_idx, blk_a).sum().backward()
+    expected_ctx_grad = ctx_ref.grad.clone()
+
+    for call in (
+        lambda c: pred(c, ctx_idx, [blk_a, blk_b])[0],
+        lambda c: pred(c, ctx_idx, [blk_a, blk_c_unequal])[0],
+        lambda c: pred(c, ctx_idx, torch.stack([blk_a, blk_b], dim=1))[:, 0],
+        lambda c: pred(c, ctx_idx, torch.cat([blk_a, blk_b], dim=1), num_target_blocks=2)[:, :3],
+    ):
+        ctx_in = ctx.clone().requires_grad_(True)
+        pred.zero_grad(set_to_none=True)
+        call(ctx_in).sum().backward()
+        assert pred.pos_embed.grad is not None
+        assert torch.equal(pred.pos_embed.grad[:, 10:15], torch.zeros(1, 5, 16))
+        assert pred.pos_embed.grad[:, 4:7].abs().sum().item() > 0.0
+        assert torch.allclose(ctx_in.grad, expected_ctx_grad, atol=1e-6)
+
+    # Sanity check: in joint mode, loss on block A DOES leak nonzero gradient into block B's slots.
+    pred.zero_grad(set_to_none=True)
+    pred(ctx, ctx_idx, [blk_a, blk_b], independent_targets=False)[0].sum().backward()
+    assert pred.pos_embed.grad[:, 10:13].abs().sum().item() > 1e-4
+
+    # Error handling for invalid multi-block arguments.
+    pred_indep = MaskedPredictor(
+        16, enc_dim=12, pred_dim=16, depth=1, heads=2, independent_targets=True
+    )
+    with pytest.raises(ValueError, match="num_target_blocks"):
+        pred_indep(ctx, ctx_idx, blk_a)
+    with pytest.raises(ValueError, match="at least one"):
+        pred(ctx, ctx_idx, [])
+    with pytest.raises(ValueError, match="num_target_blocks"):
+        pred(ctx, ctx_idx, blk_a, num_target_blocks=2)

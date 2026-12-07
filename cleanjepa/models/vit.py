@@ -1,4 +1,9 @@
-"""Minimal pure-PyTorch Vision Transformer encoder for JEPA models."""
+"""Minimal pure-PyTorch Vision Transformer encoder for JEPA models.
+
+Papers: "An Image is Worth 16x16 Words" (ViT, Dosovitskiy et al., 2021) and
+"Self-Supervised Learning from Images with a Joint-Embedding Predictive Architecture"
+(I-JEPA, Assran et al., 2023).
+"""
 
 from __future__ import annotations
 
@@ -9,6 +14,75 @@ import torch.nn.functional as F
 from torch import nn
 
 
+def sincos_pos_embed_1d(embed_dim: int, pos: torch.Tensor) -> torch.Tensor:
+    """Compute fixed 1D sinusoidal position embeddings in FP64, returned as FP32.
+
+    Matches the MAE / I-JEPA / V-JEPA formulation: frequencies
+    ``omega_i = 1 / 10000**(2 * i / embed_dim)`` for ``i in [0, embed_dim // 2)``,
+    concatenated as ``[sin(pos * omega), cos(pos * omega)]``.
+
+    Args:
+        embed_dim: Output embedding dimension `D` (positive and divisible by 2).
+        pos: Position coordinates of arbitrary shape; flattened to `(M,)`.
+
+    Returns:
+        `(M, D)` float32 tensor of sinusoidal position embeddings.
+    """
+    if embed_dim <= 0 or embed_dim % 2 != 0:
+        raise ValueError(f"embed_dim must be a positive even integer, got {embed_dim}")
+    half = embed_dim // 2
+    omega = torch.arange(half, dtype=torch.float64) / float(half)
+    omega = 1.0 / (10000.0**omega)  # (D / 2,)
+    angles = pos.reshape(-1).to(torch.float64).unsqueeze(1) * omega.unsqueeze(0)  # (M, D / 2)
+    return torch.cat([torch.sin(angles), torch.cos(angles)], dim=1).to(torch.float32)  # (M, D)
+
+
+def sincos_pos_embed_2d(
+    embed_dim: int,
+    grid_size: int | tuple[int, int],
+    *,
+    cls_token: bool = False,
+) -> torch.Tensor:
+    """Compute fixed 2D sinusoidal position embeddings matching official MAE / I-JEPA.
+
+    For token `(r, c)` in row-major order (`r * W + c`), the first `D // 2` channels encode the
+    column coordinate `c` (`x`) and the second `D // 2` channels encode the row coordinate `r`
+    (`y`), matching `np.meshgrid(grid_w, grid_h)` (`indexing="xy"`) in `facebookresearch/ijepa`.
+
+    Args:
+        embed_dim: Output embedding dimension `D` (positive and divisible by 4).
+        grid_size: Spatial patch grid size as an int `G` (for `G x G`) or `(H, W)` tuple.
+        cls_token: If True, prepend a zero vector for the CLS token position.
+
+    Returns:
+        `(num_prefix + H * W, D)` float32 tensor (`num_prefix = 1` if `cls_token` else `0`).
+    """
+    if embed_dim <= 0 or embed_dim % 4 != 0:
+        raise ValueError(
+            f"2D sin-cos embed_dim must be positive and divisible by 4, got {embed_dim}"
+        )
+    if isinstance(grid_size, int):
+        h_grid = w_grid = grid_size
+    else:
+        if len(grid_size) != 2:
+            raise ValueError(f"2D grid_size must be an int or (H, W) pair, got {grid_size!r}")
+        h_grid, w_grid = int(grid_size[0]), int(grid_size[1])
+    if h_grid <= 0 or w_grid <= 0:
+        raise ValueError(f"grid_size entries must be positive, got {(h_grid, w_grid)}")
+
+    grid_h = torch.arange(h_grid, dtype=torch.float64)
+    grid_w = torch.arange(w_grid, dtype=torch.float64)
+    # Row-major grid: yy[r, c] = r, xx[r, c] = c; official I-JEPA encodes xx first, then yy.
+    yy, xx = torch.meshgrid(grid_h, grid_w, indexing="ij")
+    emb_x = sincos_pos_embed_1d(embed_dim // 2, xx)  # (H * W, D / 2)
+    emb_y = sincos_pos_embed_1d(embed_dim // 2, yy)  # (H * W, D / 2)
+    emb = torch.cat([emb_x, emb_y], dim=1)  # (H * W, D)
+    if cls_token:
+        cls_pos = torch.zeros(1, embed_dim, dtype=torch.float32)
+        emb = torch.cat([cls_pos, emb], dim=0)  # (1 + H * W, D)
+    return emb
+
+
 def pool_patch_tokens(tokens: torch.Tensor, pool: int) -> torch.Tensor:
     """Average-pool a square grid of patch tokens: (B, N, D) -> (B, N / pool^2, D)."""
     if pool == 1:
@@ -17,25 +91,46 @@ def pool_patch_tokens(tokens: torch.Tensor, pool: int) -> torch.Tensor:
     g = math.isqrt(N)
     # avg_pool2d would silently drop the rows and columns that do not fit.
     if pool < 1 or g * g != N or g % pool != 0:
-        raise ValueError(f"Cannot pool {N} tokens by {pool}: need a full square grid with a side divisible by pool")
+        raise ValueError(
+            f"Cannot pool {N} tokens by {pool}: need a full square grid with a side "
+            "divisible by pool"
+        )
     grid = tokens.transpose(1, 2).reshape(B, D, g, g)
     return F.avg_pool2d(grid, kernel_size=pool, stride=pool).flatten(2).transpose(1, 2)
 
 
 class TransformerBlock(nn.Module):
-    def __init__(self, dim: int, heads: int, mlp_ratio: float = 4.0, dropout: float = 0.0):
+    """Pre-norm Transformer encoder block with multi-head self-attention and GELU MLP.
+
+    Args:
+        dim: Token embedding dimension `D`.
+        heads: Number of attention heads (must divide `dim`).
+        mlp_ratio: FFN hidden dimension ratio relative to `dim`.
+        dropout: Attention and MLP dropout probability.
+        norm_eps: Epsilon for both LayerNorm layers (`1e-5` default; `1e-6` in official
+            I-JEPA/V-JEPA).
+    """
+
+    def __init__(
+        self,
+        dim: int,
+        heads: int,
+        mlp_ratio: float = 4.0,
+        dropout: float = 0.0,
+        norm_eps: float = 1e-5,
+    ):
         super().__init__()
         if dim % heads != 0:
             raise ValueError(f"embed_dim {dim} must be divisible by heads {heads}")
         self.heads = heads
         self.dim_head = dim // heads
-        self.norm1 = nn.LayerNorm(dim)
+        self.norm1 = nn.LayerNorm(dim, eps=norm_eps)
         self.qkv = nn.Linear(dim, dim * 3, bias=True)
         self.proj = nn.Linear(dim, dim)
         self.drop = dropout
 
         hidden = int(dim * mlp_ratio)
-        self.norm2 = nn.LayerNorm(dim)
+        self.norm2 = nn.LayerNorm(dim, eps=norm_eps)
         self.mlp = nn.Sequential(
             nn.Linear(dim, hidden),
             nn.GELU(),
@@ -44,13 +139,18 @@ class TransformerBlock(nn.Module):
             nn.Dropout(dropout),
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Apply one Transformer block: `(B, N, D) -> (B, N, D)`."""
         B, N, D = x.shape
         h = self.norm1(x)
         qkv = self.qkv(h).reshape(B, N, 3, self.heads, self.dim_head).permute(2, 0, 3, 1, 4)
         q, k, v = qkv.unbind(0)
         drop = self.drop if self.training else 0.0
-        attn = F.scaled_dot_product_attention(q, k, v, dropout_p=drop)
+        attn = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=drop)
         x = x + self.proj(attn.transpose(1, 2).reshape(B, N, D))
         x = x + self.mlp(self.norm2(x))
         return x
@@ -68,8 +168,11 @@ class ViTEncoder(nn.Module):
         heads: Number of attention heads (3 for ViT-Tiny, 6 for ViT-Small).
         mlp_ratio: FFN expansion ratio.
         dropout: Attention & MLP dropout.
-        use_cls_token: Prepend a learned CLS token. I-JEPA's encoder has none, so its recipe sets False;
-            then only "patches" and "all" outputs are available.
+        use_cls_token: Prepend a learned CLS token. I-JEPA's encoder has none, so its recipe sets
+            False; then only "patches" and "all" outputs are available.
+        pos_embed_type: `"learned"` (trainable parameter, default) or `"sincos"` (fixed 2D
+            sinusoidal non-trainable buffer matching official I-JEPA).
+        norm_eps: Epsilon for all LayerNorm layers (`1e-5` default; `1e-6` in official I-JEPA).
     """
 
     def __init__(
@@ -83,10 +186,16 @@ class ViTEncoder(nn.Module):
         mlp_ratio: float = 4.0,
         dropout: float = 0.0,
         use_cls_token: bool = True,
+        pos_embed_type: str = "learned",
+        norm_eps: float = 1e-5,
     ):
         super().__init__()
         if img_size % patch_size != 0:
             raise ValueError(f"img_size {img_size} must be divisible by patch_size {patch_size}")
+        if pos_embed_type not in ("learned", "sincos"):
+            raise ValueError(
+                f"Unknown pos_embed_type={pos_embed_type!r}; expected 'learned' or 'sincos'"
+            )
         self.img_size = img_size
         self.patch_size = patch_size
         self.grid_size = img_size // patch_size
@@ -94,18 +203,32 @@ class ViTEncoder(nn.Module):
         self.embed_dim = embed_dim
         self.use_cls_token = use_cls_token
         self.num_prefix = 1 if use_cls_token else 0
+        self.pos_embed_type = pos_embed_type
+        self.norm_eps = norm_eps
 
         self.patch_embed = nn.Conv2d(in_chans, embed_dim, kernel_size=patch_size, stride=patch_size)
         self.cls_token = nn.Parameter(torch.zeros(1, 1, embed_dim)) if use_cls_token else None
-        self.pos_embed = nn.Parameter(torch.zeros(1, self.num_prefix + self.num_patches, embed_dim))
+        if pos_embed_type == "learned":
+            self.pos_embed = nn.Parameter(
+                torch.zeros(1, self.num_prefix + self.num_patches, embed_dim)
+            )
+            nn.init.trunc_normal_(self.pos_embed, std=0.02)
+        else:
+            pos = sincos_pos_embed_2d(
+                embed_dim, self.grid_size, cls_token=use_cls_token
+            ).unsqueeze(0)  # (1, num_prefix + N, D)
+            self.register_buffer("pos_embed", pos)
+
         self.blocks = nn.ModuleList(
-            [TransformerBlock(embed_dim, heads, mlp_ratio, dropout) for _ in range(depth)]
+            [
+                TransformerBlock(embed_dim, heads, mlp_ratio, dropout, norm_eps=norm_eps)
+                for _ in range(depth)
+            ]
         )
-        self.norm = nn.LayerNorm(embed_dim)
+        self.norm = nn.LayerNorm(embed_dim, eps=norm_eps)
 
         if self.cls_token is not None:
             nn.init.trunc_normal_(self.cls_token, std=0.02)
-        nn.init.trunc_normal_(self.pos_embed, std=0.02)
 
     def forward(
         self,
