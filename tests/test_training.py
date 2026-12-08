@@ -192,6 +192,7 @@ def test_wrap_distributed_unwrap_and_export_pretrained_bundle(tmp_path):
     from cleanjepa.systems.scaling import count_checkpointed_blocks
     from cleanjepa.training import (
         export_pretrained_bundle,
+        full_optimizer_state_dict,
         full_state_dict,
         unwrap_model,
         wrap_distributed,
@@ -242,6 +243,35 @@ def test_wrap_distributed_unwrap_and_export_pretrained_bundle(tmp_path):
     gathered = full_state_dict(_ShardedMod(enc))
     assert set(gathered) == set(enc.state_dict())
     assert all(isinstance(v, torch.Tensor) and v.device.type == "cpu" for v in gathered.values())
+
+    # full_optimizer_state_dict leaves plain optimizers untouched and gathers FSDP2 DTensor state.
+    plain_opt = torch.optim.AdamW(enc.parameters(), lr=1e-3)
+    plain_sd = full_optimizer_state_dict(plain_opt)
+    assert plain_sd == plain_opt.state_dict()
+
+    class _ShardedOpt:
+        def state_dict(self):
+            return {
+                "state": {
+                    0: {
+                        "step": torch.tensor(3.0),
+                        "exp_avg": _FakeDTensor(torch.ones(4, 4)),
+                        "exp_avg_sq": _FakeDTensor(torch.full((4, 4), 2.0)),
+                    }
+                },
+                "param_groups": [{"lr": 1e-3, "params": [0]}],
+            }
+
+    gathered_opt = full_optimizer_state_dict(_ShardedOpt())  # type: ignore[arg-type]
+    assert isinstance(gathered_opt["state"][0]["exp_avg"], torch.Tensor)
+    assert torch.equal(gathered_opt["state"][0]["exp_avg"], torch.ones(4, 4))
+    assert torch.equal(gathered_opt["state"][0]["exp_avg_sq"], torch.full((4, 4), 2.0))
+    assert gathered_opt["param_groups"][0]["lr"] == 1e-3
+    # Verify plain-tensor checkpoint loads cleanly under weights_only=True.
+    opt_ckpt = tmp_path / "opt_fsdp2.pt"
+    torch.save({"optimizer": gathered_opt}, opt_ckpt)
+    loaded_opt = torch.load(opt_ckpt, map_location="cpu", weights_only=True)
+    assert torch.equal(loaded_opt["optimizer"]["state"][0]["exp_avg"], torch.ones(4, 4))
 
     # Rank-safe export_pretrained_bundle: non-zero rank does not write; rank 0 round-trips cleanly.
     cfg = EncoderConfig(

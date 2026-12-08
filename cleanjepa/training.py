@@ -355,6 +355,44 @@ def full_state_dict(model: nn.Module) -> dict[str, torch.Tensor]:
     return out
 
 
+def _has_dtensor_in_obj(obj: Any) -> bool:
+    if hasattr(obj, "full_tensor"):
+        return True
+    if isinstance(obj, dict):
+        return any(_has_dtensor_in_obj(v) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return any(_has_dtensor_in_obj(v) for v in obj)
+    return False
+
+
+def _gather_dtensors(obj: Any) -> Any:
+    if hasattr(obj, "full_tensor"):
+        return obj.full_tensor().detach().cpu()
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().cpu()
+    if isinstance(obj, dict):
+        return {k: _gather_dtensors(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_gather_dtensors(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_gather_dtensors(v) for v in obj)
+    return obj
+
+
+def full_optimizer_state_dict(optimizer: torch.optim.Optimizer) -> dict[str, Any]:
+    """Return an optimizer `state_dict` with FSDP2 `DTensor` entries gathered to plain CPU tensors.
+
+    Returns `optimizer.state_dict()` untouched when no `DTensor`s are present (CPU, single-GPU, or
+    DDP). Under FSDP2, every rank must call this together because `DTensor.full_tensor()` is a
+    collective operation; the resulting plain-tensor dict loads cleanly under PyTorch's default
+    `torch.load(..., weights_only=True)`.
+    """
+    raw = optimizer.state_dict()
+    if not _has_dtensor_in_obj(raw):
+        return raw
+    return _gather_dtensors(raw)
+
+
 def wrap_distributed(
     model: nn.Module,
     *,
