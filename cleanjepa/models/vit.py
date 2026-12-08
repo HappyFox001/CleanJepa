@@ -137,6 +137,8 @@ class TransformerBlock(nn.Module):
         dropout: Attention and MLP dropout probability.
         norm_eps: Epsilon for both LayerNorm layers (`1e-5` default; `1e-6` in official
             I-JEPA/V-JEPA).
+        use_triton_rope: Fuse Q/K RoPE via `cleanjepa.systems.kernels.fused_apply_rope_qk` on CUDA
+            (pure-PyTorch fallback on CPU or when Triton is unavailable).
     """
 
     def __init__(
@@ -146,12 +148,19 @@ class TransformerBlock(nn.Module):
         mlp_ratio: float = 4.0,
         dropout: float = 0.0,
         norm_eps: float = 1e-5,
+        use_triton_rope: bool = False,
     ):
         super().__init__()
         if dim % heads != 0:
             raise ValueError(f"embed_dim {dim} must be divisible by heads {heads}")
         self.heads = heads
         self.dim_head = dim // heads
+        self.use_triton_rope = bool(use_triton_rope)
+        self._fused_rope_qk = None
+        if self.use_triton_rope:
+            from cleanjepa.systems.kernels import fused_apply_rope_qk
+
+            self._fused_rope_qk = fused_apply_rope_qk
         self.norm1 = nn.LayerNorm(dim, eps=norm_eps)
         self.qkv = nn.Linear(dim, dim * 3, bias=True)
         self.proj = nn.Linear(dim, dim)
@@ -180,8 +189,11 @@ class TransformerBlock(nn.Module):
         q, k, v = qkv.unbind(0)
         if rope is not None:
             cos, sin = rope
-            q = apply_rope(q, cos, sin)
-            k = apply_rope(k, cos, sin)
+            if self._fused_rope_qk is not None:
+                q, k = self._fused_rope_qk(q, k, cos, sin, use_triton=True)
+            else:
+                q = apply_rope(q, cos, sin)
+                k = apply_rope(k, cos, sin)
         drop = self.drop if self.training else 0.0
         attn = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=drop)
         x = x + self.proj(attn.transpose(1, 2).reshape(B, N, D))

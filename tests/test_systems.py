@@ -20,11 +20,16 @@ from cleanjepa import (
     ViTEncoder,
 )
 from cleanjepa.models import MaskedPredictor
+from cleanjepa.models.ac_predictor import ac_rope_cos_sin_3d, rope_rotate
+from cleanjepa.models.video_vit import rope_cos_sin_3d
+from cleanjepa.models.vit import apply_rope
 from cleanjepa.systems import (
     HAS_TRITON,
     apply_activation_checkpointing,
     apply_fsdp2,
     count_checkpointed_blocks,
+    fused_apply_rope,
+    fused_apply_rope_qk,
     fused_sigreg_epps_pulley,
     remove_activation_checkpointing,
 )
@@ -349,3 +354,186 @@ def test_fused_sigreg_triton_cuda_forward_and_backward_equivalence():
     loss_tri.backward()
     assert proj_ref.grad is not None and proj_tri.grad is not None
     assert torch.allclose(proj_tri.grad, proj_ref.grad, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("layout", ["interleaved", "block"])
+@pytest.mark.parametrize("head_dim", [12, 16, 64])
+def test_fused_rope_cpu_fallback_and_ac_rope_layouts(layout: str, head_dim: int):
+    torch.manual_seed(41)
+    B, H, L = 2, 3, 10
+    pos = (
+        torch.arange(L) // 4,
+        (torch.arange(L) % 4) // 2,
+        torch.arange(L) % 2,
+    )
+    cos, sin = ac_rope_cos_sin_3d(head_dim, pos, layout=layout)
+    qkv = torch.randn(B, L, 3, H, head_dim, requires_grad=True)
+    q_ref, k_ref, _ = qkv.permute(2, 0, 3, 1, 4).unbind(0)
+
+    q_expected = apply_rope(q_ref, cos, sin)
+    k_expected = apply_rope(k_ref, cos, sin)
+
+    # Interleaved layout must agree bit-for-bit with legacy per-axis `rope_rotate`.
+    if layout == "interleaved":
+        r = 2 * ((head_dim // 3) // 2)
+        legacy = torch.cat(
+            [*[rope_rotate(q_ref[..., i * r : (i + 1) * r], p) for i, p in enumerate(pos)], q_ref[..., 3 * r :]],
+            dim=-1,
+        )
+        assert torch.allclose(q_expected, legacy, atol=1e-6, rtol=1e-6)
+
+    q_single = fused_apply_rope(q_ref, cos, sin, use_triton=False)
+    q_pair, k_pair = fused_apply_rope_qk(q_ref, k_ref, cos, sin, use_triton=False)
+    assert torch.allclose(q_single, q_expected, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(q_pair, q_expected, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(k_pair, k_expected, atol=1e-6, rtol=1e-6)
+
+    # Validation checks.
+    with pytest.raises(ValueError, match="Expected 4D"):
+        fused_apply_rope(torch.randn(2, 4, 8), cos, sin)
+    with pytest.raises(ValueError, match="exceeds head_dim"):
+        fused_apply_rope(torch.randn(B, H, L, 4), cos, sin)
+    with pytest.raises(ValueError, match="must match"):
+        fused_apply_rope_qk(q_ref, k_ref[..., :-2], cos, sin)
+
+
+def test_video_vit_and_ac_predictor_use_triton_rope_parity():
+    torch.manual_seed(42)
+    ref_vid = VideoViTEncoder(
+        num_frames=4,
+        img_size=16,
+        patch_size=8,
+        tubelet_size=2,
+        embed_dim=32,
+        depth=2,
+        heads=2,
+        pos_embed_type="rope",
+        use_triton_rope=False,
+    )
+    tri_vid = VideoViTEncoder(
+        num_frames=4,
+        img_size=16,
+        patch_size=8,
+        tubelet_size=2,
+        embed_dim=32,
+        depth=2,
+        heads=2,
+        pos_embed_type="rope",
+        use_triton_rope=True,
+    )
+    tri_vid.load_state_dict(ref_vid.state_dict())
+
+    video = torch.randn(2, 3, 4, 16, 16)
+    mask_idx = torch.tensor([[0, 2, 5, 7], [1, 3, 4, 6]])
+    _assert_forward_and_grad_parity(ref_vid, tri_vid, lambda m: m(video))
+    _assert_forward_and_grad_parity(ref_vid, tri_vid, lambda m: m(video, mask_indices=mask_idx))
+
+    for layout in ("interleaved", "block"):
+        ref_ac = ACPredictor(
+            embed_dim=32,
+            action_dim=2,
+            grid_size=2,
+            pred_dim=32,
+            depth=2,
+            heads=2,
+            mlp_ratio=2.0,
+            rope_layout=layout,
+            use_triton_rope=False,
+        )
+        tri_ac = ACPredictor(
+            embed_dim=32,
+            action_dim=2,
+            grid_size=2,
+            pred_dim=32,
+            depth=2,
+            heads=2,
+            mlp_ratio=2.0,
+            rope_layout=layout,
+            use_triton_rope=True,
+        )
+        tri_ac.load_state_dict(ref_ac.state_dict())
+        z = torch.randn(2, 2, 4, 32)
+        act = torch.randn(2, 2, 2)
+        _assert_forward_and_grad_parity(ref_ac, tri_ac, lambda m, z_in=z, a_in=act: m(z_in, a_in))
+
+        # Direct ACBlock call without precomputed `rope` kwarg must remain supported.
+        mask = torch.ones(10, 10, dtype=torch.bool)
+        pos = ref_ac.positions(2, z.device)
+        x_blk = torch.randn(2, 10, 32)
+        out_direct = ref_ac.blocks[0](x_blk, mask, pos)
+        out_precomp = ref_ac.blocks[0](x_blk, mask, pos, rope=ac_rope_cos_sin_3d(16, pos, layout=layout))
+        assert torch.allclose(out_direct, out_precomp, atol=1e-6, rtol=1e-6)
+
+
+@pytest.mark.skipif(
+    not (HAS_TRITON and torch.cuda.is_available()),
+    reason="Triton CUDA RoPE equivalence test requires CUDA + triton",
+)
+@pytest.mark.parametrize("layout", ["interleaved", "block"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("masked", [False, True])
+def test_fused_rope_triton_cuda_forward_and_backward_equivalence(
+    layout: str, dtype: torch.dtype, masked: bool
+):
+    torch.manual_seed(43)
+    device = torch.device("cuda")
+    B, H, head_dim = 3, 12, 64  # rot_dim=60, unrotated tail_dim=4
+    grid = (2, 4, 4)  # N=32
+
+    if layout == "block":
+        if masked:
+            mask_idx = torch.stack([torch.randperm(32, device=device)[:17] for _ in range(B)])
+            cos, sin = rope_cos_sin_3d(head_dim, grid, device=device, mask_indices=mask_idx)
+            L = 17
+        else:
+            cos, sin = rope_cos_sin_3d(head_dim, grid, device=device)
+            L = 32
+    else:
+        pos = (
+            torch.arange(32, device=device) // 16,
+            (torch.arange(32, device=device) % 16) // 4,
+            torch.arange(32, device=device) % 4,
+        )
+        cos_full, sin_full = ac_rope_cos_sin_3d(head_dim, pos, layout="interleaved")
+        if masked:
+            mask_idx = torch.stack([torch.randperm(32, device=device)[:17] for _ in range(B)])
+            cos = cos_full[0, 0, mask_idx].unsqueeze(1)  # (B, 1, 17, rot_dim)
+            sin = sin_full[0, 0, mask_idx].unsqueeze(1)
+            L = 17
+        else:
+            cos, sin = cos_full, sin_full
+            L = 32
+
+    # Non-contiguous QKV strided layout directly matching TransformerBlock & ACBlock.
+    qkv_ref = torch.randn(B, L, 3, H, head_dim, device=device, dtype=dtype, requires_grad=True)
+    qkv_tri = qkv_ref.detach().clone().requires_grad_(True)
+
+    q_r, k_r, _ = qkv_ref.permute(2, 0, 3, 1, 4).unbind(0)
+    q_t, k_t, _ = qkv_tri.permute(2, 0, 3, 1, 4).unbind(0)
+
+    qo_r, ko_r = fused_apply_rope_qk(q_r, k_r, cos, sin, use_triton=False)
+    qo_t, ko_t = fused_apply_rope_qk(q_t, k_t, cos, sin, use_triton=True)
+
+    atol, rtol = (1e-5, 1e-5) if dtype == torch.float32 else (2e-2, 2e-2)
+    assert torch.allclose(qo_t, qo_r, atol=atol, rtol=rtol)
+    assert torch.allclose(ko_t, ko_r, atol=atol, rtol=rtol)
+
+    # Asymmetric random upstream weights catch any transpose bug (such as naive `-sin` on block layout).
+    w_q = torch.randn_like(qo_r)
+    w_k = torch.randn_like(ko_r)
+    (qo_r * w_q + ko_r * w_k).sum().backward()
+    (qo_t * w_q + ko_t * w_k).sum().backward()
+
+    assert qkv_ref.grad is not None and qkv_tri.grad is not None
+    assert torch.allclose(qkv_tri.grad, qkv_ref.grad, atol=atol, rtol=rtol)
+
+    # Single-tensor fused_apply_rope forward + backward parity.
+    x_ref = torch.randn(B, H, L, head_dim, device=device, dtype=dtype, requires_grad=True)
+    x_tri = x_ref.detach().clone().requires_grad_(True)
+    y_ref = fused_apply_rope(x_ref, cos, sin, use_triton=False)
+    y_tri = fused_apply_rope(x_tri, cos, sin, use_triton=True)
+    assert torch.allclose(y_tri, y_ref, atol=atol, rtol=rtol)
+    (y_ref * w_q).sum().backward()
+    (y_tri * w_q).sum().backward()
+    assert x_ref.grad is not None and x_tri.grad is not None
+    assert torch.allclose(x_tri.grad, x_ref.grad, atol=atol, rtol=rtol)
