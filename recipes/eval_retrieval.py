@@ -79,7 +79,10 @@ class _FallbackHashTokenizer:
         for word in text.lower().split():
             if len(ids) >= self.max_length - 1:
                 break
-            digest = int.from_bytes(hashlib.blake2b(word.encode("utf-8"), digest_size=8).digest())
+            digest = int.from_bytes(
+                hashlib.blake2b(word.encode("utf-8"), digest_size=8).digest(),
+                byteorder="big",
+            )
             tok = (digest % avail) + 3
             ids.append(tok)
         if len(ids) < self.max_length:
