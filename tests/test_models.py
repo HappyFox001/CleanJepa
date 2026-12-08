@@ -1240,3 +1240,141 @@ def test_rope_3d_analytical_and_video_vit_variable_shape():
             num_frames=4, img_size=16, patch_size=8, tubelet_size=2,
             embed_dim=16, depth=1, heads=4, pos_embed_type="rope",
         )
+
+
+def _tiny_video_vit(pos_embed_type: str, num_register_tokens: int = 0) -> VideoViTEncoder:
+    return VideoViTEncoder(
+        num_frames=4,
+        img_size=16,
+        patch_size=8,
+        tubelet_size=2,
+        embed_dim=48,
+        depth=2,
+        heads=4,
+        pos_embed_type=pos_embed_type,
+        num_register_tokens=num_register_tokens,
+    )
+
+
+def test_register_tokens_default_is_unchanged_and_init_order_is_kept():
+    torch.manual_seed(0)
+    base = ViTEncoder(img_size=16, patch_size=8, embed_dim=32, depth=2, heads=4)
+    torch.manual_seed(0)
+    regs = ViTEncoder(
+        img_size=16, patch_size=8, embed_dim=32, depth=2, heads=4, num_register_tokens=3
+    )
+    assert base.register_tokens is None and "register_tokens" not in base.state_dict()
+    assert regs.register_tokens.shape == (1, 3, 32)
+    # Registers draw from the RNG last, so every other parameter matches the default model.
+    reg_state = regs.state_dict()
+    assert reg_state.keys() - base.state_dict().keys() == {"register_tokens"}
+    for name, value in base.state_dict().items():
+        assert torch.equal(value, reg_state[name]), name
+
+    for pos in ("learned", "sincos", "rope"):
+        torch.manual_seed(1)
+        vbase = _tiny_video_vit(pos)
+        torch.manual_seed(1)
+        vregs = _tiny_video_vit(pos, num_register_tokens=2)
+        assert vbase.register_tokens is None and "register_tokens" not in vbase.state_dict()
+        vreg_state = vregs.state_dict()
+        assert vreg_state.keys() - vbase.state_dict().keys() == {"register_tokens"}
+        for name, value in vbase.state_dict().items():
+            assert torch.equal(value, vreg_state[name]), (pos, name)
+
+    with pytest.raises(ValueError, match="num_register_tokens"):
+        ViTEncoder(img_size=16, patch_size=8, embed_dim=32, depth=1, heads=4, num_register_tokens=-1)
+    with pytest.raises(ValueError, match="num_register_tokens"):
+        _tiny_video_vit("learned", num_register_tokens=-1)
+
+
+@pytest.mark.parametrize("use_cls_token", [True, False])
+def test_vit_register_tokens_shapes_masking_and_gradients(use_cls_token):
+    torch.manual_seed(0)
+    kwargs = dict(img_size=16, patch_size=4, embed_dim=32, depth=2, heads=4, use_cls_token=use_cls_token)
+    base = ViTEncoder(**kwargs).eval()
+    enc = ViTEncoder(**kwargs, num_register_tokens=4).eval()
+    enc.load_state_dict(base.state_dict(), strict=False)
+    with torch.no_grad():
+        enc.register_tokens.normal_()
+    x = torch.randn(2, 3, 16, 16)
+    mask = torch.tensor([[0, 3, 5, 9, 15], [1, 2, 7, 8, 14]])
+    prefix = 1 if use_cls_token else 0
+
+    # Register tokens never appear in any output, with or without a context mask.
+    assert enc(x, return_tokens="patches").shape == (2, 16, 32)
+    assert enc(x, return_tokens="patches", pool=2).shape == (2, 4, 32)
+    assert enc(x, return_tokens="all").shape == (2, prefix + 16, 32)
+    assert enc(x, mask_indices=mask, return_tokens="patches").shape == (2, 5, 32)
+    assert enc(x, mask_indices=mask, return_tokens="all").shape == (2, prefix + 5, 32)
+    if use_cls_token:
+        assert enc(x).shape == (2, 32)
+        assert enc(x, mask_indices=mask).shape == (2, 32)
+
+    # Same weights, but the registers take part in attention, so the patch tokens change.
+    with torch.no_grad():
+        assert not torch.allclose(enc(x, return_tokens="patches"), base(x, return_tokens="patches"))
+
+    # Registers carry no position: permuting them leaves every output unchanged.
+    with torch.no_grad():
+        out = enc(x, mask_indices=mask, return_tokens="all")
+        enc.register_tokens.copy_(enc.register_tokens.flip(1))
+        assert torch.allclose(enc(x, mask_indices=mask, return_tokens="all"), out, atol=1e-5)
+
+    enc.train()
+    enc(x, mask_indices=mask, return_tokens="patches").pow(2).sum().backward()
+    assert enc.register_tokens.grad is not None
+    assert enc.register_tokens.grad.abs().sum() > 0
+
+
+@pytest.mark.parametrize("pos_embed_type", ["learned", "sincos", "rope"])
+def test_video_vit_register_tokens_shapes_masking_rope_and_gradients(pos_embed_type):
+    torch.manual_seed(0)
+    base = _tiny_video_vit(pos_embed_type).eval()
+    enc = _tiny_video_vit(pos_embed_type, num_register_tokens=3).eval()
+    enc.load_state_dict(base.state_dict(), strict=False)
+    with torch.no_grad():
+        enc.register_tokens.normal_()
+    video = torch.randn(2, 3, 4, 16, 16)
+    mask = torch.tensor([[0, 3, 7], [1, 4, 6]])
+
+    assert enc(video).shape == (2, 8, 48)
+    assert enc(video, mask_indices=mask).shape == (2, 3, 48)
+    if pos_embed_type == "rope":
+        assert enc(torch.randn(1, 3, 6, 24, 16), mask_indices=mask[:1]).shape == (1, 3, 48)
+
+    with torch.no_grad():
+        assert not torch.allclose(enc(video), base(video))
+        # No position embedding or RoPE on registers: permuting them changes nothing.
+        out = enc(video, mask_indices=mask)
+        enc.register_tokens.copy_(enc.register_tokens.flip(1))
+        assert torch.allclose(enc(video, mask_indices=mask), out, atol=1e-5)
+
+    enc.train()
+    enc(video, mask_indices=mask).pow(2).sum().backward()
+    assert enc.register_tokens.grad is not None
+    assert enc.register_tokens.grad.abs().sum() > 0
+
+
+def test_encoder_registry_builds_register_tokens():
+    from cleanjepa.configs import EncoderConfig
+
+    vit = build_encoder(
+        EncoderConfig(
+            name="vit", img_size=16, patch_size=8, embed_dim=32, depth=1, heads=4,
+            extra={"num_register_tokens": 4},
+        )
+    )
+    assert isinstance(vit, ViTEncoder) and vit.register_tokens.shape == (1, 4, 32)
+    video = build_encoder(
+        EncoderConfig(
+            name="video_vit", num_frames=4, tubelet_size=2, img_size=16, patch_size=8,
+            embed_dim=48, depth=1, heads=4,
+            extra={"pos_embed_type": "rope", "num_register_tokens": 2},
+        )
+    )
+    assert isinstance(video, VideoViTEncoder) and video.register_tokens.shape == (1, 2, 48)
+    plain = build_encoder(
+        {"encoder": "vit", "img_size": 16, "patch_size": 8, "embed_dim": 32, "depth": 1, "heads": 4}
+    )
+    assert plain.num_register_tokens == 0 and plain.register_tokens is None

@@ -376,6 +376,10 @@ def _flatten_extra(cfg: Mapping[str, Any]) -> dict[str, Any]:
 def _record_nondefault_model_attrs(model: nn.Module, cfg: dict[str, Any]) -> None:
     """Persist non-default architecture flags from `model` if missing from `cfg`."""
     flat = _flatten_extra(cfg)
+    if isinstance(model, (ViTEncoder, VideoViTEncoder)):
+        num_regs = getattr(model, "num_register_tokens", 0)
+        if num_regs and "num_register_tokens" not in flat:
+            cfg["num_register_tokens"] = int(num_regs)
     if isinstance(model, ViTEncoder):
         if not model.use_cls_token and "use_cls_token" not in flat:
             cfg["use_cls_token"] = False

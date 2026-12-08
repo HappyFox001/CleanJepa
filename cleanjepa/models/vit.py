@@ -1,8 +1,9 @@
 """Minimal pure-PyTorch Vision Transformer encoder for JEPA models.
 
-Papers: "An Image is Worth 16x16 Words" (ViT, Dosovitskiy et al., 2021) and
+Papers: "An Image is Worth 16x16 Words" (ViT, Dosovitskiy et al., 2021),
 "Self-Supervised Learning from Images with a Joint-Embedding Predictive Architecture"
-(I-JEPA, Assran et al., 2023).
+(I-JEPA, Assran et al., 2023), and "Vision Transformers Need Registers" (register tokens,
+Darcet et al., 2023).
 """
 
 from __future__ import annotations
@@ -205,6 +206,10 @@ class ViTEncoder(nn.Module):
         pos_embed_type: `"learned"` (trainable parameter, default) or `"sincos"` (fixed 2D
             sinusoidal non-trainable buffer matching official I-JEPA).
         norm_eps: Epsilon for all LayerNorm layers (`1e-5` default; `1e-6` in official I-JEPA).
+        num_register_tokens: Number `R` of learned register tokens (Darcet et al., 2023) inserted
+            after the CLS token and before the patches, without position embeddings and never
+            masked. They only take part in attention and are dropped from every output, so output
+            shapes do not depend on `R`. `0` (default) adds no parameters or computation.
     """
 
     def __init__(
@@ -220,8 +225,11 @@ class ViTEncoder(nn.Module):
         use_cls_token: bool = True,
         pos_embed_type: str = "learned",
         norm_eps: float = 1e-5,
+        num_register_tokens: int = 0,
     ):
         super().__init__()
+        if num_register_tokens < 0:
+            raise ValueError(f"num_register_tokens must be >= 0, got {num_register_tokens}")
         if img_size % patch_size != 0:
             raise ValueError(f"img_size {img_size} must be divisible by patch_size {patch_size}")
         if pos_embed_type not in ("learned", "sincos"):
@@ -237,9 +245,15 @@ class ViTEncoder(nn.Module):
         self.num_prefix = 1 if use_cls_token else 0
         self.pos_embed_type = pos_embed_type
         self.norm_eps = norm_eps
+        self.num_register_tokens = num_register_tokens
 
         self.patch_embed = nn.Conv2d(in_chans, embed_dim, kernel_size=patch_size, stride=patch_size)
         self.cls_token = nn.Parameter(torch.zeros(1, 1, embed_dim)) if use_cls_token else None
+        self.register_tokens = (
+            nn.Parameter(torch.zeros(1, num_register_tokens, embed_dim))
+            if num_register_tokens > 0
+            else None
+        )
         if pos_embed_type == "learned":
             self.pos_embed = nn.Parameter(
                 torch.zeros(1, self.num_prefix + self.num_patches, embed_dim)
@@ -263,6 +277,10 @@ class ViTEncoder(nn.Module):
             nn.init.trunc_normal_(self.cls_token, std=0.02)
         if pos_embed_type == "learned":
             nn.init.trunc_normal_(self.pos_embed, std=0.02)
+        # Registers draw from the RNG last, so `num_register_tokens=0` keeps the init above
+        # unchanged; std 1e-6 matches DINOv2 with registers.
+        if self.register_tokens is not None:
+            nn.init.normal_(self.register_tokens, std=1e-6)
 
     def forward(
         self,
@@ -277,6 +295,7 @@ class ViTEncoder(nn.Module):
             pixels: (B, C, H, W) tensor.
             mask_indices: Optional (B, M) indices of patch tokens to keep (for I-JEPA context).
             return_tokens: "cls" -> (B, D), "patches" -> (B, N, D), "all" -> (B, num_prefix + N, D).
+                Register tokens are never returned; with `mask_indices`, `N` is `M`.
             pool: Spatial avg-pooling factor applied to patches when return_tokens == "patches".
         """
         B = pixels.size(0)
@@ -293,9 +312,16 @@ class ViTEncoder(nn.Module):
         if self.cls_token is not None:
             cls = (self.cls_token + self.pos_embed[:, :1]).expand(B, -1, -1)
             x = torch.cat([cls, patches], dim=1)
+        if self.register_tokens is not None:
+            regs = self.register_tokens.expand(B, -1, -1)  # (B, R, D)
+            x = torch.cat([x[:, : self.num_prefix], regs, x[:, self.num_prefix :]], dim=1)
         for blk in self.blocks:
             x = blk(x)
         x = self.norm(x)
+        if self.register_tokens is not None:
+            # Drop registers so every output keeps its register-free layout.
+            r_end = self.num_prefix + self.num_register_tokens
+            x = torch.cat([x[:, : self.num_prefix], x[:, r_end:]], dim=1)  # (B, num_prefix + N, D)
 
         if return_tokens == "cls":
             return x[:, 0]

@@ -5,6 +5,7 @@ Papers:
   (V-JEPA, Bardes et al., 2024).
 - "V-JEPA 2: Self-Supervised Video Models Enable Understanding, Prediction and Planning"
   (V-JEPA 2, Assran et al., 2025).
+- "Vision Transformers Need Registers" (register tokens, Darcet et al., 2023).
 """
 
 from __future__ import annotations
@@ -174,6 +175,10 @@ class VideoViTEncoder(nn.Module):
         norm_eps: Epsilon for all LayerNorm layers (`1e-5` default; `1e-6` in official V-JEPA).
         uniform_power: Passed to `sincos_pos_embed_3d` when `pos_embed_type="sincos"`.
         rope_theta: RoPE frequency base when `pos_embed_type="rope"` (default `10000.0`).
+        num_register_tokens: Number `R` of learned register tokens (Darcet et al., 2023)
+            prepended to the tubelet tokens, without position embeddings or RoPE and never masked.
+            They only take part in attention and are dropped from the output. `0` (default) adds
+            no parameters or computation.
     """
 
     def __init__(
@@ -192,8 +197,11 @@ class VideoViTEncoder(nn.Module):
         norm_eps: float = 1e-5,
         uniform_power: bool = False,
         rope_theta: float = 10000.0,
+        num_register_tokens: int = 0,
     ):
         super().__init__()
+        if num_register_tokens < 0:
+            raise ValueError(f"num_register_tokens must be >= 0, got {num_register_tokens}")
         if num_frames % tubelet_size != 0:
             raise ValueError(
                 f"num_frames {num_frames} must be divisible by tubelet_size {tubelet_size}"
@@ -227,6 +235,7 @@ class VideoViTEncoder(nn.Module):
         self.norm_eps = norm_eps
         self.uniform_power = uniform_power
         self.rope_theta = float(rope_theta)
+        self.num_register_tokens = num_register_tokens
 
         self.tubelet_embed = nn.Conv3d(
             in_chans,
@@ -245,6 +254,11 @@ class VideoViTEncoder(nn.Module):
             self.register_buffer("pos_embed", pos)
         else:
             self.pos_embed = None
+        self.register_tokens = (
+            nn.Parameter(torch.zeros(1, num_register_tokens, embed_dim))
+            if num_register_tokens > 0
+            else None
+        )
 
         self.blocks = nn.ModuleList(
             [
@@ -256,6 +270,10 @@ class VideoViTEncoder(nn.Module):
         # Keep RNG init order identical to v0.4: learned pos_embed after blocks/norm.
         if pos_embed_type == "learned":
             nn.init.trunc_normal_(self.pos_embed, std=0.02)
+        # Registers draw from the RNG last, so `num_register_tokens=0` keeps the init above
+        # unchanged; std 1e-6 matches DINOv2 with registers.
+        if self.register_tokens is not None:
+            nn.init.normal_(self.register_tokens, std=1e-6)
 
     def forward(
         self,
@@ -267,6 +285,9 @@ class VideoViTEncoder(nn.Module):
         Args:
             video: (B, C, T, H, W) tensor.
             mask_indices: Optional (B, M) indices of visible 3D tubelet tokens to keep.
+
+        Returns:
+            (B, M, D) tokens (`M = N` without `mask_indices`); register tokens are never returned.
         """
         tokens = self.tubelet_embed(video)  # (B, D, T_p, H_p, W_p)
         _, _, t_grid, h_grid, w_grid = tokens.shape
@@ -288,6 +309,19 @@ class VideoViTEncoder(nn.Module):
                 theta=self.rope_theta,
             )
 
+        R = self.num_register_tokens
+        if self.register_tokens is not None:
+            regs = self.register_tokens.expand(x.size(0), -1, -1)  # (B, R, D)
+            x = torch.cat([regs, x], dim=1)  # (B, R + M, D)
+            if rope is not None:
+                # cos = 1, sin = 0 is the identity rotation, so registers get no position.
+                cos, sin = rope  # (1|B, 1, M, rot_dim)
+                pad = (*cos.shape[:2], R, cos.size(-1))
+                rope = (
+                    torch.cat([cos.new_ones(pad), cos], dim=2),
+                    torch.cat([sin.new_zeros(pad), sin], dim=2),
+                )
+
         for blk in self.blocks:
             x = blk(x) if rope is None else blk(x, rope=rope)
-        return self.norm(x)
+        return self.norm(x)[:, R:]

@@ -1024,3 +1024,31 @@ def test_from_pretrained_official_aliases_mocked_download_and_cache(
     # 4. Unknown bare alias raises FileNotFoundError listing built-in aliases.
     with pytest.raises(FileNotFoundError, match="vjepa2-vitl16"):
         from_pretrained("vjepa2-does-not-exist", cache_dir=cache_dir)
+
+
+def test_round_trip_encoders_with_register_tokens(tmp_path: Path):
+    torch.manual_seed(3)
+    model = ViTEncoder(
+        img_size=16, patch_size=8, embed_dim=32, depth=1, heads=4, num_register_tokens=2
+    ).eval()
+    cfg = {"encoder": "vit", "img_size": 16, "patch_size": 8, "embed_dim": 32, "depth": 1, "heads": 4}
+    loaded, bundle = from_pretrained(save_pretrained(model, tmp_path / "vit_reg", cfg), return_config=True)
+    assert bundle["config"]["num_register_tokens"] == 2
+    _assert_state_dicts_equal(model, loaded)
+    x = torch.randn(2, 3, 16, 16)
+    with torch.no_grad():
+        assert torch.equal(model(x, return_tokens="all"), loaded(x, return_tokens="all"))
+
+    video = VideoViTEncoder(
+        num_frames=4, img_size=16, patch_size=8, tubelet_size=2, embed_dim=48, depth=1, heads=4,
+        pos_embed_type="rope", num_register_tokens=3,
+    ).eval()
+    vcfg = {
+        "encoder": "video_vit", "num_frames": 4, "tubelet_size": 2, "img_size": 16,
+        "patch_size": 8, "embed_dim": 48, "depth": 1, "heads": 4,
+    }
+    vloaded = from_pretrained(save_pretrained(video, tmp_path / "video_reg", vcfg))
+    _assert_state_dicts_equal(video, vloaded)
+    clip = torch.randn(1, 3, 4, 16, 16)
+    with torch.no_grad():
+        assert torch.equal(video(clip), vloaded(clip))
