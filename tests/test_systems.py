@@ -1,0 +1,351 @@
+"""Known-answer tests for `cleanjepa.systems` (activation checkpointing, FSDP2, Triton SIGReg)."""
+
+from __future__ import annotations
+
+import copy
+import sys
+import types
+
+import pytest
+import torch
+from torch import nn
+
+from cleanjepa import (
+    ACPredictor,
+    ARPredictor,
+    JEPAWorldModel,
+    SIGReg,
+    TokenPredictor,
+    VideoViTEncoder,
+    ViTEncoder,
+)
+from cleanjepa.models import MaskedPredictor
+from cleanjepa.systems import (
+    HAS_TRITON,
+    apply_activation_checkpointing,
+    apply_fsdp2,
+    count_checkpointed_blocks,
+    fused_sigreg_epps_pulley,
+    remove_activation_checkpointing,
+)
+from cleanjepa.systems import scaling as scaling_mod
+from cleanjepa.systems.kernels import _sigreg_epps_pulley_analytic_backward
+
+
+def _assert_forward_and_grad_parity(
+    ref_model: nn.Module,
+    ckpt_model: nn.Module,
+    forward_fn,
+    *,
+    atol: float = 1e-6,
+    rtol: float = 1e-6,
+) -> None:
+    """Assert bit-tight forward outputs, `state_dict` keys, and every parameter gradient match."""
+    assert list(ref_model.state_dict().keys()) == list(ckpt_model.state_dict().keys())
+
+    ref_model.zero_grad(set_to_none=True)
+    ckpt_model.zero_grad(set_to_none=True)
+
+    ref_out = forward_fn(ref_model)
+    ckpt_out = forward_fn(ckpt_model)
+    assert torch.allclose(ref_out, ckpt_out, atol=atol, rtol=rtol)
+
+    ref_out.square().mean().backward()
+    ckpt_out.square().mean().backward()
+
+    for (name_r, p_r), (name_c, p_c) in zip(
+        ref_model.named_parameters(), ckpt_model.named_parameters(), strict=True
+    ):
+        assert name_r == name_c
+        if p_r.grad is None:
+            assert p_c.grad is None
+        else:
+            assert p_c.grad is not None, f"Missing grad on checkpointed parameter {name_c!r}"
+            assert torch.allclose(p_r.grad, p_c.grad, atol=atol, rtol=rtol), (
+                f"Grad mismatch on {name_c!r}: max diff {(p_r.grad - p_c.grad).abs().max().item()}"
+            )
+
+
+@pytest.mark.parametrize("every_n", [1, 2])
+@pytest.mark.parametrize("use_reentrant", [False, True])
+def test_activation_checkpointing_vit_encoder_parity(every_n: int, use_reentrant: bool):
+    torch.manual_seed(0)
+    ref = ViTEncoder(img_size=16, patch_size=8, embed_dim=24, depth=4, heads=3, dropout=0.0)
+    ckpt = copy.deepcopy(ref)
+    apply_activation_checkpointing(ckpt, every_n=every_n, use_reentrant=use_reentrant)
+
+    expected_count = 4 if every_n == 1 else 2
+    assert count_checkpointed_blocks(ckpt) == expected_count
+
+    x = torch.randn(2, 3, 16, 16, requires_grad=True)
+    _assert_forward_and_grad_parity(ref, ckpt, lambda m: m(x, return_tokens="patches"))
+
+    # Re-applying with a different every_n is idempotent and resets non-selected blocks cleanly.
+    apply_activation_checkpointing(ckpt, every_n=3, use_reentrant=use_reentrant)
+    assert count_checkpointed_blocks(ckpt) == 2  # blocks 0 and 3
+    remove_activation_checkpointing(ckpt)
+    assert count_checkpointed_blocks(ckpt) == 0
+
+
+def test_activation_checkpointing_video_vit_and_masked_predictor_parity():
+    torch.manual_seed(1)
+    ref_vid = VideoViTEncoder(
+        num_frames=4, img_size=16, patch_size=8, tubelet_size=2, embed_dim=24, depth=3, heads=3
+    )
+    ckpt_vid = apply_activation_checkpointing(copy.deepcopy(ref_vid), every_n=1)
+    assert count_checkpointed_blocks(ckpt_vid) == 3
+    video = torch.randn(2, 3, 4, 16, 16)
+    _assert_forward_and_grad_parity(ref_vid, ckpt_vid, lambda m: m(video))
+
+    ref_pred = MaskedPredictor(num_tokens=8, enc_dim=24, pred_dim=16, depth=3, heads=2)
+    ckpt_pred = apply_activation_checkpointing(copy.deepcopy(ref_pred), every_n=1)
+    assert count_checkpointed_blocks(ckpt_pred) == 3
+    ctx = torch.randn(2, 4, 24)
+    ctx_idx = torch.tensor([[0, 1, 2, 3], [4, 5, 6, 7]])
+    tgt_idx = torch.tensor([[4, 5], [0, 1]])
+    _assert_forward_and_grad_parity(ref_pred, ckpt_pred, lambda m: m(ctx, ctx_idx, tgt_idx))
+
+
+def test_activation_checkpointing_ar_token_ac_and_composite_world_model():
+    torch.manual_seed(2)
+    # ARPredictor (uses AdaLNBlock with keyword arg `is_causal=True`).
+    ref_ar = ARPredictor(
+        num_frames=3, embed_dim=24, depth=2, heads=3, dim_head=8, mlp_dim=48, dropout=0.0
+    )
+    ckpt_ar = apply_activation_checkpointing(copy.deepcopy(ref_ar))
+    assert count_checkpointed_blocks(ckpt_ar) == 2
+    seq = torch.randn(2, 3, 24)
+    cond = torch.randn(2, 3, 24)
+    _assert_forward_and_grad_parity(ref_ar, ckpt_ar, lambda m: m(seq, cond))
+
+    # TokenPredictor (both joint and factorized topologies with `attn_mask` and `tokens_per_frame`).
+    for factorized in (False, True):
+        ref_tok = TokenPredictor(
+            num_frames=2,
+            num_tokens=4,
+            embed_dim=24,
+            depth=2,
+            heads=3,
+            dim_head=8,
+            mlp_dim=48,
+            dropout=0.0,
+            factorized=factorized,
+        )
+        ckpt_tok = apply_activation_checkpointing(copy.deepcopy(ref_tok))
+        toks = torch.randn(2, 2, 4, 24)
+        cond_tok = torch.randn(2, 2, 24)
+        _assert_forward_and_grad_parity(
+            ref_tok, ckpt_tok, lambda m, t=toks, c=cond_tok: m(t, c)
+        )
+
+    # ACPredictor (uses ACBlock with tuple `pos` argument).
+    ref_ac = ACPredictor(
+        embed_dim=24, action_dim=2, grid_size=2, pred_dim=24, depth=2, heads=2, mlp_ratio=2.0
+    )
+    ckpt_ac = apply_activation_checkpointing(copy.deepcopy(ref_ac))
+    assert count_checkpointed_blocks(ckpt_ac) == 2
+    z = torch.randn(2, 2, 4, 24)
+    act = torch.randn(2, 2, 2)
+    _assert_forward_and_grad_parity(ref_ac, ckpt_ac, lambda m: m(z, act))
+
+    # Composite JEPAWorldModel wraps BOTH encoder.blocks and predictor.layers in one call.
+    enc = ViTEncoder(img_size=16, patch_size=8, embed_dim=24, depth=2, heads=3)
+    wm = JEPAWorldModel(
+        encoder=enc,
+        action_dim=2,
+        embed_dim=24,
+        history_size=2,
+        predictor_depth=2,
+        predictor_heads=3,
+        predictor_dim_head=8,
+        predictor_mlp_dim=48,
+        projector_hidden_dim=48,
+        dropout=0.0,
+    )
+    apply_activation_checkpointing(wm, every_n=1)
+    assert count_checkpointed_blocks(wm) == 4  # 2 encoder blocks + 2 predictor layers
+
+    with pytest.raises(ValueError, match="every_n"):
+        apply_activation_checkpointing(wm, every_n=0)
+
+
+def test_activation_checkpointing_skips_checkpoint_in_eval_mode(monkeypatch: pytest.MonkeyPatch):
+    model = ViTEncoder(img_size=16, patch_size=8, embed_dim=16, depth=2, heads=2)
+    apply_activation_checkpointing(model)
+
+    calls: list[int] = []
+
+    def fail_if_called(*args, **kwargs):
+        calls.append(1)
+        raise AssertionError("checkpoint should not be invoked during eval()")
+
+    monkeypatch.setattr(scaling_mod, "checkpoint", fail_if_called)
+    model.eval()
+    _ = model(torch.randn(1, 3, 16, 16))
+    assert calls == []
+
+
+def test_apply_fsdp2_version_guard_and_bottom_up_sharding(monkeypatch: pytest.MonkeyPatch):
+    model = ViTEncoder(img_size=16, patch_size=8, embed_dim=16, depth=2, heads=2)
+
+    with pytest.raises(TypeError, match="mp_dtype"):
+        apply_fsdp2(model, mp_dtype="bf16")  # type: ignore[arg-type]
+
+    # Simulate PyTorch < 2.4 where `torch.distributed.fsdp` lacks `fully_shard`.
+    fake_fsdp_mod = types.ModuleType("torch.distributed.fsdp")
+    monkeypatch.setitem(sys.modules, "torch.distributed.fsdp", fake_fsdp_mod)
+    with pytest.raises(RuntimeError, match="PyTorch >= 2.4"):
+        apply_fsdp2(model)
+
+    # Spy on FSDP2 calls to verify bottom-up order (blocks first, then root) and FP32 reduce dtype.
+    shard_calls: list[tuple[nn.Module, dict[str, object]]] = []
+
+    class _FakeMPPolicy:
+        def __init__(self, *, param_dtype: torch.dtype, reduce_dtype: torch.dtype) -> None:
+            self.param_dtype = param_dtype
+            self.reduce_dtype = reduce_dtype
+
+    def fake_fully_shard(mod: nn.Module, **kwargs):
+        shard_calls.append((mod, kwargs))
+        return mod
+
+    monkeypatch.setattr(
+        scaling_mod, "_resolve_fsdp2_apis", lambda: (fake_fully_shard, _FakeMPPolicy)
+    )
+
+    sentinel_mesh = object()
+    returned = apply_fsdp2(
+        model,
+        mp_dtype=torch.bfloat16,
+        reshard_after_forward=False,
+        mesh=sentinel_mesh,
+    )
+    assert returned is model
+    assert [m for m, _ in shard_calls] == [model.blocks[0], model.blocks[1], model]
+    for _, kwargs in shard_calls:
+        assert kwargs["reshard_after_forward"] is False
+        assert kwargs["mesh"] is sentinel_mesh
+        policy = kwargs["mp_policy"]
+        assert isinstance(policy, _FakeMPPolicy)
+        assert policy.param_dtype == torch.bfloat16
+        assert policy.reduce_dtype == torch.float32
+
+
+def test_fused_sigreg_epps_pulley_exact_closed_form_and_analytic_backward():
+    assert isinstance(HAS_TRITON, bool)
+
+    # Hand-derived closed form for N=1, M=1, K=1:
+    #   L(p) = (cos(p*t) - phi)^2 + sin(p*t)^2 = 1 + phi^2 - 2*phi*cos(p*t)
+    #   dL/dp = 2 * phi * t * sin(p*t)
+    p = torch.tensor([[1.37]], dtype=torch.float32, requires_grad=True)
+    t = torch.tensor([1.5], dtype=torch.float32)
+    w = torch.tensor([1.0], dtype=torch.float32)
+    phi = torch.exp(-t.square() / 2.0)
+
+    loss = fused_sigreg_epps_pulley(p, t, w, phi, use_triton=False)
+    expected_loss = 1.0 + phi.square() - 2.0 * phi * torch.cos(p.detach() * t)
+    assert torch.allclose(loss, expected_loss.squeeze(), atol=1e-6, rtol=1e-6)
+
+    (grad_auto,) = torch.autograd.grad(loss, p)
+    expected_grad = 2.0 * phi * t * torch.sin(p.detach() * t)
+    assert torch.allclose(grad_auto, expected_grad, atol=1e-6, rtol=1e-6)
+
+    # Verify the analytical backward formula used by the Triton backward kernel against autograd
+    # on non-power-of-two shapes (N=37, M=73, K=17).
+    torch.manual_seed(11)
+    sigreg = SIGReg(quadrature="trapezoid", knots=17, num_proj=73)
+    proj = torch.randn(37, 73, dtype=torch.float32, requires_grad=True)
+    loss_multi = fused_sigreg_epps_pulley(
+        proj, sigreg.t, sigreg.weights, sigreg.phi, use_triton=False
+    )
+    grad_out = torch.tensor(2.75, dtype=torch.float32)
+    (grad_ref,) = torch.autograd.grad(loss_multi, proj, grad_outputs=grad_out)
+
+    with torch.no_grad():
+        angle = proj.unsqueeze(-1) * sigreg.t
+        diff_cos = angle.cos().mean(dim=0) - sigreg.phi
+        mean_sin = angle.sin().mean(dim=0)
+        grad_analytic = _sigreg_epps_pulley_analytic_backward(
+            proj, diff_cos, mean_sin, sigreg.t, sigreg.weights, grad_out
+        )
+    assert torch.allclose(grad_analytic, grad_ref, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("quadrature", ["trapezoid", "hermite"])
+@pytest.mark.parametrize("shape", [(16, 12), (16, 3, 12), (16, 2, 4, 12)])
+def test_fused_sigreg_matches_sigreg_forward_and_backward(
+    quadrature: str, shape: tuple[int, ...]
+):
+    torch.manual_seed(21)
+    sigreg = SIGReg(quadrature=quadrature, num_proj=64, token_mode="per_position")
+
+    emb_ref = torch.randn(*shape, dtype=torch.float32, requires_grad=True)
+    emb_fused = emb_ref.detach().clone().requires_grad_(True)
+
+    # Run SIGReg with a fixed seed so random projection directions match identically.
+    torch.manual_seed(99)
+    loss_ref = sigreg(emb_ref)
+    loss_ref.backward()
+
+    torch.manual_seed(99)
+    x = emb_fused.float()
+    if x.ndim == 2:
+        x_gbd = x.unsqueeze(0)
+    elif x.ndim == 3:
+        x_gbd = x.transpose(0, 1)
+    else:
+        B, T, N, D = x.shape
+        x_gbd = x.permute(1, 2, 0, 3).reshape(T * N, B, D)
+    proj_dirs = torch.randn(x_gbd.size(-1), sigreg.num_proj, device=x.device, dtype=x.dtype)
+    proj_dirs = proj_dirs / proj_dirs.norm(p=2, dim=0, keepdim=True).clamp_min(1e-12)
+    proj = x_gbd @ proj_dirs
+
+    loss_fused = fused_sigreg_epps_pulley(
+        proj, sigreg.t, sigreg.weights, sigreg.phi, use_triton=True
+    )
+    loss_fused.backward()
+
+    assert torch.allclose(loss_fused, loss_ref, atol=1e-5, rtol=1e-5)
+    assert emb_ref.grad is not None and emb_fused.grad is not None
+    assert torch.allclose(emb_fused.grad, emb_ref.grad, atol=1e-5, rtol=1e-5)
+
+
+def test_fused_sigreg_bf16_autocast_safety_and_validation():
+    sigreg = SIGReg(quadrature="trapezoid", num_proj=32)
+    proj = torch.randn(20, 32, dtype=torch.bfloat16, requires_grad=True)
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        loss = fused_sigreg_epps_pulley(proj, sigreg.t, sigreg.weights, sigreg.phi)
+    assert loss.dtype == torch.float32
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert proj.grad is not None and torch.isfinite(proj.grad).all()
+
+    with pytest.raises(ValueError, match="Expected 2D"):
+        fused_sigreg_epps_pulley(torch.randn(10), sigreg.t, sigreg.weights, sigreg.phi)
+    with pytest.raises(ValueError, match="same non-zero length"):
+        fused_sigreg_epps_pulley(torch.randn(10, 8), sigreg.t[:-1], sigreg.weights, sigreg.phi)
+
+
+@pytest.mark.skipif(
+    not (HAS_TRITON and torch.cuda.is_available()),
+    reason="Triton CUDA kernel equivalence test requires CUDA + triton",
+)
+def test_fused_sigreg_triton_cuda_forward_and_backward_equivalence():
+    torch.manual_seed(33)
+    device = torch.device("cuda")
+    sigreg = SIGReg(quadrature="trapezoid", num_proj=257).to(device)
+    proj_ref = torch.randn(131, 257, device=device, dtype=torch.float32, requires_grad=True)
+    proj_tri = proj_ref.detach().clone().requires_grad_(True)
+
+    loss_ref = fused_sigreg_epps_pulley(
+        proj_ref, sigreg.t, sigreg.weights, sigreg.phi, use_triton=False
+    )
+    loss_tri = fused_sigreg_epps_pulley(
+        proj_tri, sigreg.t, sigreg.weights, sigreg.phi, use_triton=True
+    )
+    assert torch.allclose(loss_tri, loss_ref, atol=1e-5, rtol=1e-5)
+
+    loss_ref.backward()
+    loss_tri.backward()
+    assert proj_ref.grad is not None and proj_tri.grad is not None
+    assert torch.allclose(proj_tri.grad, proj_ref.grad, atol=1e-5, rtol=1e-5)

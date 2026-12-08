@@ -1,0 +1,288 @@
+"""End-to-end and known-answer CPU tests for `pretrain_multimodal.py` and `vljepa_base.yaml`."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+
+import pytest
+import torch
+from helpers import _load_recipe
+
+from cleanjepa.configs import TrainConfig, load_config
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _read_jsonl(path: Path) -> list[dict[str, object]]:
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return [json.loads(line) for line in lines if line.strip()]
+
+
+def _tiny_vljepa_args(
+    save_dir: Path,
+    *extra_tokens: str,
+    **extra_overrides: object,
+) -> list[str]:
+    args = [
+        "--config",
+        str(REPO_ROOT / "configs" / "vljepa_base.yaml"),
+        "--data.source",
+        "synthetic",
+        "--data.batch_size",
+        "8",
+        "--data.num_workers",
+        "0",
+        "--encoder.img_size",
+        "32",
+        "--encoder.patch_size",
+        "8",
+        "--encoder.embed_dim",
+        "32",
+        "--encoder.depth",
+        "1",
+        "--encoder.heads",
+        "4",
+        "--predictor.embed_dim",
+        "32",
+        "--predictor.pred_dim",
+        "32",
+        "--predictor.depth",
+        "1",
+        "--predictor.heads",
+        "4",
+        "--predictor.mlp_dim",
+        "64",
+        "--set",
+        "predictor.extra.latent_dim=32",
+        "--set",
+        "predictor.extra.text_embed_dim=32",
+        "--set",
+        "predictor.extra.text_depth=1",
+        "--set",
+        "predictor.extra.text_heads=4",
+        "--set",
+        "predictor.extra.text_vocab_size=256",
+        "--set",
+        "predictor.extra.text_max_seq_len=16",
+        "--objective.num_proj",
+        "32",
+        "--optim.warmup_epochs",
+        "1",
+        "--system.amp",
+        "none",
+        "--system.device",
+        "cpu",
+        "--system.seed",
+        "0",
+        "--epochs",
+        "2",
+        "--log_every",
+        "1",
+        "--eval_every",
+        "1",
+        "--save_dir",
+        str(save_dir),
+    ]
+    for key, val in extra_overrides.items():
+        args.extend([f"--{key}", str(val)])
+    args.extend(extra_tokens)
+    return args
+
+
+def test_retrieval_r1_known_answers() -> None:
+    mod = _load_recipe("pretrain_multimodal")
+
+    # Orthogonal identity pairs: exact 100.0% recall in both directions.
+    eye = torch.eye(6)
+    assert mod.compute_retrieval_r1(eye, eye) == (100.0, 100.0)
+
+    # Shifted / anti-aligned pairs: 0.0% recall in both directions.
+    shifted = torch.roll(eye, shifts=1, dims=0)
+    assert mod.compute_retrieval_r1(eye, shifted) == (0.0, 0.0)
+
+    # Collapsed constant embeddings must score 0.0% under conservative tie-breaking.
+    collapsed = torch.ones(6, 4)
+    assert mod.compute_retrieval_r1(collapsed, collapsed) == (0.0, 0.0)
+
+    # Half matched, half swapped: exact 50.0% in both directions.
+    perm = torch.tensor([0, 1, 2, 4, 3, 5])
+    r_i2t, r_t2i = mod.compute_retrieval_r1(eye, eye[perm])
+    assert r_i2t == pytest.approx(4 / 6 * 100.0)
+    assert r_t2i == pytest.approx(4 / 6 * 100.0)
+
+
+def test_vljepa_preset_loads_and_validates() -> None:
+    mod = _load_recipe("pretrain_multimodal")
+    cfg = mod.resolve_config(
+        load_config(TrainConfig, REPO_ROOT / "configs" / "vljepa_base.yaml")
+    )
+    assert cfg.encoder.name == "vit"
+    assert cfg.objective.name == "sigreg"
+    assert cfg.optim.optimizer == "muon"
+    assert cfg.optim.schedule == "wsd"
+    assert cfg.predictor.extra["latent_dim"] == 256
+    assert cfg.predictor.extra["text_vocab_size"] == 8192
+    assert cfg.predictor.extra["bidirectional"] is True
+    assert cfg.encoder.extra["grad_checkpointing"] is False
+
+    bad_obj = TrainConfig()
+    bad_obj.objective.name = "dsreg"
+    with pytest.raises(ValueError, match="Unsupported multimodal objective"):
+        mod.resolve_config(bad_obj)
+
+
+def test_pretrain_multimodal_sigreg_muon_wsd_and_keep_last(tmp_path: Path) -> None:
+    mod = _load_recipe("pretrain_multimodal")
+    save_dir = tmp_path / "vljepa_sigreg"
+    mod.main(_tiny_vljepa_args(save_dir, keep_last=1))
+
+    assert not (save_dir / "epoch_01.pt").exists()
+    ckpt = torch.load(save_dir / "epoch_02.pt", map_location="cpu")
+    assert ckpt["format"] == mod.CHECKPOINT_FORMAT
+    assert ckpt["config"]["optim"]["optimizer"] == "muon"
+    assert ckpt["config"]["optim"]["schedule"] == "wsd"
+    assert {"model", "optimizer", "config", "tokenizer", "provenance"} <= set(ckpt)
+    assert "target" not in ckpt
+    assert ckpt["tokenizer"]["type"] == "simple_hash"
+    assert ckpt["tokenizer"]["vocab_size"] == 256
+
+    rows = _read_jsonl(save_dir / "metrics.jsonl")
+    train_rows = [r for r in rows if "loss" in r]
+    val_rows = [r for r in rows if "val_loss" in r]
+    assert len(train_rows) >= 2 and len(val_rows) == 2
+    for row in train_rows:
+        assert math.isfinite(float(row["loss"]))
+        assert math.isfinite(float(row["pred_loss"]))
+        assert math.isfinite(float(row["reg_loss"]))
+        assert float(row["eff_rank"]) > 1.0
+        assert 0.0 <= float(row["i2t_r1"]) <= 100.0
+        assert 0.0 <= float(row["t2i_r1"]) <= 100.0
+    for row in val_rows:
+        assert math.isfinite(float(row["val_loss"]))
+        assert float(row["val_eff_rank"]) > 1.0
+        assert 0.0 <= float(row["val_i2t_r1"]) <= 100.0
+        assert 0.0 <= float(row["val_t2i_r1"]) <= 100.0
+
+
+def test_pretrain_multimodal_ema_adamw_end_to_end(tmp_path: Path) -> None:
+    mod = _load_recipe("pretrain_multimodal")
+    save_dir = tmp_path / "vljepa_ema"
+    mod.main(
+        _tiny_vljepa_args(
+            save_dir,
+            **{
+                "objective.name": "ema",
+                "objective.ema_start": "0.99",
+                "optim.optimizer": "adamw",
+                "optim.schedule": "cosine",
+            },
+        )
+    )
+
+    ckpt = torch.load(save_dir / "epoch_02.pt", map_location="cpu")
+    assert ckpt["format"] == mod.CHECKPOINT_FORMAT
+    assert "model" in ckpt and "target" in ckpt
+    assert any(
+        not torch.equal(ckpt["model"][k], ckpt["target"][k])
+        for k in ckpt["model"]
+        if ckpt["model"][k].is_floating_point()
+    )
+    rows = [r for r in _read_jsonl(save_dir / "metrics.jsonl") if "loss" in r]
+    assert rows and all(0.99 <= float(r["momentum"]) <= 1.0 for r in rows)
+
+
+def test_pretrain_multimodal_activation_checkpointing_parity(tmp_path: Path) -> None:
+    mod = _load_recipe("pretrain_multimodal")
+    plain_dir = tmp_path / "plain"
+    ckpt_dir = tmp_path / "grad_ckpt"
+
+    mod.main(_tiny_vljepa_args(plain_dir, epochs=1))
+    mod.main(
+        _tiny_vljepa_args(
+            ckpt_dir,
+            "--set",
+            "encoder.extra.grad_checkpointing=true",
+            epochs=1,
+        )
+    )
+
+    plain_state = torch.load(plain_dir / "epoch_01.pt", map_location="cpu")["model"]
+    ckpt_state = torch.load(ckpt_dir / "epoch_01.pt", map_location="cpu")["model"]
+    assert plain_state.keys() == ckpt_state.keys()
+    for key in plain_state:
+        assert torch.allclose(plain_state[key], ckpt_state[key], atol=1e-5, rtol=0.0), (
+            f"Activation checkpointing mismatch in {key}"
+        )
+
+
+@pytest.mark.parametrize("mode", ["sigreg_muon", "ema_adamw"])
+def test_pretrain_multimodal_exact_resume(tmp_path: Path, mode: str) -> None:
+    mod = _load_recipe("pretrain_multimodal")
+    full_dir = tmp_path / f"{mode}_full"
+    resumed_dir = tmp_path / f"{mode}_resumed"
+
+    overrides: dict[str, object] = {}
+    if mode == "ema_adamw":
+        overrides = {
+            "objective.name": "ema",
+            "optim.optimizer": "adamw",
+            "optim.schedule": "cosine",
+        }
+
+    mod.main(_tiny_vljepa_args(full_dir, epochs=2, **overrides))
+    mod.main(
+        _tiny_vljepa_args(
+            resumed_dir,
+            epochs=2,
+            resume=str(full_dir / "epoch_01.pt"),
+            **overrides,
+        )
+    )
+
+    full_ckpt = torch.load(full_dir / "epoch_02.pt", map_location="cpu")
+    res_ckpt = torch.load(resumed_dir / "epoch_02.pt", map_location="cpu")
+    assert full_ckpt["global_step"] == res_ckpt["global_step"]
+    parts = ("model", "target") if mode == "ema_adamw" else ("model",)
+    for part in parts:
+        for key in full_ckpt[part]:
+            assert torch.allclose(
+                full_ckpt[part][key], res_ckpt[part][key], atol=1e-6, rtol=0.0
+            ), f"Weight mismatch in {part}.{key}"
+
+    full_e2 = [
+        r for r in _read_jsonl(full_dir / "metrics.jsonl") if r["epoch"] == 2 and "loss" in r
+    ]
+    res_e2 = [
+        r for r in _read_jsonl(resumed_dir / "metrics.jsonl") if r["epoch"] == 2 and "loss" in r
+    ]
+    assert len(full_e2) == len(res_e2) and len(full_e2) > 0
+    for r_f, r_r in zip(full_e2, res_e2, strict=True):
+        assert r_f["step"] == r_r["step"]
+        assert float(r_f["loss"]) == pytest.approx(float(r_r["loss"]), abs=1e-6)
+        assert float(r_f["pred_loss"]) == pytest.approx(float(r_r["pred_loss"]), abs=1e-6)
+
+
+def test_pretrain_multimodal_resume_rejects_mismatch(tmp_path: Path) -> None:
+    mod = _load_recipe("pretrain_multimodal")
+    base_dir = tmp_path / "base"
+    mod.main(_tiny_vljepa_args(base_dir, epochs=1))
+    ckpt_path = base_dir / "epoch_01.pt"
+
+    with pytest.raises(SystemExit, match="mismatch"):
+        mod.main(
+            _tiny_vljepa_args(
+                tmp_path / "bad_lr",
+                epochs=1,
+                resume=str(ckpt_path),
+                **{"optim.lr": "1e-3"},
+            )
+        )
+
+    bad_ckpt = torch.load(ckpt_path, map_location="cpu")
+    bad_ckpt["format"] = "cleanjepa.unknown/v99"
+    bad_path = tmp_path / "bad_fmt.pt"
+    torch.save(bad_ckpt, bad_path)
+    with pytest.raises(SystemExit, match="format mismatch"):
+        mod.main(_tiny_vljepa_args(tmp_path / "bad_fmt_run", epochs=1, resume=str(bad_path)))

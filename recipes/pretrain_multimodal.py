@@ -1,0 +1,810 @@
+"""Unified Multimodal Vision-Language JEPA pretraining recipe (VL-JEPA / LeJEPA / Muon + WSD).
+
+Composes orthogonal CleanJepa primitives (`build_encoder`, `TextTransformerEncoder`,
+`MultimodalJEPA`, `build_multimodal_dataset`, `build_objective`, `build_optimizer`,
+`build_lr_schedule`, `apply_activation_checkpointing`) using typed `TrainConfig` YAML presets and
+dotted CLI overrides (`parse_config_cli`) around a flat, explicit PyTorch training loop:
+
+  1. **Anti-Collapse Multimodal JEPA** (`objective.name=sigreg|rdmreg|vicreg`, default):
+     Predicts target-modality latent embeddings via `CrossModalPredictor` (vision -> text and
+     optionally text -> vision when `predictor.extra.bidirectional=true`) with NO EMA and NO
+     stop-gradient, while preventing collapse in both vision and text latent spaces via `SIGReg`
+     (LeJEPA, Balestriero & LeCun, 2025), `RDMReg` (Rectified LpJEPA, non-negative `relu_out`),
+     or `VICReg` (Bardes et al., 2022).
+
+  2. **EMA Target Multimodal JEPA** (`objective.name=ema`):
+     Predicts layer-normalized embeddings from a momentum-updated `EMAEncoder` copy of
+     `MultimodalJEPA` with smooth-L1 loss and a linear EMA momentum schedule.
+
+Differences from official VL-JEPA (Meta FAIR, 2025):
+  - Trains both a lightweight pure-PyTorch `TextTransformerEncoder` (using `SimpleHashTokenizer`
+    by default, or `HFTokenizerAdapter` when configured) and the vision encoder (`ViTEncoder` or
+    `VideoViTEncoder`) end-to-end instead of relying on a frozen pretrained LLM/Gemma text target.
+  - Supports bidirectional cross-modal latent prediction (`vision -> text` and `text -> vision`)
+    and non-EMA anti-collapse objectives (`SIGReg`, `RDMReg`, `VICReg`) alongside `EMAEncoder`.
+  - Runs a single-device explicit PyTorch loop (CPU/CUDA/MPS) with optional activation
+    checkpointing (`encoder.extra.grad_checkpointing=true`), Muon + WSD, and in-batch held-out
+    retrieval (`val_i2t_r1`, `val_t2i_r1`) logging.
+
+Examples:
+  # VL-JEPA Base (ViT-S/16 + TextTransformer + SIGReg + Muon/WSD) on a JSONL manifest
+  python recipes/pretrain_multimodal.py --config configs/vljepa_base.yaml \\
+      --data.path /path/to/pairs.jsonl
+
+  # Fast CPU smoke run on built-in synthetic paired image-caption data
+  python recipes/pretrain_multimodal.py --config configs/vljepa_base.yaml \\
+      --data.source synthetic --data.batch_size 8 --data.num_workers 0 \\
+      --encoder.img_size 32 --encoder.patch_size 8 --encoder.embed_dim 32 \\
+      --encoder.depth 1 --encoder.heads 4 --predictor.pred_dim 32 --predictor.depth 1 \\
+      --predictor.heads 4 --predictor.mlp_dim 64 \\
+      --set predictor.extra.latent_dim=32 --set predictor.extra.text_embed_dim=32 \\
+      --set predictor.extra.text_depth=1 --set predictor.extra.text_heads=4 \\
+      --set predictor.extra.text_vocab_size=256 --set predictor.extra.text_max_seq_len=16 \\
+      --objective.num_proj 32 --system.amp none --epochs 2 --save_dir runs/smoke_vljepa
+"""
+
+from __future__ import annotations
+
+import hashlib
+import time
+from collections.abc import Callable, Sequence
+from contextlib import ExitStack
+from pathlib import Path
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+from torch.utils.data import DataLoader, Dataset, IterableDataset, RandomSampler, Subset
+
+from cleanjepa import (
+    EMAEncoder,
+    build_encoder,
+    build_objective,
+    enable_fast_math,
+    eval_mode,
+    file_fingerprint,
+    gpu_normalize_pixels,
+    import_encoder_modules,
+    latent_diagnostics,
+    maybe_compile,
+    pick_device,
+    run_metadata,
+    synchronize,
+)
+from cleanjepa.configs import (
+    OptimConfig,
+    TrainConfig,
+    config_mismatches,
+    parse_config_cli,
+    save_config,
+    to_dict,
+)
+from cleanjepa.data.multimodal import SimpleHashTokenizer, build_multimodal_dataset
+from cleanjepa.models.multimodal import MultimodalJEPA, TextTransformerEncoder
+from cleanjepa.optim import (
+    apply_lr_wd,
+    build_lr_schedule,
+    build_optimizer,
+    cosine_weight_decay,
+    linear_ema_momentum,
+)
+from cleanjepa.systems import apply_activation_checkpointing
+from cleanjepa.training import (
+    append_jsonl,
+    prepare_save_dir,
+    prune_epoch_checkpoints,
+    resolve_amp,
+    seed_epoch,
+)
+
+CHECKPOINT_FORMAT = "cleanjepa.pretrain_multimodal/v1"
+
+# Dotted config keys that do not change experiment semantics across resume.
+RESUME_FREE_KEYS = {
+    "resume",
+    "save_dir",
+    "log_every",
+    "eval_every",
+    "keep_last",
+    "data.path",
+    "data.num_workers",
+    "system.compile",
+    "system.device",
+    "encoder.extra.grad_checkpointing",
+    "encoder.extra.grad_checkpointing_every_n",
+}
+
+# Additional config keys allowed to change on WSD stage-1 -> stage-2 cooldown resume.
+WSD_COOLDOWN_FREE_KEYS = {
+    "epochs",
+    "optim.min_lr",
+    "objective.extra.wsd_cooldown",
+    "objective.extra.wsd_decay_frac",
+    "objective.extra.wsd_decay_type",
+}
+
+MAX_VAL_BATCHES = 20
+
+
+def resolve_config(cfg: TrainConfig) -> TrainConfig:
+    """Validate and resolve derived multimodal architecture, tokenizer, and WSD defaults."""
+    if cfg.epochs < 1:
+        raise ValueError(f"epochs must be >= 1, got {cfg.epochs}")
+    if cfg.data.batch_size < 1:
+        raise ValueError(f"data.batch_size must be >= 1, got {cfg.data.batch_size}")
+    if cfg.optim.lr <= 0:
+        raise ValueError(f"optim.lr must be > 0, got {cfg.optim.lr}")
+    if cfg.optim.optimizer not in ("adamw", "muon"):
+        raise ValueError(
+            f"Unsupported optimizer {cfg.optim.optimizer!r}; expected 'adamw' or 'muon'."
+        )
+    if cfg.optim.schedule not in ("cosine", "wsd", "constant"):
+        raise ValueError(
+            f"Unsupported schedule {cfg.optim.schedule!r}; expected 'cosine', 'wsd', or 'constant'."
+        )
+    if cfg.objective.name not in ("sigreg", "rdmreg", "vicreg", "ema"):
+        raise ValueError(
+            f"Unsupported multimodal objective {cfg.objective.name!r}; "
+            "expected 'sigreg', 'rdmreg', 'vicreg', or 'ema'."
+        )
+    if cfg.optim.schedule == "wsd":
+        decay_frac = float(cfg.objective.extra.get("wsd_decay_frac", 0.2))
+        if not 0.0 <= decay_frac <= 1.0:
+            raise ValueError(f"objective.extra.wsd_decay_frac must be in [0, 1], got {decay_frac}")
+        decay_type = str(cfg.objective.extra.get("wsd_decay_type", "cosine"))
+        if decay_type not in ("cosine", "linear", "sqrt"):
+            raise ValueError(
+                f"Unsupported wsd_decay_type {decay_type!r}; use 'cosine', 'linear', or 'sqrt'."
+            )
+        if bool(cfg.objective.extra.get("wsd_cooldown", False)) and cfg.resume is None:
+            raise ValueError("objective.extra.wsd_cooldown=true requires --resume <checkpoint>.")
+    elif bool(cfg.objective.extra.get("wsd_cooldown", False)):
+        raise ValueError("objective.extra.wsd_cooldown=true requires optim.schedule='wsd'.")
+
+    cfg.encoder.extra.setdefault("grad_checkpointing", False)
+    cfg.encoder.extra.setdefault("grad_checkpointing_every_n", 1)
+    cfg.predictor.embed_dim = cfg.encoder.embed_dim
+
+    p_extra = cfg.predictor.extra
+    p_extra["latent_dim"] = int(p_extra.get("latent_dim", cfg.predictor.pred_dim or 256))
+    p_extra["text_vocab_size"] = int(p_extra.get("text_vocab_size", 8192))
+    p_extra["text_max_seq_len"] = int(p_extra.get("text_max_seq_len", 32))
+    p_extra["text_embed_dim"] = int(p_extra.get("text_embed_dim", p_extra["latent_dim"]))
+    p_extra["text_depth"] = int(p_extra.get("text_depth", 4))
+    p_extra["text_heads"] = int(p_extra.get("text_heads", 4))
+    p_extra["text_pad_token_id"] = int(p_extra.get("text_pad_token_id", 0))
+    p_extra["bidirectional"] = bool(p_extra.get("bidirectional", True))
+    p_extra["norm_eps"] = float(p_extra.get("norm_eps", 1e-6))
+
+    if p_extra["text_embed_dim"] % p_extra["text_heads"] != 0:
+        raise ValueError(
+            f"text_embed_dim ({p_extra['text_embed_dim']}) must be divisible by "
+            f"text_heads ({p_extra['text_heads']})."
+        )
+    if cfg.predictor.pred_dim % cfg.predictor.heads != 0:
+        raise ValueError(
+            f"predictor.pred_dim ({cfg.predictor.pred_dim}) must be divisible by "
+            f"predictor.heads ({cfg.predictor.heads})."
+        )
+    return cfg
+
+
+def build_multimodal_model(cfg: TrainConfig) -> MultimodalJEPA:
+    """Build `MultimodalJEPA` (vision + text encoders and cross-modal predictors) from `cfg`."""
+    vision_encoder = build_encoder(cfg.encoder)
+    p_extra = cfg.predictor.extra
+    text_encoder = TextTransformerEncoder(
+        vocab_size=int(p_extra["text_vocab_size"]),
+        max_seq_len=int(p_extra["text_max_seq_len"]),
+        embed_dim=int(p_extra["text_embed_dim"]),
+        depth=int(p_extra["text_depth"]),
+        heads=int(p_extra["text_heads"]),
+        norm_eps=float(p_extra["norm_eps"]),
+        pad_token_id=int(p_extra["text_pad_token_id"]),
+    )
+    return MultimodalJEPA(
+        vision_encoder=vision_encoder,
+        text_encoder=text_encoder,
+        latent_dim=int(p_extra["latent_dim"]),
+        pred_dim=cfg.predictor.pred_dim,
+        pred_depth=cfg.predictor.depth,
+        pred_heads=cfg.predictor.heads,
+        projector_hidden=cfg.predictor.mlp_dim,
+        relu_out=(cfg.objective.name == "rdmreg"),
+        norm_eps=float(p_extra["norm_eps"]),
+    )
+
+
+def compute_wd(step: int, total_steps: int, optim: OptimConfig) -> float:
+    """Compute cosine-scheduled weight decay from `weight_decay` to `weight_decay_end`."""
+    return cosine_weight_decay(step, total_steps, optim.weight_decay, optim.weight_decay_end)
+
+
+def make_lr_schedule(
+    cfg: TrainConfig,
+    total_steps: int,
+    steps_per_epoch: int,
+    *,
+    cooldown_start_step: int | None = None,
+) -> Callable[[int], float]:
+    """Build the step-level LR schedule, including WSD stage-2 cooldown when active."""
+    if cfg.optim.schedule != "wsd":
+        return build_lr_schedule(cfg.optim, total_steps, steps_per_epoch=steps_per_epoch)
+    decay_type = str(cfg.objective.extra.get("wsd_decay_type", "cosine"))
+    if cooldown_start_step is not None:
+        warmup_steps = max(0, cfg.optim.warmup_epochs * steps_per_epoch)
+        stable_steps = max(0, cooldown_start_step - warmup_steps)
+        decay_steps = max(1, total_steps - cooldown_start_step)
+        return build_lr_schedule(
+            cfg.optim,
+            total_steps,
+            steps_per_epoch=steps_per_epoch,
+            warmup_steps=warmup_steps,
+            stable_steps=stable_steps,
+            decay_steps=decay_steps,
+            decay_type=decay_type,
+        )
+    decay_frac = float(cfg.objective.extra.get("wsd_decay_frac", 0.2))
+    return build_lr_schedule(
+        cfg.optim,
+        total_steps,
+        steps_per_epoch=steps_per_epoch,
+        decay_frac=decay_frac,
+        decay_type=decay_type,
+    )
+
+
+def compute_dataset_fingerprint(cfg: TrainConfig, dataset: Dataset[Any]) -> dict[str, object]:
+    """Build a lightweight, deterministic fingerprint for provenance tracking."""
+    num_samples = len(dataset) if not isinstance(dataset, IterableDataset) else None
+    if cfg.data.path:
+        path = Path(cfg.data.path)
+        if path.is_file():
+            return {**file_fingerprint(path), "num_samples": num_samples}
+        if path.is_dir():
+            entries = sorted(p for p in path.rglob("*") if p.is_file())
+            digest = hashlib.sha256(str(len(entries)).encode())
+            for entry in entries[:4096]:
+                rel = entry.relative_to(path).as_posix()
+                digest.update(f"{rel}:{entry.stat().st_size}\n".encode())
+            return {
+                "dir_files": len(entries),
+                "dir_sha256": digest.hexdigest(),
+                "num_samples": num_samples,
+            }
+    return {
+        "source": cfg.data.source,
+        "split": cfg.data.split,
+        "num_samples": num_samples,
+    }
+
+
+def make_datasets(
+    cfg: TrainConfig,
+    tokenizer: SimpleHashTokenizer,
+) -> tuple[Dataset[Any], Dataset[Any] | None]:
+    """Build training and optional held-out validation multimodal datasets."""
+    p_extra = cfg.predictor.extra
+    ds_kwargs: dict[str, object] = {
+        "img_size": cfg.encoder.img_size,
+        "tokenizer": tokenizer,
+        "vocab_size": int(p_extra["text_vocab_size"]),
+        "max_length": int(p_extra["text_max_seq_len"]),
+    }
+    train_ds = build_multimodal_dataset(cfg.data, **ds_kwargs)
+    if cfg.eval_every <= 0 or isinstance(train_ds, IterableDataset):
+        return train_ds, None
+
+    total = len(train_ds)
+    if total >= cfg.data.batch_size + 2:
+        val_count = min(max(2, int(total * 0.1)), total - cfg.data.batch_size)
+        perm = torch.randperm(total, generator=torch.Generator().manual_seed(0)).tolist()
+        val_indices = perm[:val_count]
+        train_indices = perm[val_count:]
+        return Subset(train_ds, train_indices), Subset(train_ds, val_indices)
+    return train_ds, None
+
+
+def call_regularizer(reg_fn: nn.Module, emb: torch.Tensor) -> tuple[torch.Tensor, dict[str, float]]:
+    """Invoke a regularizer returning either a scalar Tensor or `(loss, stats_dict)`."""
+    out = reg_fn(emb)
+    if isinstance(out, tuple):
+        loss, raw_stats = out
+        stats = {k: float(v.detach().item()) for k, v in raw_stats.items()}
+        return loss, stats
+    return out, {}
+
+
+@torch.no_grad()
+def compute_retrieval_r1(vis_feats: torch.Tensor, txt_feats: torch.Tensor) -> tuple[float, float]:
+    """Compute exact tie-safe image-to-text and text-to-image Recall@1 (%) in FP32.
+
+    Args:
+        vis_feats: `(N, D)` visual (or vision-predicted text) embeddings.
+        txt_feats: `(N, D)` paired text embeddings.
+
+    Returns:
+        `(i2t_r1, t2i_r1)` percentages in `[0.0, 100.0]`.
+    """
+    v = F.normalize(vis_feats.detach().float(), dim=-1, eps=1e-8)
+    t = F.normalize(txt_feats.detach().float(), dim=-1, eps=1e-8)
+    sim = v @ t.T  # (N, N)
+    diag = sim.diagonal()
+    # Conservative tie-breaking: count every entry >= diag excluding self so collapsed constant
+    # embeddings score 0% rather than 100% Recall@1.
+    i2t_ranks = (sim >= diag.unsqueeze(1)).sum(dim=1) - 1
+    t2i_ranks = (sim >= diag.unsqueeze(0)).sum(dim=0) - 1
+    i2t_r1 = float((i2t_ranks == 0).float().mean().item() * 100.0)
+    t2i_r1 = float((t2i_ranks == 0).float().mean().item() * 100.0)
+    return i2t_r1, t2i_r1
+
+
+def multimodal_forward_loss(
+    pixels: torch.Tensor,
+    input_ids: torch.Tensor,
+    attention_mask: torch.Tensor,
+    model_run: nn.Module,
+    ema: EMAEncoder | None,
+    objective: nn.Module,
+    bidirectional: bool,
+    device: torch.device,
+    amp_dtype: torch.dtype,
+    use_amp: bool,
+    reg_weight: float,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    dict[str, float],
+]:
+    """Run one multimodal JEPA forward step (anti-collapse or EMA target).
+
+    Returns:
+        `(loss, pred_loss, reg_loss, cos_sim, vis_align, txt_align, extra_stats)` where
+        `vis_align` (`pred_txt`) and `txt_align` (`z_txt` / EMA `tgt_txt`) have shape `(B, D)`.
+    """
+    extra_stats: dict[str, float] = {}
+    if ema is not None:
+        with (
+            torch.no_grad(),
+            torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp),
+        ):
+            tgt_txt_raw = ema.target.encode_text(input_ids, attention_mask)
+            tgt_txt = F.layer_norm(tgt_txt_raw.float(), (tgt_txt_raw.size(-1),))
+            tgt_vis = None
+            if bidirectional:
+                tgt_vis_raw = ema.target.encode_vision(pixels)
+                tgt_vis = F.layer_norm(tgt_vis_raw.float(), (tgt_vis_raw.size(-1),))
+        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+            out = model_run(pixels, input_ids, attention_mask)
+            pred_txt = out["pred_txt"]
+            v2t_loss = F.smooth_l1_loss(pred_txt.float(), tgt_txt)
+            if bidirectional and tgt_vis is not None:
+                t2v_loss = F.smooth_l1_loss(out["pred_vis"].float(), tgt_vis)
+                pred_loss = 0.5 * (v2t_loss + t2v_loss)
+            else:
+                pred_loss = v2t_loss
+        reg_loss = torch.zeros((), device=device, dtype=torch.float32)
+        loss = pred_loss
+        vis_align = pred_txt.detach().float()
+        txt_align = tgt_txt.detach().float()
+    else:
+        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+            out = model_run(pixels, input_ids, attention_mask)
+            z_vis = out["z_vis"]
+            z_txt = out["z_txt"]
+            pred_txt = out["pred_txt"]
+            pred_vis = out["pred_vis"]
+
+            v2t_loss = (pred_txt.float() - z_txt.float()).square().mean()
+            if bidirectional:
+                t2v_loss = (pred_vis.float() - z_vis.float()).square().mean()
+                pred_loss = 0.5 * (v2t_loss + t2v_loss)
+            else:
+                pred_loss = v2t_loss
+
+            # Regularize both vision and text latent distributions independently across batch B.
+            joint_emb = torch.stack([z_vis, z_txt], dim=1)  # (B, 2, D)
+            reg_loss, extra_stats = call_regularizer(objective, joint_emb)
+            loss = pred_loss + reg_weight * reg_loss
+        vis_align = pred_txt.detach().float()
+        txt_align = z_txt.detach().float()
+
+    cos_sim = F.cosine_similarity(vis_align, txt_align, dim=-1).mean()
+    return loss, pred_loss, reg_loss, cos_sim, vis_align, txt_align, extra_stats
+
+
+@torch.no_grad()
+def validate(
+    cfg: TrainConfig,
+    val_loader: DataLoader[Any],
+    model: MultimodalJEPA,
+    ema: EMAEncoder | None,
+    objective: nn.Module,
+    device: torch.device,
+    amp_dtype: torch.dtype,
+    use_amp: bool,
+) -> dict[str, float]:
+    """Evaluate held-out validation loss, latent health, and retrieval R@1 without mutating RNG."""
+    cpu_rng_state = torch.get_rng_state()
+    cuda_rng_state = torch.cuda.get_rng_state(device) if device.type == "cuda" else None
+    torch.manual_seed(0)
+
+    bidirectional = bool(cfg.predictor.extra.get("bidirectional", True))
+    modules_to_eval = [m for m in (model, ema) if m is not None]
+    total_samples = 0
+    sum_loss = 0.0
+    sum_pred = 0.0
+    sum_reg = 0.0
+    sum_cos = 0.0
+    vis_all: list[torch.Tensor] = []
+    txt_all: list[torch.Tensor] = []
+
+    try:
+        with ExitStack() as stack:
+            for mod in modules_to_eval:
+                stack.enter_context(eval_mode(mod))
+            for batch_idx, batch in enumerate(val_loader):
+                if batch_idx >= MAX_VAL_BATCHES:
+                    break
+                images, input_ids, attention_mask, _ = batch
+                non_blocking = device.type == "cuda"
+                px = gpu_normalize_pixels(
+                    images.to(device, non_blocking=non_blocking),
+                    img_size=cfg.encoder.img_size,
+                )
+                input_ids = input_ids.to(device, non_blocking=non_blocking)
+                attention_mask = attention_mask.to(device, non_blocking=non_blocking)
+                bsz = px.size(0)
+                loss, pred_loss, reg_loss, cos_sim, vis_align, txt_align, _ = (
+                    multimodal_forward_loss(
+                        pixels=px,
+                        input_ids=input_ids,
+                        attention_mask=attention_mask,
+                        model_run=model,
+                        ema=ema,
+                        objective=objective,
+                        bidirectional=bidirectional,
+                        device=device,
+                        amp_dtype=amp_dtype,
+                        use_amp=use_amp,
+                        reg_weight=cfg.objective.weight,
+                    )
+                )
+                total_samples += bsz
+                sum_loss += float(loss.item()) * bsz
+                sum_pred += float(pred_loss.item()) * bsz
+                sum_reg += float(reg_loss.item()) * bsz
+                sum_cos += float(cos_sim.item()) * bsz
+                vis_all.append(vis_align.cpu())
+                txt_all.append(txt_align.cpu())
+    finally:
+        torch.set_rng_state(cpu_rng_state)
+        if cuda_rng_state is not None:
+            torch.cuda.set_rng_state(cuda_rng_state, device)
+
+    if total_samples == 0:
+        return {}
+    all_vis = torch.cat(vis_all, dim=0)
+    all_txt = torch.cat(txt_all, dim=0)
+    diag = latent_diagnostics(all_vis)
+    i2t_r1, t2i_r1 = compute_retrieval_r1(all_vis, all_txt)
+    return {
+        "val_loss": sum_loss / total_samples,
+        "val_pred_loss": sum_pred / total_samples,
+        "val_reg_loss": sum_reg / total_samples,
+        "val_cos_sim": sum_cos / total_samples,
+        "val_eff_rank": float(diag["eff_rank"].item()),
+        "val_emb_std": float(diag["emb_std"].item()),
+        "val_i2t_r1": i2t_r1,
+        "val_t2i_r1": t2i_r1,
+    }
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    """Entry point for unified Multimodal Vision-Language JEPA pretraining."""
+    cfg = resolve_config(parse_config_cli(TrainConfig, argv))
+
+    if cfg.encoder.modules:
+        import_encoder_modules(cfg.encoder.modules)
+
+    torch.manual_seed(cfg.system.seed)
+    enable_fast_math()
+    device = pick_device(cfg.system.device)
+    use_amp, amp_dtype, use_scaler = resolve_amp(cfg.system.amp, device)
+
+    p_extra = cfg.predictor.extra
+    tokenizer = SimpleHashTokenizer(
+        vocab_size=int(p_extra["text_vocab_size"]),
+        max_length=int(p_extra["text_max_seq_len"]),
+        pad_token_id=int(p_extra["text_pad_token_id"]),
+    )
+    tokenizer_meta = {
+        "type": "simple_hash",
+        "vocab_size": tokenizer.vocab_size,
+        "max_length": tokenizer.max_length,
+        "pad_token_id": tokenizer.pad_token_id,
+    }
+
+    train_ds, val_ds = make_datasets(cfg, tokenizer)
+    is_iterable = isinstance(train_ds, IterableDataset)
+    shuffle_rng = torch.Generator()
+    pin_memory = device.type == "cuda"
+    if is_iterable:
+        train_loader: DataLoader[Any] = DataLoader(
+            train_ds,
+            batch_size=cfg.data.batch_size,
+            drop_last=True,
+            num_workers=cfg.data.num_workers,
+            pin_memory=pin_memory,
+        )
+        steps_per_epoch = int(cfg.objective.extra.get("steps_per_epoch", 1000))
+    else:
+        train_loader = DataLoader(
+            train_ds,
+            batch_size=cfg.data.batch_size,
+            sampler=RandomSampler(train_ds, generator=shuffle_rng),
+            drop_last=True,
+            num_workers=cfg.data.num_workers,
+            pin_memory=pin_memory,
+            generator=torch.Generator(),
+        )
+        steps_per_epoch = len(train_loader)
+        if steps_per_epoch == 0:
+            raise SystemExit(
+                f"data.batch_size={cfg.data.batch_size} is larger than the training dataset "
+                f"({len(train_ds)} samples)."
+            )
+
+    val_loader: DataLoader[Any] | None = None
+    if val_ds is not None:
+        val_loader = DataLoader(
+            val_ds,
+            batch_size=min(cfg.data.batch_size, len(val_ds)),
+            shuffle=False,
+            drop_last=False,
+            num_workers=cfg.data.num_workers,
+            pin_memory=pin_memory,
+        )
+
+    model = build_multimodal_model(cfg).to(device)
+    objective = build_objective(cfg.objective, online_encoder=model).to(device)
+    ema: EMAEncoder | None = objective if isinstance(objective, EMAEncoder) else None
+
+    optimizer = build_optimizer(model, cfg.optim, device=device)
+    trainable_params = [p for group in optimizer.param_groups for p in group["params"]]
+    scaler = torch.amp.GradScaler("cuda") if use_scaler else None
+    total_steps = cfg.epochs * steps_per_epoch
+
+    start_epoch = 1
+    global_step = 0
+    wsd_cooldown_start_step: int | None = None
+    is_wsd_cooldown = bool(cfg.objective.extra.get("wsd_cooldown", False))
+    if cfg.resume is not None:
+        ckpt = torch.load(cfg.resume, map_location=device)
+        if ckpt.get("format") != CHECKPOINT_FORMAT:
+            raise SystemExit(
+                f"--resume checkpoint format mismatch ({ckpt.get('format')!r} vs "
+                f"{CHECKPOINT_FORMAT!r})."
+            )
+        ignore_keys = (
+            RESUME_FREE_KEYS | WSD_COOLDOWN_FREE_KEYS if is_wsd_cooldown else RESUME_FREE_KEYS
+        )
+        mismatches = config_mismatches(ckpt["config"], cfg, ignore=ignore_keys)
+        if mismatches:
+            details = ", ".join(f"{k}: {old!r} -> {new!r}" for k, (old, new) in mismatches.items())
+            raise SystemExit(
+                f"--resume config mismatch ({details}); start a new run to change settings."
+            )
+        if is_wsd_cooldown and int(ckpt["epoch"]) >= cfg.epochs:
+            raise SystemExit(
+                f"WSD cooldown requires epochs ({cfg.epochs}) > checkpoint epoch "
+                f"({ckpt['epoch']})."
+            )
+        model.load_state_dict(ckpt["model"])
+        if ema is not None and "target" in ckpt:
+            ema.target.load_state_dict(ckpt["target"])
+        optimizer.load_state_dict(ckpt["optimizer"])
+        if scaler is not None and "scaler" in ckpt:
+            scaler.load_state_dict(ckpt["scaler"])
+        start_epoch = int(ckpt["epoch"]) + 1
+        global_step = int(ckpt["global_step"])
+        if is_wsd_cooldown:
+            wsd_cooldown_start_step = int(ckpt.get("wsd_cooldown_start_step", global_step))
+
+    lr_schedule = make_lr_schedule(
+        cfg,
+        total_steps,
+        steps_per_epoch,
+        cooldown_start_step=wsd_cooldown_start_step,
+    )
+
+    save_dir = Path(cfg.save_dir) if cfg.save_dir else None
+    if save_dir is not None:
+        save_dir.mkdir(parents=True, exist_ok=True)
+        prepare_save_dir(save_dir, cfg.resume, global_step)
+        save_config(cfg, save_dir / "config.json")
+
+    if bool(cfg.encoder.extra.get("grad_checkpointing", False)):
+        every_n = int(cfg.encoder.extra.get("grad_checkpointing_every_n", 1))
+        apply_activation_checkpointing(model, every_n=every_n, use_reentrant=False)
+
+    # Compile AFTER loading resume state so checkpoints never store `_orig_mod.` keys.
+    compile_mode = "default" if cfg.system.compile else "none"
+    model_run = maybe_compile(model, compile_mode)
+
+    provenance: dict[str, object] = {
+        **run_metadata(device),
+        "data_source": cfg.data.source,
+        "data_path": cfg.data.path,
+        "dataset_fingerprint": compute_dataset_fingerprint(cfg, train_ds),
+    }
+    bidirectional = bool(p_extra["bidirectional"])
+
+    for epoch in range(start_epoch, cfg.epochs + 1):
+        seed_epoch(cfg.system.seed, epoch, shuffle_rng)
+        model.train()
+
+        step_in_epoch = 0
+        t_window = time.perf_counter()
+        samples_window = 0
+
+        for batch in train_loader:
+            if is_iterable and step_in_epoch >= steps_per_epoch:
+                break
+            images, input_ids, attention_mask, _ = batch
+            px = gpu_normalize_pixels(
+                images.to(device, non_blocking=pin_memory),
+                img_size=cfg.encoder.img_size,
+            )
+            input_ids = input_ids.to(device, non_blocking=pin_memory)
+            attention_mask = attention_mask.to(device, non_blocking=pin_memory)
+
+            lr = lr_schedule(global_step)
+            wd = compute_wd(global_step, total_steps, cfg.optim)
+            apply_lr_wd(optimizer, lr, wd)
+
+            loss, pred_loss, reg_loss, cos_sim, vis_align, txt_align, extra_stats = (
+                multimodal_forward_loss(
+                    pixels=px,
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    model_run=model_run,
+                    ema=ema,
+                    objective=objective,
+                    bidirectional=bidirectional,
+                    device=device,
+                    amp_dtype=amp_dtype,
+                    use_amp=use_amp,
+                    reg_weight=cfg.objective.weight,
+                )
+            )
+
+            optimizer.zero_grad(set_to_none=True)
+            if scaler is not None and scaler.is_enabled():
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                max_norm = cfg.optim.grad_clip if cfg.optim.grad_clip > 0 else float("inf")
+                grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable_params, max_norm).item())
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                loss.backward()
+                max_norm = cfg.optim.grad_clip if cfg.optim.grad_clip > 0 else float("inf")
+                grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable_params, max_norm).item())
+                optimizer.step()
+
+            momentum: float | None = None
+            if ema is not None:
+                momentum = linear_ema_momentum(
+                    global_step,
+                    total_steps,
+                    start=cfg.objective.ema_start,
+                    end=cfg.objective.ema_end,
+                )
+                ema.update(model, momentum=momentum)
+
+            global_step += 1
+            step_in_epoch += 1
+            samples_window += px.size(0)
+
+            should_log = (
+                (cfg.log_every > 0 and global_step % cfg.log_every == 0)
+                or step_in_epoch == steps_per_epoch
+            )
+            if should_log:
+                synchronize(device)
+                elapsed = max(time.perf_counter() - t_window, 1e-6)
+                pairs_per_s = samples_window / elapsed
+                diag = latent_diagnostics(vis_align)
+                batch_i2t_r1, batch_t2i_r1 = compute_retrieval_r1(vis_align, txt_align)
+                record: dict[str, object] = {
+                    "epoch": epoch,
+                    "step": global_step,
+                    "loss": float(loss.item()),
+                    "pred_loss": float(pred_loss.item()),
+                    "reg_loss": float(reg_loss.item()),
+                    "cos_sim": float(cos_sim.item()),
+                    "grad_norm": grad_norm,
+                    "eff_rank": float(diag["eff_rank"].item()),
+                    "emb_std": float(diag["emb_std"].item()),
+                    "emb_min_std": float(diag["emb_min_std"].item()),
+                    "i2t_r1": batch_i2t_r1,
+                    "t2i_r1": batch_t2i_r1,
+                    "lr": lr,
+                    "wd": wd,
+                    "pairs_per_s": round(pairs_per_s, 1),
+                    **extra_stats,
+                }
+                if momentum is not None:
+                    record["momentum"] = momentum
+                extra_msg = (
+                    f"momentum={momentum:.5f}"
+                    if momentum is not None
+                    else f"reg={record['reg_loss']:.4f}"
+                )
+                print(
+                    f"epoch {epoch:02d}/{cfg.epochs} step {global_step:05d} | "
+                    f"loss={record['loss']:.4f} pred={record['pred_loss']:.4f} {extra_msg} "
+                    f"cos={record['cos_sim']:.3f} i2t@1={batch_i2t_r1:.1f}% "
+                    f"t2i@1={batch_t2i_r1:.1f}% grad={grad_norm:.2f} "
+                    f"eff_rank={record['eff_rank']:.2f} lr={lr:.2e} {pairs_per_s:.1f} pairs/s"
+                )
+                if save_dir is not None:
+                    append_jsonl(save_dir / "metrics.jsonl", record)
+                t_window = time.perf_counter()
+                samples_window = 0
+
+        if val_loader is not None and cfg.eval_every > 0 and epoch % cfg.eval_every == 0:
+            val_metrics = validate(
+                cfg=cfg,
+                val_loader=val_loader,
+                model=model,
+                ema=ema,
+                objective=objective,
+                device=device,
+                amp_dtype=amp_dtype,
+                use_amp=use_amp,
+            )
+            if val_metrics:
+                print(
+                    f"epoch {epoch:02d}/{cfg.epochs} val | "
+                    f"val_loss={val_metrics['val_loss']:.4f} "
+                    f"val_cos={val_metrics['val_cos_sim']:.3f} "
+                    f"val_i2t_r1={val_metrics['val_i2t_r1']:.1f}% "
+                    f"val_t2i_r1={val_metrics['val_t2i_r1']:.1f}% "
+                    f"val_eff_rank={val_metrics['val_eff_rank']:.2f}"
+                )
+                if save_dir is not None:
+                    append_jsonl(
+                        save_dir / "metrics.jsonl",
+                        {"epoch": epoch, "step": global_step, **val_metrics},
+                    )
+
+        if save_dir is not None:
+            payload: dict[str, object] = {
+                "format": CHECKPOINT_FORMAT,
+                "config": to_dict(cfg),
+                "model": model.state_dict(),
+                "tokenizer": tokenizer_meta,
+                "optimizer": optimizer.state_dict(),
+                "epoch": epoch,
+                "global_step": global_step,
+                "provenance": provenance,
+            }
+            if ema is not None:
+                payload["target"] = ema.target.state_dict()
+            if scaler is not None and scaler.is_enabled():
+                payload["scaler"] = scaler.state_dict()
+            if wsd_cooldown_start_step is not None:
+                payload["wsd_cooldown_start_step"] = wsd_cooldown_start_step
+            torch.save(payload, save_dir / f"epoch_{epoch:02d}.pt")
+            prune_epoch_checkpoints(save_dir, cfg.keep_last)
+
+
+if __name__ == "__main__":
+    main()

@@ -52,6 +52,14 @@ from cleanjepa.data import (
     resolve_data,
     split_episodes,
 )
+from cleanjepa.data.multimodal import (
+    HFMultimodalDataset,
+    HFTokenizerAdapter,
+    MultimodalPairDataset,
+    SimpleHashTokenizer,
+    SyntheticMultimodalDataset,
+    build_multimodal_dataset,
+)
 
 # Disentanglement
 from cleanjepa.disentangle import (
@@ -119,6 +127,11 @@ from cleanjepa.models import (
     register_encoder,
     register_predictor,
 )
+from cleanjepa.models.multimodal import (
+    CrossModalPredictor,
+    MultimodalJEPA,
+    TextTransformerEncoder,
+)
 
 # Optimizers & schedules
 from cleanjepa.optim import (
@@ -173,6 +186,21 @@ from cleanjepa.regularizers import (
 # Result files
 from cleanjepa.results import load_results, make_result, summarize, write_result
 
+# Retrieval & zero-shot evaluation
+from cleanjepa.retrieval import (
+    extract_multimodal_features,
+    retrieval_evaluate,
+    zeroshot_evaluate,
+)
+
+# Systems scaling & kernels
+from cleanjepa.systems import (
+    HAS_TRITON,
+    apply_activation_checkpointing,
+    apply_fsdp2,
+    fused_sigreg_epps_pulley,
+)
+
 # Utilities
 from cleanjepa.utils import eval_mode
 
@@ -215,8 +243,14 @@ __all__ = [
     # Data
     "HDF5TrajectoryDataset",
     "HDF5VideoClipDataset",
+    "HFMultimodalDataset",
+    "HFTokenizerAdapter",
+    "MultimodalPairDataset",
+    "SimpleHashTokenizer",
+    "SyntheticMultimodalDataset",
     "SyntheticVideoDataset",
     "VideoClipDataset",
+    "build_multimodal_dataset",
     "build_video_dataset",
     "gpu_video_random_resized_crop",
     "resolve_data",
@@ -257,12 +291,15 @@ __all__ = [
     "ACPredictor",
     "ActionEmbedder",
     "ARPredictor",
+    "CrossModalPredictor",
     "FrozenDINOv2Encoder",
     "IntentActionActor",
     "JEPAWorldModel",
     "LeWAM",
     "MLPProjector",
+    "MultimodalJEPA",
     "SplitProjector",
+    "TextTransformerEncoder",
     "TokenPredictor",
     "VideoViTEncoder",
     "ViTEncoder",
@@ -317,6 +354,15 @@ __all__ = [
     "make_result",
     "summarize",
     "write_result",
+    # Retrieval & zero-shot evaluation
+    "extract_multimodal_features",
+    "retrieval_evaluate",
+    "zeroshot_evaluate",
+    # Systems scaling & kernels
+    "HAS_TRITON",
+    "apply_activation_checkpointing",
+    "apply_fsdp2",
+    "fused_sigreg_epps_pulley",
     # Utilities
     "eval_mode",
     # Worlds
