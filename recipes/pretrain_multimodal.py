@@ -145,9 +145,9 @@ def resolve_config(cfg: TrainConfig) -> TrainConfig:
         raise ValueError(f"data.batch_size must be >= 1, got {cfg.data.batch_size}")
     if cfg.optim.lr <= 0:
         raise ValueError(f"optim.lr must be > 0, got {cfg.optim.lr}")
-    if cfg.optim.optimizer not in ("adamw", "muon"):
+    if cfg.optim.optimizer not in ("adamw", "muon", "lars"):
         raise ValueError(
-            f"Unsupported optimizer {cfg.optim.optimizer!r}; expected 'adamw' or 'muon'."
+            f"Unsupported optimizer {cfg.optim.optimizer!r}; expected 'adamw', 'muon', or 'lars'."
         )
     if cfg.optim.schedule not in ("cosine", "wsd", "constant"):
         raise ValueError(
