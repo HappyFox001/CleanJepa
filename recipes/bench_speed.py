@@ -8,7 +8,8 @@ bracketed by CUDA synchronization.
 Planning mode (`--mode plan`): build `JEPAWorldModel` and one planner (`cem`, `mppi`, or `grad`)
 with the same flags, give it fixed random frames and a goal, warm up, then time `--steps`
 synchronized `plan()` calls. `--amp bf16` measures the planner's bf16 rollout, and the result
-records the setting.
+records the setting. `--compile-rollout` compiles the CEM/MPPI rollout on CUDA (eager on CPU),
+which captures CUDA graphs for the fixed benchmark shapes.
 
 Image JEPA pretraining mode (`--mode image_pretrain`): benchmark one full pretraining step for
 `--method ijepa` (multi-block masking + `MaskedPredictor` + EMA update), `--method lejepa`
@@ -113,6 +114,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--num-samples", type=int, default=300, help="plan mode: CEM/MPPI candidates per iteration.")
     p.add_argument("--plan-iters", type=int, default=30, help="plan mode: planner optimization iterations.")
     p.add_argument("--max-batch", type=int, default=None, help="plan mode: candidate rollouts at once.")
+    p.add_argument("--compile-rollout", action="store_true",
+                   help="plan mode: compile the CEM/MPPI rollout (CUDA; eager on CPU).")  # fmt: skip
     p.add_argument(
         "--method",
         choices=["ijepa", "lejepa", "rdmreg"],
@@ -546,7 +549,8 @@ def main(argv: list[str] | None = None) -> None:
     else:
         model.eval()
         planner = build_planner(
-            args.planner, model, args.horizon, args.num_samples, args.plan_iters, args.max_batch, amp=args.amp
+            args.planner, model, args.horizon, args.num_samples, args.plan_iters, args.max_batch,
+            amp=args.amp, compile_rollout=args.compile_rollout,
         )
         init_pixels = torch.randn(args.batch_size, args.history_size, 3, args.img_size, args.img_size, device=device)
         goal_pixels = torch.randn(args.batch_size, 1, 3, args.img_size, args.img_size, device=device)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import AbstractContextManager
 
 import torch
@@ -85,6 +86,7 @@ def rollout_costs(
     goal_emb: torch.Tensor,
     max_batch: int | None = None,
     amp: str = "none",
+    rollout_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Roll out every candidate plan and score it against the goal.
 
@@ -101,6 +103,7 @@ def rollout_costs(
         goal_emb: (B, 1, ...) goal latents.
         max_batch: Candidate rollouts per chunk (None: all B * S at once).
         amp: Autocast dtype for the rollout (`none` or `bf16`). Costs stay FP32.
+        rollout_fn: Optional callable replacing `model.rollout`, for compiled or captured rollouts.
 
     Returns:
         (B, S) goal costs.
@@ -109,11 +112,14 @@ def rollout_costs(
     flat = candidates.reshape(B * S, K, A)
     step = B * S if max_batch is None else max(1, max_batch)
     finals = []
+    rollout = model.rollout if rollout_fn is None else rollout_fn
     for i in range(0, B * S, step):
         item = torch.arange(i, min(i + step, B * S), device=candidates.device) // S  # batch item of each row
         act_seq = torch.cat([past_actions[item], flat[i : i + step]], dim=1)  # (rows, H - 1 + K, A)
         with _autocast(amp, candidates.device):
-            finals.append(model.rollout(init_emb[item], act_seq)[:, -1:])
+            # CUDA-graph outputs are reused buffers across calls; keep this chunk's final state alive
+            # while the next chunk (and the next planner iteration) runs.
+            finals.append(rollout(init_emb[item], act_seq)[:, -1:].clone())
     # Costs rank the candidates, so they run in FP32 even when the rollout was autocast.
     with disable_autocast(candidates.device):
         final = torch.cat(finals).float()

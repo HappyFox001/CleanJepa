@@ -21,6 +21,7 @@ def build_planner(
     intent_mode: str = "goal_displacement",
     noise_std: float = 1.0,
     amp: str = "none",
+    compile_rollout: bool = False,
 ) -> CEMSolver | MPPISolver | GradientPlanner | DirectPlanner:
     """Build a planner by name (`cem` | `mppi` | `grad` | `direct`) with the evaluation recipes' settings.
 
@@ -35,13 +36,17 @@ def build_planner(
         noise_std: `mppi` only: fixed sampling standard deviation for the action perturbations.
         amp: `cem`, `mppi`, and `grad` only: `none` (default) or `bf16` autocast for the model
             forward, with costs and planner updates in FP32.
+        compile_rollout: `cem` and `mppi` only: compile the batched rollout on CUDA. Eager on CPU
+            and unsupported devices.
     """
+    if compile_rollout and name not in ("cem", "mppi"):
+        raise ValueError("compile_rollout applies to the cem and mppi planners only")
     if name == "cem":
         return CEMSolver(model, horizon=horizon, num_samples=num_samples, topk=max(1, num_samples // 10), n_steps=n_steps,
-                         max_batch=max_batch, amp=amp)  # fmt: skip
+                         max_batch=max_batch, amp=amp, compile_rollout=compile_rollout)  # fmt: skip
     if name == "mppi":
         return MPPISolver(model, horizon=horizon, num_samples=num_samples, n_steps=n_steps, max_batch=max_batch,
-                          noise_std=noise_std, amp=amp)  # fmt: skip
+                          noise_std=noise_std, amp=amp, compile_rollout=compile_rollout)  # fmt: skip
     if name == "grad":
         return GradientPlanner(model, horizon=horizon, n_steps=n_steps, amp=amp)
     if name == "direct":

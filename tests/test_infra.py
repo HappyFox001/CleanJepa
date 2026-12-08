@@ -145,6 +145,22 @@ def test_bench_speed_plan_mode_reports_protocol(monkeypatch, tmp_path, planner, 
     assert "provenance" in result and "peak_memory_mb" in result
 
 
+def test_bench_speed_plan_compiled_rollout_flag(monkeypatch, tmp_path):
+    out = tmp_path / "bench_plan.json"
+    argv = [
+        "bench_speed.py", "--mode", "plan", "--planner", "cem", "--compile-rollout",
+        "--img-size", "28", "--patch-size", "7", "--embed-dim", "32", "--enc-depth", "1",
+        "--enc-heads", "4", "--pred-depth", "1", "--batch-size", "2", "--history-size", "2",
+        "--action-dim", "2", "--horizon", "2", "--num-samples", "4", "--plan-iters", "1",
+        "--warmup", "0", "--steps", "3", "--out", str(out),
+    ]  # fmt: skip
+    monkeypatch.setattr(sys, "argv", argv)
+    _load_recipe("bench_speed").main()
+    result = json.loads(out.read_text())
+    assert result["config"]["compile_rollout"] is True
+    assert result["mode"] == "plan" and result["planner"] == "cem"
+
+
 def test_bench_speed_plan_mode_rejects_fp16(monkeypatch):
     argv = ["bench_speed.py", "--mode", "plan", "--amp", "fp16"]
     monkeypatch.setattr(sys, "argv", argv)

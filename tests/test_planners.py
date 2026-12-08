@@ -264,6 +264,29 @@ def test_build_planner_forwards_mppi_noise_std():
     assert planner.noise_std == 0.25
 
 
+def test_compile_rollout_falls_back_to_eager_on_cpu():
+    torch.manual_seed(0)
+    model = JEPAWorldModel(
+        _tiny_encoder(), action_dim=2, embed_dim=32, history_size=2, representation="cls", **TINY_MODEL
+    ).eval()
+    init_px, goal_px = torch.randn(1, 2, 3, 28, 28), torch.randn(1, 1, 3, 28, 28)
+    planner = CEMSolver(model, horizon=2, num_samples=8, topk=2, n_steps=2, compile_rollout=True)
+    assert planner.compile_rollout
+    torch.manual_seed(0)
+    fast = planner.plan(init_px, goal_px, action_dim=2)
+    torch.manual_seed(0)
+    eager = CEMSolver(model, horizon=2, num_samples=8, topk=2, n_steps=2).plan(init_px, goal_px, action_dim=2)
+    assert torch.equal(fast, eager)
+    assert planner._compiled_rollout is None  # CPU kept the eager rollout.
+
+
+def test_compile_rollout_rejects_non_cem_mppi_planners():
+    model = _AdditiveModel()
+    for name in ("grad", "direct"):
+        with pytest.raises(ValueError, match="compile_rollout"):
+            build_planner(name, model, horizon=1, num_samples=8, n_steps=1, compile_rollout=True)
+
+
 def test_planner_options_compose_with_bf16():
     torch.manual_seed(0)
     model = JEPAWorldModel(
@@ -502,3 +525,19 @@ def test_direct_planner_needs_an_actor_and_a_valid_mode():
     model.intent_actor = None
     with pytest.raises(ValueError, match="INTACT actor"):
         DirectPlanner(model, horizon=2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="compiled rollouts need CUDA")
+def test_compiled_rollout_matches_eager_on_cuda():
+    torch.manual_seed(0)
+    model = JEPAWorldModel(
+        _tiny_encoder(), action_dim=2, embed_dim=32, history_size=2, representation="cls", **TINY_MODEL
+    ).to("cuda").eval()
+    init_px, goal_px = torch.randn(1, 2, 3, 28, 28, device="cuda"), torch.randn(1, 1, 3, 28, 28, device="cuda")
+    torch.manual_seed(0)
+    eager = CEMSolver(model, horizon=2, num_samples=8, topk=2, n_steps=2).plan(init_px, goal_px, action_dim=2)
+    torch.manual_seed(0)
+    compiled_planner = CEMSolver(model, horizon=2, num_samples=8, topk=2, n_steps=2, compile_rollout=True)
+    compiled = compiled_planner.plan(init_px, goal_px, action_dim=2)
+    torch.testing.assert_close(compiled, eager, rtol=1e-4, atol=1e-4)
+    assert compiled_planner._compiled_rollout is not None

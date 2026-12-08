@@ -24,6 +24,9 @@ class CEMSolver:
         max_batch: Candidate rollouts evaluated at once (None: all B * S); bounds memory, same result.
         amp: Run encoder and rollout under bf16 autocast (`none` or `bf16`); costs and the elite
             updates stay FP32.
+        compile_rollout: Compile the batched rollout with `torch.compile(mode="reduce-overhead")`
+            on CUDA, which captures CUDA graphs for fixed shapes. CPU and unsupported devices stay
+            eager.
     """
 
     supports_warm_start = True
@@ -40,6 +43,7 @@ class CEMSolver:
         action_clip: float | None = None,
         max_batch: int | None = None,
         amp: str = "none",
+        compile_rollout: bool = False,
     ):
         if not 1 <= topk <= num_samples:
             raise ValueError(f"topk={topk} must be in [1, num_samples={num_samples}]")
@@ -53,6 +57,8 @@ class CEMSolver:
         self.action_clip = action_clip
         self.max_batch = max_batch
         self.amp = check_amp(amp)
+        self.compile_rollout = bool(compile_rollout)
+        self._compiled_rollout = None
 
     @torch.no_grad()
     def plan(
@@ -93,7 +99,8 @@ class CEMSolver:
                 if self.action_clip is not None:
                     candidates = candidates.clamp(-self.action_clip, self.action_clip)
                 costs = rollout_costs(
-                    self.model, init_emb, past, candidates, goal_emb, self.max_batch, amp=self.amp
+                    self.model, init_emb, past, candidates, goal_emb, self.max_batch, amp=self.amp,
+                    rollout_fn=self._rollout_for(device),
                 )  # (B, S)
 
                 elite_idx = costs.topk(self.topk, dim=1, largest=False).indices  # (B, topk)
@@ -105,6 +112,20 @@ class CEMSolver:
                 std = elites.std(dim=1, correction=min(1, self.topk - 1)).clamp_min(self.min_std)
 
             return mean
+
+    def _rollout_for(self, device: torch.device):
+        """The eager or compiled rollout callable for `device`."""
+        if not self.compile_rollout or device.type != "cuda" or not hasattr(torch, "compile"):
+            return self.model.rollout
+        if self._compiled_rollout is None:
+            def rollout(init_emb: torch.Tensor, action_seq: torch.Tensor) -> torch.Tensor:
+                return self.model.rollout(init_emb, action_seq)
+
+            try:
+                self._compiled_rollout = torch.compile(rollout, mode="reduce-overhead")
+            except Exception:  # pragma: no cover - unsupported compiler/backend
+                self._compiled_rollout = self.model.rollout
+        return self._compiled_rollout
 
     def _initial_mean(
         self, init_mean: torch.Tensor | None, batch: int, action_dim: int, device: torch.device
