@@ -466,6 +466,47 @@ def test_rope_rotate_known_answer():
     assert not torch.allclose(score(5.0, 2.0), score(5.0, 4.0), atol=1e-3)
 
 
+def _fill_ac_weights(model):
+    """Deterministic weights, independent of torch's version-specific module initialization."""
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            values = torch.linspace(-0.2, 0.2, p.numel()).reshape(p.shape)
+            if p.ndim == 1:
+                p.copy_(1.0 + values if name.endswith("weight") else values)
+            else:
+                p.copy_(values)
+        for b in model.buffers():
+            b.zero_()
+
+
+def test_ac_predictor_matches_official_vjepa2_ac_predictor():
+    """Reference output of facebookresearch/vjepa2 @ 204698b (VisionTransformerPredictorAC).
+
+    The official weight layout is copied into ACPredictor (same Linear/LayerNorm/MLP names), and its
+    RoPE is patched to `rope_rotate`, as the issue permits: the official code block-repeats the
+    frequencies, while CleanJepa gives each pair one frequency. Weights and inputs are deterministic
+    (no module-init RNG), so the reference is stable across torch versions. A 1e-4 absolute tolerance
+    covers the official action/frame qkv split and CPU SDPA reduction order; the same attention path
+    without RoPE matches to ~2e-7.
+    """
+    pred = ACPredictor(embed_dim=4, action_dim=2, grid_size=(2, 2), state_dim=2, pred_dim=12, depth=1, heads=2).eval()
+    _fill_ac_weights(pred)
+    z = torch.linspace(-1.0, 1.0, 32).reshape(1, 2, 4, 4)
+    act = torch.linspace(-0.5, 0.5, 4).reshape(1, 2, 2)
+    states = torch.linspace(0.2, 0.8, 4).reshape(1, 2, 2)
+    official = torch.tensor([
+        -0.03395817, 0.25321093, 0.54038012, 0.82754928, -0.03395678, 0.25321403,
+        0.54038489, 0.82755572, -0.03395614, 0.25321558, 0.54038727, 0.82755893,
+        -0.03395574, 0.25321642, 0.54038852, 0.82756060, -0.03395520, 0.25321746,
+        0.54039019, 0.82756287, -0.03395508, 0.25321773, 0.54039055, 0.82756335,
+        -0.03395514, 0.25321782, 0.54039085, 0.82756370, -0.03395507, 0.25321794,
+        0.54039103, 0.82756406,
+    ]).reshape(1, 2, 4, 4)  # fmt: skip
+    with torch.no_grad():
+        out = pred(z, act, states)
+    torch.testing.assert_close(out, official, rtol=0, atol=1e-4)
+
+
 def _tiny_ac_predictor(**kwargs):
     torch.manual_seed(0)
     return ACPredictor(embed_dim=8, action_dim=2, grid_size=(2, 3), pred_dim=24, depth=2, heads=2, **kwargs).eval()
