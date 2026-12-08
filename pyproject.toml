@@ -29,10 +29,12 @@ vision = [
     "webdataset>=0.2",
 ]
 video = [
-    # Reserved for video decoding backends (v0.6).
+    "av>=12.0",
 ]
 multimodal = [
-    # Reserved for multimodal tokenizers and dataset adapters (v0.7).
+    "pillow>=10.0",
+    "datasets>=2.18",
+    "transformers>=4.40",
 ]
 wm = [
     "h5py>=3.10",
