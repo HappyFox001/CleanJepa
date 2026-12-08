@@ -56,6 +56,9 @@ class SIGReg(nn.Module):
             - "per_position": apply SIGReg independently per spatial position -> (T * N, B, D).
         quadrature: "trapezoid" (uniform grid on [0, 3], the LeWM reference) or "hermite" (cheaper,
             but inaccurate far from N(0, 1); see the module docstring).
+        use_triton: When True, delegate the Epps-Pulley statistic to
+            `cleanjepa.systems.kernels.fused_sigreg_epps_pulley` (uses the fused Triton kernel on
+            CUDA when Triton is installed and falls back automatically to FP32 pure PyTorch).
     """
 
     def __init__(
@@ -64,6 +67,7 @@ class SIGReg(nn.Module):
         num_proj: int = 1024,
         token_mode: str = "framemean",
         quadrature: str = "trapezoid",
+        use_triton: bool = False,
     ):
         super().__init__()
         if token_mode not in ("framemean", "per_position"):
@@ -75,6 +79,13 @@ class SIGReg(nn.Module):
         self.num_proj = num_proj
         self.token_mode = token_mode
         self.quadrature = quadrature
+        self.use_triton = bool(use_triton)
+        if self.use_triton:
+            from cleanjepa.systems.kernels import fused_sigreg_epps_pulley
+
+            self._fused_epps_pulley = fused_sigreg_epps_pulley
+        else:
+            self._fused_epps_pulley = None
 
         if quadrature == "hermite":
             t, weights = _gauss_hermite_positive_nodes(knots)
@@ -97,8 +108,12 @@ class SIGReg(nn.Module):
         proj_dirs = torch.randn(x.size(-1), self.num_proj, device=x.device, dtype=x.dtype)
         proj_dirs = proj_dirs / proj_dirs.norm(p=2, dim=0, keepdim=True).clamp_min(1e-12)
 
+        proj = x @ proj_dirs  # (G, B, num_proj)
+        if self._fused_epps_pulley is not None:
+            return self._fused_epps_pulley(proj, self.t, self.weights, self.phi, use_triton=True)
+
         # (G, B, num_proj, knots)
-        x_t = (x @ proj_dirs).unsqueeze(-1) * self.t
+        x_t = proj.unsqueeze(-1) * self.t
         err = (x_t.cos().mean(dim=-3) - self.phi).square() + x_t.sin().mean(dim=-3).square()
         statistic = (err @ self.weights) * x.size(-2)
         return statistic.mean()

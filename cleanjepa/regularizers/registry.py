@@ -93,6 +93,7 @@ def _build_sigreg(cfg: Mapping[str, object]) -> nn.Module:
         num_proj=int(cfg.get("num_proj", 1024)),
         token_mode=str(cfg.get("token_mode", "framemean")),
         quadrature=str(cfg.get("quadrature", "trapezoid")),
+        use_triton=bool(cfg.get("use_triton", False)),
     )
 
 

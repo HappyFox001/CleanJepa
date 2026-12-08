@@ -558,3 +558,65 @@ def test_dsreg_uses_evenly_spaced_anchors():
     full = DSReg(3, k=8, anchors=0).eval()
     full.update_whitening(h)
     assert not torch.allclose(full(h, x)[0], loss)  # anchors=0 uses every row.
+
+
+@pytest.mark.parametrize("quadrature", ["trapezoid", "hermite"])
+@pytest.mark.parametrize("shape", [(16, 12), (16, 3, 12), (16, 2, 4, 12)])
+def test_sigreg_use_triton_matches_reference_forward_and_backward(quadrature, shape):
+    from cleanjepa import ObjectiveConfig, build_objective
+
+    reg_ref = SIGReg(quadrature=quadrature, num_proj=32, token_mode="per_position", use_triton=False)
+    reg_tri = build_objective(
+        ObjectiveConfig(
+            name="sigreg",
+            quadrature=quadrature,
+            num_proj=32,
+            token_mode="per_position",
+            extra={"use_triton": True},
+        )
+    )
+    assert isinstance(reg_tri, SIGReg) and reg_tri.use_triton is True
+    assert reg_ref.use_triton is False
+
+    torch.manual_seed(7)
+    emb_ref = torch.randn(shape, dtype=torch.float32, requires_grad=True)
+    emb_tri = emb_ref.detach().clone().requires_grad_(True)
+
+    torch.manual_seed(123)
+    loss_ref = reg_ref(emb_ref)
+    loss_ref.backward()
+
+    torch.manual_seed(123)
+    loss_tri = reg_tri(emb_tri)
+    loss_tri.backward()
+
+    assert torch.allclose(loss_tri, loss_ref, atol=1e-5, rtol=1e-5)
+    assert emb_ref.grad is not None and emb_tri.grad is not None
+    assert torch.allclose(emb_tri.grad, emb_ref.grad, atol=1e-5, rtol=1e-5)
+
+
+def test_sigreg_use_triton_cuda_matches_reference():
+    from cleanjepa.systems import HAS_TRITON
+
+    if not (HAS_TRITON and torch.cuda.is_available()):
+        pytest.skip("Triton CUDA SIGReg test requires CUDA + triton")
+
+    device = torch.device("cuda")
+    reg_ref = SIGReg(quadrature="trapezoid", num_proj=128, use_triton=False).to(device)
+    reg_tri = SIGReg(quadrature="trapezoid", num_proj=128, use_triton=True).to(device)
+
+    torch.manual_seed(19)
+    emb_ref = torch.randn(64, 32, device=device, dtype=torch.float32, requires_grad=True)
+    emb_tri = emb_ref.detach().clone().requires_grad_(True)
+
+    torch.manual_seed(321)
+    loss_ref = reg_ref(emb_ref)
+    loss_ref.backward()
+
+    torch.manual_seed(321)
+    loss_tri = reg_tri(emb_tri)
+    loss_tri.backward()
+
+    assert torch.allclose(loss_tri, loss_ref, atol=1e-5, rtol=1e-5)
+    assert emb_ref.grad is not None and emb_tri.grad is not None
+    assert torch.allclose(emb_tri.grad, emb_ref.grad, atol=1e-5, rtol=1e-5)
