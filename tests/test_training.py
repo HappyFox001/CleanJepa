@@ -109,3 +109,165 @@ def test_resolve_amp_rejects_unknown_modes(amp):
     for device in (torch.device("cpu"), torch.device("cuda")):
         with pytest.raises(ValueError, match="none.*bf16.*fp16"):
             resolve_amp(amp, device)
+
+
+def test_prune_checkpoints_custom_pattern(tmp_path):
+    from cleanjepa.training import prune_checkpoints
+
+    for step in (2, 9, 10, 100):
+        (tmp_path / f"ckpt_{step}.pt").write_text("", encoding="utf-8")
+    (tmp_path / "ckpt_final.pt").write_text("", encoding="utf-8")
+    removed = prune_checkpoints(tmp_path, pattern="ckpt_*.pt", keep_last=2)
+    assert [p.name for p in removed] == ["ckpt_2.pt", "ckpt_9.pt"]
+    assert sorted(p.name for p in tmp_path.glob("ckpt_*.pt")) == [
+        "ckpt_10.pt",
+        "ckpt_100.pt",
+        "ckpt_final.pt",
+    ]
+
+
+def test_dataset_fingerprint_file_dir_and_fallback(tmp_path):
+    from cleanjepa.training import dataset_fingerprint
+
+    f = tmp_path / "sample.bin"
+    f.write_bytes(b"cleanjepa")
+    fp_file = dataset_fingerprint(f, num_samples=12)
+    assert fp_file["num_samples"] == 12 and fp_file["size"] == 9 and "sampled_sha256" in fp_file
+
+    sub = tmp_path / "imgs"
+    (sub / "a").mkdir(parents=True)
+    (sub / "a" / "0.pt").write_bytes(b"1234")
+    (sub / "a" / "1.pt").write_bytes(b"56789")
+    fp_dir1 = dataset_fingerprint(sub, num_samples=2)
+    fp_dir2 = dataset_fingerprint(sub, num_samples=2)
+    assert fp_dir1 == fp_dir2 and fp_dir1["dir_files"] == 2
+    (sub / "a" / "1.pt").write_bytes(b"567890")
+    assert dataset_fingerprint(sub, num_samples=2)["dir_sha256"] != fp_dir1["dir_sha256"]
+
+    fp_syn = dataset_fingerprint("", source="synthetic", split="train", num_samples=64)
+    assert fp_syn == {"source": "synthetic", "split": "train", "num_samples": 64}
+
+
+def test_make_lr_schedule_and_call_regularizer():
+    from cleanjepa.configs import OptimConfig
+    from cleanjepa.training import call_regularizer, make_lr_schedule
+
+    cos_sched = make_lr_schedule(
+        OptimConfig(schedule="cosine", lr=1e-3, min_lr=1e-5, warmup_epochs=1),
+        total_steps=40,
+        steps_per_epoch=4,
+    )
+    assert cos_sched(0) == pytest.approx(2.5e-4) and cos_sched(4) == pytest.approx(1e-3)
+    assert cos_sched(40) == pytest.approx(1e-5)
+
+    wsd_sched = make_lr_schedule(
+        OptimConfig(schedule="wsd", lr=1e-3, min_lr=1e-5, warmup_epochs=1),
+        total_steps=40,
+        steps_per_epoch=4,
+        cooldown_start_step=30,
+        decay_type="linear",
+    )
+    assert wsd_sched(3) == pytest.approx(1e-3) and wsd_sched(29) == pytest.approx(1e-3)
+    assert wsd_sched(30) < 1e-3 and wsd_sched(39) == pytest.approx(1e-5)
+
+    class _ScalarReg(torch.nn.Module):
+        def forward(self, x):
+            return x.pow(2).mean()
+
+    class _TupleReg(torch.nn.Module):
+        def forward(self, x):
+            val = x.pow(2).mean()
+            return val, {"norm": val.sqrt()}
+
+    x = torch.ones(4, 4)
+    loss_s, stats_s = call_regularizer(_ScalarReg(), x)
+    assert loss_s.item() == pytest.approx(1.0) and stats_s == {}
+    loss_t, stats_t = call_regularizer(_TupleReg(), x)
+    assert loss_t.item() == pytest.approx(1.0) and stats_t == {"norm": pytest.approx(1.0)}
+
+
+def test_wrap_distributed_unwrap_and_export_pretrained_bundle(tmp_path):
+    from cleanjepa import ViTEncoder, from_pretrained
+    from cleanjepa.configs import EncoderConfig
+    from cleanjepa.systems.scaling import count_checkpointed_blocks
+    from cleanjepa.training import (
+        export_pretrained_bundle,
+        full_state_dict,
+        unwrap_model,
+        wrap_distributed,
+    )
+
+    enc = ViTEncoder(
+        img_size=28,
+        patch_size=7,
+        embed_dim=32,
+        depth=2,
+        heads=4,
+        use_cls_token=False,
+        pos_embed_type="sincos",
+        norm_eps=1e-6,
+    )
+    wrapped = wrap_distributed(
+        enc, device=torch.device("cpu"), distributed=False, grad_checkpointing=True
+    )
+    assert wrapped is enc and count_checkpointed_blocks(enc) == 2
+
+    # Unwrap simulated torch.compile `_orig_mod` wrapper.
+    class _CompiledProxy(torch.nn.Module):
+        def __init__(self, inner):
+            super().__init__()
+            self._orig_mod = inner
+
+    assert unwrap_model(_CompiledProxy(enc)) is enc
+
+    with pytest.raises(ValueError, match="strategy"):
+        wrap_distributed(enc, device=torch.device("cpu"), distributed=False, strategy="zero3")
+
+    # full_state_dict gathers DTensor-like objects cleanly into plain CPU tensors.
+    class _FakeDTensor:
+        def __init__(self, t: torch.Tensor):
+            self._t = t
+
+        def full_tensor(self) -> torch.Tensor:
+            return self._t
+
+    class _ShardedMod(torch.nn.Module):
+        def __init__(self, real: torch.nn.Module):
+            super().__init__()
+            self.real = real
+
+        def state_dict(self, *args, **kwargs):
+            return {k: _FakeDTensor(v) for k, v in self.real.state_dict().items()}
+
+    gathered = full_state_dict(_ShardedMod(enc))
+    assert set(gathered) == set(enc.state_dict())
+    assert all(isinstance(v, torch.Tensor) and v.device.type == "cpu" for v in gathered.values())
+
+    # Rank-safe export_pretrained_bundle: non-zero rank does not write; rank 0 round-trips cleanly.
+    cfg = EncoderConfig(
+        name="vit",
+        img_size=28,
+        patch_size=7,
+        embed_dim=32,
+        depth=2,
+        heads=4,
+        extra={"use_cls_token": False, "pos_embed_type": "sincos", "norm_eps": 1e-6},
+    )
+    out_r1 = export_pretrained_bundle(
+        _CompiledProxy(enc), tmp_path, cfg, kind="encoder", rank=1
+    )
+    assert out_r1 == tmp_path / "pretrained" and not out_r1.exists()
+
+    out_r0 = export_pretrained_bundle(
+        _CompiledProxy(enc),
+        tmp_path,
+        cfg,
+        kind="encoder",
+        metadata={"epoch": 1},
+        rank=0,
+    )
+    assert (out_r0 / "model.safetensors").is_file() and (out_r0 / "config.json").is_file()
+    reloaded = from_pretrained(out_r0, device="cpu")
+    assert isinstance(reloaded, ViTEncoder) and not reloaded.use_cls_token
+    for k, v in enc.state_dict().items():
+        assert torch.equal(reloaded.state_dict()[k], v)

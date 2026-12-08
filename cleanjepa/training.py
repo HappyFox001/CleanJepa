@@ -7,12 +7,17 @@ dict, and validation, and calls these where it needs them.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
+from typing import Any
 
 import torch
+from torch import nn
+
+from cleanjepa.provenance import file_fingerprint
 
 NOT_RECORDED = "<not recorded>"
 
@@ -74,37 +79,52 @@ def prepare_save_dir(save_dir: Path, resume: str | None, global_step: int) -> No
     metrics = save_dir / "metrics.jsonl"
     if resume is not None and Path(resume).resolve().parent == save_dir.resolve():
         if metrics.exists():
-            rows = [line for line in metrics.read_text(encoding="utf-8").splitlines() if line.strip()]
+            rows = [
+                line for line in metrics.read_text(encoding="utf-8").splitlines() if line.strip()
+            ]
             kept = [line for line in rows if json.loads(line)["step"] <= global_step]
             metrics.write_text("".join(line + "\n" for line in kept), encoding="utf-8")
     elif metrics.exists() or any(save_dir.glob("epoch_*.pt")):
-        raise SystemExit(f"--save-dir {save_dir} already contains another run. Use a new directory.")
+        raise SystemExit(
+            f"--save-dir {save_dir} already contains another run. Use a new directory."
+        )
 
 
-def prune_epoch_checkpoints(save_dir: Path, keep_last: int) -> list[Path]:
-    """Delete older `epoch_*.pt` checkpoints, keeping the newest `keep_last`.
+def prune_checkpoints(
+    save_dir: Path,
+    pattern: str = "epoch_*.pt",
+    keep_last: int = 0,
+) -> list[Path]:
+    """Delete older numbered checkpoints matching `pattern`, keeping the newest `keep_last`.
 
-    Only files named `epoch_<number>.pt` are considered, sorted by their number (not
-    lexicographically, so 9 comes before 10). `keep_last <= 0` keeps every epoch, the current
-    behavior. Returns the removed paths.
+    Only files whose stem ends in `_<int>` are considered, ordered numerically (so `9` precedes
+    `10`); unnumbered files (e.g. `epoch_best.pt`) are never removed. `keep_last <= 0` keeps every
+    checkpoint. Returns the removed paths.
     """
     if keep_last <= 0:
         return []
 
     def number(path: Path) -> int | None:
+        parts = path.stem.rsplit("_", 1)
+        if len(parts) != 2:
+            return None
         try:
-            return int(path.stem.split("_", 1)[1])
-        except (IndexError, ValueError):
+            return int(parts[1])
+        except ValueError:
             return None
 
-    # Drop unnumbered names (e.g. epoch_best.pt) before sorting: None does not compare with int.
-    numbered = [(n, path) for path in save_dir.glob("epoch_*.pt") if (n := number(path)) is not None]
+    numbered = [(n, path) for path in save_dir.glob(pattern) if (n := number(path)) is not None]
     checkpoints = [path for _, path in sorted(numbered, key=lambda item: item[0])]
-    removed = []
+    removed: list[Path] = []
     for path in checkpoints[:-keep_last]:
         path.unlink(missing_ok=True)
         removed.append(path)
     return removed
+
+
+def prune_epoch_checkpoints(save_dir: Path, keep_last: int) -> list[Path]:
+    """Delete older `epoch_*.pt` checkpoints, keeping the newest `keep_last`."""
+    return prune_checkpoints(save_dir, pattern="epoch_*.pt", keep_last=keep_last)
 
 
 def append_jsonl(path: Path, record: Mapping[str, object]) -> None:
@@ -112,6 +132,46 @@ def append_jsonl(path: Path, record: Mapping[str, object]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as f:
         f.write(json.dumps(record) + "\n")
+
+
+def dataset_fingerprint(
+    path: str | Path | None,
+    *,
+    source: str | None = None,
+    split: str | None = None,
+    num_samples: int | None = None,
+) -> dict[str, object]:
+    """Build a lightweight, deterministic dataset fingerprint for checkpoint provenance.
+
+    Args:
+        path: Local file or directory path, or None/empty for in-memory or remote sources.
+        source: Optional dataset source label (e.g. `"synthetic"`, `"hf"`).
+        split: Optional split name (e.g. `"train"`).
+        num_samples: Optional sample count when known (None for streaming iterables).
+
+    Returns:
+        JSON-serializable provenance dictionary.
+    """
+    if path:
+        target = Path(path)
+        if target.is_file():
+            return {**file_fingerprint(target), "num_samples": num_samples}
+        if target.is_dir():
+            entries = sorted(p for p in target.rglob("*") if p.is_file())
+            digest = hashlib.sha256(str(len(entries)).encode())
+            for entry in entries[:4096]:
+                rel = entry.relative_to(target).as_posix()
+                digest.update(f"{rel}:{entry.stat().st_size}\n".encode())
+            return {
+                "dir_files": len(entries),
+                "dir_sha256": digest.hexdigest(),
+                "num_samples": num_samples,
+            }
+    return {
+        "source": source,
+        "split": split,
+        "num_samples": num_samples,
+    }
 
 
 def seed_epoch(seed: int, epoch: int, *generators: torch.Generator) -> int:
@@ -141,7 +201,8 @@ def warmup_cosine(total_steps: int, warmup_steps: int) -> Callable[[int], float]
 
     Args:
         total_steps: Steps in the whole run.
-        warmup_steps: Warmup steps (at least 1); step `s < warmup_steps` uses `(s + 1) / warmup_steps`.
+        warmup_steps: Warmup steps (at least 1); step `s < warmup_steps` uses
+            `(s + 1) / warmup_steps`.
 
     Returns:
         Function from the step index to the LR multiplier.
@@ -154,6 +215,77 @@ def warmup_cosine(total_steps: int, warmup_steps: int) -> Callable[[int], float]
         return 0.5 * (1.0 + math.cos(math.pi * progress))
 
     return lr_lambda
+
+
+def make_lr_schedule(
+    optim: Any,
+    total_steps: int,
+    steps_per_epoch: int,
+    *,
+    cooldown_start_step: int | None = None,
+    decay_frac: float = 0.2,
+    decay_type: str = "cosine",
+) -> Callable[[int], float]:
+    """Build a step-level LR schedule from `OptimConfig`/mapping, including WSD stage-2 cooldown.
+
+    Args:
+        optim: `OptimConfig` dataclass or plain mapping with `schedule`, `lr`, `min_lr`,
+            `warmup_epochs`.
+        total_steps: Total optimization steps in the run.
+        steps_per_epoch: Optimizer steps per epoch.
+        cooldown_start_step: When resuming into WSD stage-2 cooldown, the 0-based step at which
+            decay begins; `None` uses `decay_frac` for single-stage WSD.
+        decay_frac: Fraction of `total_steps` allocated to WSD decay when `cooldown_start_step`
+            is None.
+        decay_type: WSD decay shape (`"cosine"`, `"linear"`, or `"sqrt"`).
+
+    Returns:
+        Pure `step -> lr` callable.
+    """
+    from cleanjepa.optim import build_lr_schedule
+
+    schedule_name = (
+        str(optim["schedule"]) if isinstance(optim, Mapping) else str(optim.schedule)
+    ).lower()
+    if schedule_name != "wsd":
+        return build_lr_schedule(optim, total_steps, steps_per_epoch=steps_per_epoch)
+
+    if cooldown_start_step is not None:
+        warmup_epochs = (
+            int(optim.get("warmup_epochs", 0))
+            if isinstance(optim, Mapping)
+            else int(optim.warmup_epochs)
+        )
+        warmup_steps = max(0, warmup_epochs * steps_per_epoch)
+        stable_steps = max(0, cooldown_start_step - warmup_steps)
+        decay_steps = max(1, total_steps - cooldown_start_step)
+        return build_lr_schedule(
+            optim,
+            total_steps,
+            steps_per_epoch=steps_per_epoch,
+            warmup_steps=warmup_steps,
+            stable_steps=stable_steps,
+            decay_steps=decay_steps,
+            decay_type=decay_type,
+        )
+
+    return build_lr_schedule(
+        optim,
+        total_steps,
+        steps_per_epoch=steps_per_epoch,
+        decay_frac=decay_frac,
+        decay_type=decay_type,
+    )
+
+
+def call_regularizer(reg_fn: nn.Module, emb: torch.Tensor) -> tuple[torch.Tensor, dict[str, float]]:
+    """Invoke a regularizer returning either a scalar Tensor or `(loss, stats_dict)`."""
+    out = reg_fn(emb)
+    if isinstance(out, tuple):
+        loss, raw_stats = out
+        stats = {k: float(v.detach().item()) for k, v in raw_stats.items()}
+        return loss, stats
+    return out, {}
 
 
 def resolve_amp(amp: str, device: torch.device) -> tuple[bool, torch.dtype, bool]:
@@ -172,14 +304,177 @@ def resolve_amp(amp: str, device: torch.device) -> tuple[bool, torch.dtype, bool
             change the training numerics, so it is refused like an unknown checkpoint format.
     """
     if amp == "none":
-        # The dtype is unused while autocast is disabled, but PyTorch 2.1 rejects anything other than
-        # bfloat16 for CPU autocast even then.
+        # The dtype is unused while autocast is disabled, but PyTorch 2.1 rejects anything other
+        # than bfloat16 for CPU autocast even then.
         return False, torch.bfloat16, False
     if amp == "bf16":
         return True, torch.bfloat16, False
     if amp == "fp16":
         if device.type != "cuda":
-            print(f"[CleanJepa] --amp fp16 is only supported on CUDA; falling back to bf16 on {device.type}.")
+            print(
+                "[CleanJepa] --amp fp16 is only supported on CUDA; "
+                f"falling back to bf16 on {device.type}."
+            )
             return True, torch.bfloat16, False
         return True, torch.float16, True
     raise ValueError(f"Unsupported --amp {amp!r}; expected one of 'none', 'bf16', 'fp16'.")
+
+
+def unwrap_model(model: nn.Module) -> nn.Module:
+    """Unwrap nested `DistributedDataParallel` (`.module`) and `torch.compile` (`._orig_mod`)."""
+    current = model
+    while True:
+        if hasattr(current, "_orig_mod") and isinstance(current._orig_mod, nn.Module):
+            current = current._orig_mod
+        elif isinstance(current, nn.parallel.DistributedDataParallel):
+            current = current.module
+        else:
+            return current
+
+
+def _has_dtensor(module: nn.Module) -> bool:
+    """Return True if any parameter or buffer in `module` is an FSDP2/DTensor sharded tensor."""
+    for tensor in (*module.parameters(), *module.buffers()):
+        if hasattr(tensor, "full_tensor"):
+            return True
+    return False
+
+
+def full_state_dict(model: nn.Module) -> dict[str, torch.Tensor]:
+    """Return a plain CPU `state_dict` with DDP/compile unwrapped and FSDP2 DTensors gathered.
+
+    When `model` is sharded with FSDP2, every rank must call this function together because
+    `DTensor.full_tensor()` is a collective operation.
+    """
+    unwrapped = unwrap_model(model)
+    raw = unwrapped.state_dict()
+    out: dict[str, torch.Tensor] = {}
+    for key, value in raw.items():
+        tensor = value.full_tensor() if hasattr(value, "full_tensor") else value
+        out[key] = tensor.detach().cpu()
+    return out
+
+
+def wrap_distributed(
+    model: nn.Module,
+    *,
+    device: torch.device,
+    distributed: bool = False,
+    strategy: str = "ddp",
+    mp_dtype: torch.dtype | None = None,
+    grad_checkpointing: bool = False,
+    find_unused_parameters: bool = False,
+) -> nn.Module:
+    """Move `model` to `device`, apply optional activation checkpointing, and wrap DDP or FSDP2.
+
+    Args:
+        model: Unwrapped PyTorch module.
+        device: Target device for this rank.
+        distributed: Whether multi-rank training is active (`world_size > 1`).
+        strategy: Distributed wrapper when `distributed=True`: `"ddp"` or `"fsdp2"`.
+        mp_dtype: Optional mixed-precision compute dtype for FSDP2 (`torch.bfloat16`, etc.).
+        grad_checkpointing: Apply `apply_activation_checkpointing` to Transformer blocks first.
+        find_unused_parameters: Passed to `DistributedDataParallel` when `strategy == "ddp"`.
+
+    Returns:
+        The prepared (and optionally distributed-wrapped) module.
+    """
+    if strategy not in ("ddp", "fsdp2"):
+        raise ValueError(
+            f"Unsupported distributed strategy {strategy!r}; expected 'ddp' or 'fsdp2'."
+        )
+
+    model = model.to(device)
+    if grad_checkpointing:
+        from cleanjepa.systems.scaling import apply_activation_checkpointing
+
+        apply_activation_checkpointing(model)
+
+    if not distributed:
+        return model
+
+    if strategy == "fsdp2":
+        from cleanjepa.systems.scaling import apply_fsdp2
+
+        return apply_fsdp2(model, mp_dtype=mp_dtype)
+
+    device_ids = [device.index] if device.type == "cuda" else None
+    return nn.parallel.DistributedDataParallel(
+        model,
+        device_ids=device_ids,
+        find_unused_parameters=find_unused_parameters,
+    )
+
+
+def _unwrap_for_export(model: nn.Module) -> nn.Module:
+    unwrapped = unwrap_model(model)
+    if isinstance(unwrapped, nn.ModuleDict):
+        return nn.ModuleDict({k: unwrap_model(v) for k, v in unwrapped.items()})
+    return unwrapped
+
+
+class _GatheredStateProxy(nn.Module):
+    """Thin proxy presenting a pre-gathered CPU `state_dict` for FSDP2 `save_pretrained`."""
+
+    def __init__(self, source: nn.Module, gathered: dict[str, torch.Tensor]):
+        super().__init__()
+        self._source = source
+        self._gathered = gathered
+
+    def state_dict(self, *args: Any, **kwargs: Any) -> dict[str, torch.Tensor]:
+        return self._gathered
+
+
+def export_pretrained_bundle(
+    model: nn.Module,
+    save_dir: str | Path,
+    config: Mapping[str, Any] | Any,
+    *,
+    kind: str | None = None,
+    metadata: Mapping[str, Any] | None = None,
+    rank: int = 0,
+    subdir: str = "pretrained",
+) -> Path:
+    """Rank-safe export of a trained model as a `cleanjepa/v2` bundle (`<save_dir>/<subdir>`).
+
+    Unwraps DDP and `torch.compile` wrappers automatically. When `model` contains FSDP2
+    `DTensor`s, gathers full CPU tensors across all ranks before rank 0 writes `model.safetensors`
+    and `config.json`.
+
+    Args:
+        model: Trained encoder, predictor, `nn.ModuleDict`, or world model.
+        save_dir: Training run directory.
+        config: Resolved `EncoderConfig`, `PredictorConfig`, `TrainConfig`, or mapping.
+        kind: Explicit `cleanjepa/v2` kind (`"encoder"`, `"predictor"`, `"jepa"`, `"world_model"`).
+        metadata: Optional JSON-serializable metadata stored in `config.json`.
+        rank: Global process rank; only rank 0 writes to disk.
+        subdir: Target subdirectory under `save_dir` (default `"pretrained"`).
+
+    Returns:
+        Path to the exported bundle directory (`Path(save_dir) / subdir`).
+    """
+    out_dir = Path(save_dir) / subdir
+    unwrapped = _unwrap_for_export(model)
+    sharded = _has_dtensor(unwrapped)
+    gathered = full_state_dict(unwrapped) if sharded else None
+
+    if rank != 0:
+        return out_dir
+
+    from cleanjepa.hub import save_pretrained
+
+    if sharded and gathered is not None:
+        # Preserve config inference from the real unwrapped module while saving full CPU weights.
+        from cleanjepa.hub import _infer_kind, _resolve_config_for_save
+
+        resolved_kind = _infer_kind(unwrapped, config, kind)
+        resolved_cfg = _resolve_config_for_save(unwrapped, config, resolved_kind)
+        return save_pretrained(
+            _GatheredStateProxy(unwrapped, gathered),
+            out_dir,
+            resolved_cfg,
+            metadata=metadata,
+            kind=resolved_kind,
+        )
+
+    return save_pretrained(unwrapped, out_dir, config, metadata=metadata, kind=kind)
