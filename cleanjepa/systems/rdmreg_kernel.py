@@ -106,19 +106,20 @@ def _chunk_loss_and_scatter_triton(
         num_warps = 8
 
     grid = (n_rows,)
-    _rdmreg_chunk_loss_and_scatter_triton[grid](
-        z_sorted,
-        t_sorted,
-        idx_arg,
-        grad_arg,
-        row_sq,
-        n_rows,
-        batch_size,
-        scale,
-        COMPUTE_GRAD=need_grad,
-        BLOCK_B=block_b,
-        num_warps=num_warps,
-    )
+    with torch.cuda.device(z_sorted.device):
+        _rdmreg_chunk_loss_and_scatter_triton[grid](
+            z_sorted,
+            t_sorted,
+            idx_arg,
+            grad_arg,
+            row_sq,
+            n_rows,
+            batch_size,
+            scale,
+            COMPUTE_GRAD=need_grad,
+            BLOCK_B=block_b,
+            num_warps=num_warps,
+        )
     return row_sq.sum(), grad_p
 
 
