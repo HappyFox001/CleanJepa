@@ -122,12 +122,14 @@ python recipes/eval_plan.py --env grid9-l1 --ckpt runs/grid9_l1/epoch_10.pt
 </tr>
 <tr>
 <td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2610.12349">SplitJEPA</a></b><br><code>train_wm.py --preset splitjepa</code><br><sub><code>SplitProjector</code> (invariant and variant heads) · <code>HDF5PairDataset</code> (matched pairs) · post hoc: <code>eval_latents.py</code></sub></td>
+<td width="33%" valign="top"><b><a href="https://github.com/halcdev/playwm">PlayWM</a></b><br><code>train_playwm.py</code><br><sub><code>PlayWM</code> (value-trained encoder, steps-to-goal critic, proposer) · <code>PlayWMPlanner</code></sub></td>
 </tr>
 </table>
 
 World models plan with `CEMSolver`, `MPPISolver`, or `GradientPlanner`; INTACT also with
 `DirectPlanner`, which needs no search, and LeWAM with `LeWAMPlanner`, which refines samples of its
-own policy. Each recipe lists its differences from the official code in its docstring.
+own policy, and PlayWM with `PlayWMPlanner`, which scores proposals with a learned steps-to-goal critic.
+Each recipe lists its differences from the official code in its docstring.
 
 ## Use it as a library
 

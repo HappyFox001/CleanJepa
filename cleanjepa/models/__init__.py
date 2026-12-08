@@ -13,6 +13,7 @@ from cleanjepa.models.intact import IntentActionActor, construct_intents, intent
 from cleanjepa.models.jepa import JEPAWorldModel
 from cleanjepa.models.lewam import LeWAM
 from cleanjepa.models.masked_predictor import MaskedPredictor
+from cleanjepa.models.playwm import PlayWM
 from cleanjepa.models.predictor import (
     ActionEmbedder,
     ARPredictor,
@@ -41,6 +42,7 @@ __all__ = [
     "MaskedPredictor",
     "MLPProjector",
     "PREDICTORS",
+    "PlayWM",
     "SplitProjector",
     "TokenPredictor",
     "VideoViTEncoder",

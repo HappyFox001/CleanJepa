@@ -7,8 +7,12 @@ from cleanjepa.planners.grad import GradientPlanner
 from cleanjepa.planners.lewam import LeWAMPlanner
 from cleanjepa.planners.mpc import MPCPolicy
 from cleanjepa.planners.mppi import MPPISolver
+from cleanjepa.planners.playwm import PlayWMPlanner
 
-__all__ = ["CEMSolver", "DirectPlanner", "GradientPlanner", "LeWAMPlanner", "MPCPolicy", "MPPISolver", "build_planner"]
+__all__ = [
+    "CEMSolver", "DirectPlanner", "GradientPlanner", "LeWAMPlanner", "MPCPolicy", "MPPISolver", "PlayWMPlanner",
+    "build_planner",
+]  # fmt: skip
 
 
 def build_planner(

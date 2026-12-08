@@ -29,7 +29,10 @@ fixed sampling std), `grad`
 (JEPAWorldModel only), `direct` (`train_wm.py --intact` checkpoints only: INTACT's search-free
 `DirectPlanner` takes the actor's mean action for the goal intent; the actor's previous action is
 the last of the history's past actions, zeros on swm), and `lewam` (LeWAM checkpoints only:
-`LeWAMPlanner` refines `--num-proposals` samples of LeWAM's own policy with `--n-steps` Adam steps). Toy and Grid9 show the
+`LeWAMPlanner` refines `--num-proposals` samples of LeWAM's own policy with `--n-steps` Adam steps), and `playwm`
+(`train_playwm.py` checkpoints only: `PlayWMPlanner` imagines `--num-samples` x `--n-steps` proposer-guided
+candidates, the same number of world-model rollouts per replan as CEM, and keeps the one its critic puts fewest steps
+from the goal; `--playwm-sigma`, `--playwm-hold`, `--playwm-score`). Toy and Grid9 show the
 planner the model's frame history, whose first frames repeat the start frame with the world's rest
 action between copies (`LeWAMPlanner` treats them as padding); swm shows only the newest frame, as
 LeWM's evaluation does.
@@ -69,8 +72,8 @@ import torch
 from cleanjepa import file_fingerprint, import_encoder_modules, pick_device
 from cleanjepa.checkpoint import load_world_model
 from cleanjepa.data import resolve_data
-from cleanjepa.models import LeWAM
-from cleanjepa.planners import CEMSolver, LeWAMPlanner, MPCPolicy, build_planner
+from cleanjepa.models import LeWAM, PlayWM
+from cleanjepa.planners import CEMSolver, LeWAMPlanner, MPCPolicy, PlayWMPlanner, build_planner
 from cleanjepa.results import make_result, write_result
 from cleanjepa.worlds import (
     Grid9PlanningWorld,
@@ -112,7 +115,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--encoder-module", action="append", default=[], metavar="MODULE",
         help="Import MODULE before building the model, for an encoder it registers with register_encoder (repeatable).",
     )  # fmt: skip
-    p.add_argument("--planner", choices=["cem", "mppi", "grad", "direct", "lewam"], default="cem")
+    p.add_argument("--planner", choices=["cem", "mppi", "grad", "direct", "lewam", "playwm"], default="cem")
     p.add_argument("--num-eval", type=int, default=None, help="Number of tasks (toy: 100, otherwise 50).")
     p.add_argument("--horizon", type=int, default=None, help="Planned model steps (toy: --reach-steps, Grid9: 8, swm: 5).")
     p.add_argument("--budget", type=int, default=None, help="Executed steps per task (toy: 2 * --reach-steps, Grid9: 25, swm: 50).")
@@ -127,6 +130,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="Autocast dtype for planner rollouts; costs stay FP32 (default: none).")  # fmt: skip
     p.add_argument("--num-proposals", type=int, default=32, help="lewam: policy samples per replanning step.")
     p.add_argument("--grad-tr", type=float, default=0.0, help="lewam: trust-region weight to the policy sample.")
+    p.add_argument("--playwm-sigma", type=float, default=None, help="playwm: proposal noise (default: the checkpoint's).")
+    p.add_argument("--playwm-hold", type=int, default=None, help="playwm: steps per noise draw (default: the checkpoint's).")
+    p.add_argument("--playwm-score", choices=["final", "min"], default=None,
+                   help="playwm: critic on the last imagined map or the fewest steps over all (default: the checkpoint's).")
     p.add_argument("--seed", type=int, default=None, help="Seeds the tasks and the planner (swm: 42, otherwise 0).")
     p.add_argument("--device", type=str, default="auto", help="auto (CUDA, then MPS, then CPU), cpu, mps, or cuda.")
     p.add_argument("--out", type=str, default=None, help="Optional cleanjepa.result/v1 JSON output path.")
@@ -215,6 +222,8 @@ def model_action_dim(model: torch.nn.Module) -> int:
     """Action dimension of one model step: frameskip x raw action dim."""
     if isinstance(model, LeWAM):
         return model.frameskip * model.action_raw_dim
+    if isinstance(model, PlayWM):
+        return model.action_dim
     return model.action_encoder.net[0].in_features
 
 
@@ -231,8 +240,30 @@ def check_compatible(cfg: dict, model: torch.nn.Module, world: PlanningWorld) ->
         )
 
 
-def make_planner(args: argparse.Namespace, model: torch.nn.Module, cfg: dict, device: torch.device) -> object:
+def playwm_settings(args: argparse.Namespace, cfg: dict) -> dict:
+    """PlayWMPlanner settings: the flags, else the checkpoint's `plan_defaults`, else the planner's own."""
+    saved = cfg.get("plan_defaults", {})
+    out = {"num_samples": args.num_samples * args.n_steps}
+    if args.max_batch:  # The same memory knob as CEM's: rollouts evaluated at once, plans unchanged.
+        out["max_rows"] = args.max_batch
+    for key, flag in (("sigma", args.playwm_sigma), ("hold", args.playwm_hold), ("score", args.playwm_score),
+                      ("snap", None)):
+        if flag is not None:
+            out[key] = flag
+        elif key in saved:
+            out[key] = saved[key]
+    return out
+
+
+def make_planner(
+    args: argparse.Namespace, model: torch.nn.Module, cfg: dict, device: torch.device, action_stats: dict | None = None
+) -> object:
     lewam = isinstance(model, LeWAM)
+    if (args.planner == "playwm") != isinstance(model, PlayWM):
+        raise SystemExit("--planner playwm and train_playwm.py checkpoints go together.")
+    if args.planner == "playwm":
+        return PlayWMPlanner(model, action_stats["mean"], action_stats["std"], horizon=args.horizon, seed=args.seed,
+                             **playwm_settings(args, cfg))  # fmt: skip
     if args.planner == "lewam" and not lewam:
         raise SystemExit("--planner lewam needs a train_lewam.py checkpoint.")
     if args.planner == "direct" and getattr(model, "intent_actor", None) is None:
@@ -307,11 +338,16 @@ def main(argv: list[str] | None = None) -> None:
             raise SystemExit("The checkpoint has no action_stats, so planned actions cannot be mapped to the world's units.")
         torch.manual_seed(args.seed)
         policy = MPCPolicy(
-            make_planner(args, model, cfg, device), action_stats["mean"], action_stats["std"], cfg["img_size"], device,
+            make_planner(args, model, cfg, device, action_stats), action_stats["mean"], action_stats["std"],
+            cfg["img_size"], device,
             history_size=model.history_size if world.use_history else 1, action_block=world.action_block,
             receding_horizon=world.receding_horizon, rest_action=world.rest_action, goal_steps=world.goal_steps,
             warm_start=args.warm_start,
         )  # fmt: skip
+        if isinstance(policy.planner, PlayWMPlanner):
+            pl = policy.planner
+            config["playwm"] = {"num_samples": pl.N, "sigma": pl.sigma, "hold": pl.hold, "score": pl.score,
+                                "snap": pl.snap}  # fmt: skip
         out = world.rollout(policy, args.budget)
         metrics["success_rate"] = out["success"].float().mean().item()
         for k, v in out.items():

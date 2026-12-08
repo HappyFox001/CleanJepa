@@ -1,4 +1,5 @@
-"""Rebuild world models (LeWM, DINO-WM, LpWM, token world models, INTACT, LeWAM) from training checkpoints.
+"""Rebuild world models (LeWM, DINO-WM, LpWM, token world models, INTACT, LeWAM, PlayWM) from
+training checkpoints.
 
 A `recipes/train_wm.py` or `recipes/train_lewam.py` checkpoint is a dict saved with `torch.save`:
 
@@ -7,8 +8,9 @@ A `recipes/train_wm.py` or `recipes/train_lewam.py` checkpoint is a dict saved w
      "provenance": ..., "args_resolved": True, "pixel_norm": "imagenet", "epoch": ...,
      "global_step": ..., optimizer state}
 
-`args["arch"]` names the model: "jepa" (`JEPAWorldModel`, train_wm.py) or "lewam" (`LeWAM`,
-train_lewam.py). Checkpoints written before the key existed are "jepa".
+`args["arch"]` names the model: "jepa" (`JEPAWorldModel`, train_wm.py), "lewam" (`LeWAM`,
+train_lewam.py) or "playwm" (`PlayWM`, train_playwm.py; its action dim is the width of
+`action_set`). Checkpoints written before the key existed are "jepa".
 
 Checkpoints written before the format version existed have no "format" key and load as v1. A
 checkpoint from a newer, unknown format is refused instead of being misread.
@@ -33,6 +35,7 @@ from cleanjepa.models import (
     IntentActionActor,
     JEPAWorldModel,
     LeWAM,
+    PlayWM,
     ViTEncoder,
     build_encoder,
 )
@@ -41,7 +44,7 @@ from cleanjepa.regularizers import DSReg
 CHECKPOINT_FORMAT = "cleanjepa.wm/v1"
 _KNOWN_FORMATS = {CHECKPOINT_FORMAT}
 # The state_dict key whose input width is the action dimension, per architecture.
-_ACTION_KEY = {"jepa": "action_encoder.net.0.weight", "lewam": "action_proj.weight"}
+_ACTION_KEY = {"jepa": "action_encoder.net.0.weight", "lewam": "action_proj.weight", "playwm": "action_set"}
 # Arguments build_world_model indexes, per architecture.
 _REQUIRED_ARGS = {
     "jepa": ("embed_dim", "history_size", "rep", "head", "pred_depth", "pred_heads"),
@@ -49,6 +52,10 @@ _REQUIRED_ARGS = {
         "embed_dim", "enc_depth", "enc_heads", "frameskip", "z_dim", "proj_hidden", "d_model", "n_heads", "depth",
         "dropout", "n_flow_steps", "num_actions_pred", "num_states_pred", "history_size", "goal_type",
         "action_head", "state_head", "flow_alpha_act", "flow_alpha_state",
+    ),
+    "playwm": (
+        "n_actions", "enc_channels", "enc_blocks", "phi_dim", "wm_channels", "wm_blocks", "critic_channels",
+        "critic_hidden", "critic_pool", "gamma", "prop_hidden", "prop_layers", "frameskip",
     ),
 }  # fmt: skip
 
@@ -89,6 +96,13 @@ def build_world_model(
         JEPAWorldModel or LeWAM (per `cfg["arch"]`) in train mode.
     """
     img_size, patch_size = cfg.get("img_size", 224), cfg.get("patch_size", 14)
+    if arch_of(cfg) == "playwm":
+        keys = ("enc_blocks", "phi_dim", "wm_channels", "wm_blocks", "critic_channels", "critic_hidden",
+                "critic_pool", "gamma", "prop_hidden", "prop_layers")  # fmt: skip
+        return PlayWM(
+            action_dim, cfg["n_actions"], img_size=img_size, enc_channels=tuple(cfg["enc_channels"]),
+            **{k: cfg[k] for k in keys},
+        ).to(device)  # fmt: skip
     if arch_of(cfg) == "lewam":
         encoder = ViTEncoder(
             img_size=img_size, patch_size=patch_size, embed_dim=cfg["embed_dim"], depth=cfg["enc_depth"],
