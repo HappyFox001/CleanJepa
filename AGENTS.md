@@ -15,24 +15,29 @@ Current layout (evolved progressively per [ROADMAP.md](ROADMAP.md)):
 ```text
 cleanjepa/            # Library: pure-PyTorch modeling core + lightweight universal infra
   configs/            # Typed dataclass schemas, YAML/JSON I/O, CLI overrides
-  models/             # Encoders (ViT, VideoViT, frozen DINOv2), predictors, JEPAWorldModel, LeWAM
+  models/             # ViT, VideoViT, DINOv2, MultimodalJEPA, predictors, JEPAWorldModel, LeWAM
   masking/            # Multi-block 2D/3D maskers and multi-view generators
+  optim/              # Muon optimizer and WSD/cosine/weight-decay/EMA schedules
   regularizers/       # SIGReg, RDMReg, VICReg, SADL, DSReg rotation head, EMA target encoder
+  systems/            # Activation checkpointing, FSDP2 wrapper, optional Triton SIGReg kernel
   planners/           # CEM, MPPI, gradient planner, LeWAM planner, MPC policy, build_planner
-  data/               # Datasets, matched pairs, episode splits, --data resolution (local or Hub)
+  data/               # Image, video, multimodal, and HDF5 datasets; --data resolution (local/Hub)
   worlds/             # Planning worlds behind one interface (toy square, Grid9, swm adapter)
   accel.py            # Fast math, determinism, compile, fused AdamW, GPU pixel normalization
   checkpoint.py       # Legacy v1 world-model checkpoints: build_world_model, load_world_model
   hub.py              # cleanjepa/v2 safetensors Hub format, from_pretrained, official weight loaders
+  probes.py           # Frozen feature/token extraction, weighted kNN, linear, and attentive probes
+  retrieval.py        # Multimodal retrieval (R@k, MedR) and zero-shot classification evaluation
   disentangle.py      # Post-hoc rotations of a frozen representation (DSReg, SplitJEPA), recovery scores
   distributed.py      # DDP setup and the differentiable all-gather
   evaluation.py       # Collapse diagnostics, rollout error
   provenance.py       # Run metadata, dataset fingerprints
   results.py          # cleanjepa.result/v1 result files
-  training.py         # Plain training helpers: resume checks, run dirs, epoch seeds, LR schedule
+  training.py         # Plain training helpers: resume checks, run dirs, epoch seeds, AMP, DDP/FSDP2
   utils.py            # eval_mode
-recipes/              # Explicit training, probing, planning, and benchmarking scripts; recipes import
-                      # only public library names, never another recipe
+configs/              # Flat YAML presets for Image, Video, and Multimodal JEPA recipes
+recipes/              # Explicit training, probing, retrieval, planning, and benchmarking scripts;
+                      # recipes import only public library names, never another recipe
 tests/                # One test file per area; shared fixtures in tests/helpers.py
 ```
 
@@ -63,10 +68,15 @@ PyTorch 2.1 (`test-min-versions`). CI is CPU-only.
 
 ## Architecture rules
 
+- **Minimal effective change & prompt pruning**: Make the minimal effective change for every
+  task; do not add speculative abstractions or duplicate helpers. When a unified module or recipe
+  supersedes an older script or code path, prune the redundant code and update tests/CI promptly
+  instead of keeping parallel implementations alive.
 - **Library (`cleanjepa/`)**:
   - Two-layer dependency policy:
-    - **Modeling core**: `models/`, `masking/`, `regularizers/`, and `planners/` remain strictly
-      pure PyTorch (`torch` only — no `einops`, no black-box wrappers, no third-party ML frameworks).
+    - **Modeling core**: `models/`, `masking/`, `optim/`, `regularizers/`, `planners/`,
+      `probes.py`, and `retrieval.py` remain strictly pure PyTorch (`torch` only — no `einops`, no
+      black-box wrappers, no third-party ML frameworks).
     - **Package core & optional extras**: `pip install cleanjepa` ships lightweight universal
       infrastructure (`torch`, `safetensors`, `huggingface_hub`, `pyyaml`, `numpy`) so
       `from_pretrained`, safetensors bundles, and YAML configs work out of the box. Heavy,
@@ -175,11 +185,14 @@ PyTorch 2.1 (`test-min-versions`). CI is CPU-only.
 ## Testing instructions
 
 - Add or update tests for every change, in the file for its area:
-  - `test_models.py`, `test_regularizers.py`, `test_planners.py`, `test_data.py`, `test_hub.py`
-  - `test_evaluation.py`, `test_train_wm.py`, `test_eval_wm.py`, `test_eval_latents.py`, `test_masked_recipes.py`,
+  - `test_configs.py`, `test_models.py`, `test_multimodal_models.py`, `test_masking.py`,
+    `test_optim.py`, `test_regularizers.py`, `test_systems.py`, `test_planners.py`, `test_hub.py`
+  - `test_data.py`, `test_vision_data.py`, `test_video_data.py`, `test_multimodal_data.py`
+  - `test_pretrain_image.py`, `test_pretrain_video.py`, `test_pretrain_multimodal.py`,
+    `test_eval_probe.py`, `test_eval_retrieval.py`
+  - `test_evaluation.py`, `test_train_wm.py`, `test_eval_wm.py`, `test_eval_latents.py`,
+    `test_masked_recipes.py`, `test_train_lewam.py`, `test_training.py`, `test_toy.py`,
     `test_infra.py`
-  - `test_train_lewam.py`
-  - `test_training.py`, `test_toy.py`
 - Prefer known-answer tests (closed forms, exact dynamics, hand-computed values) over shape and
   finiteness checks. Bugs here have passed shape-only tests before.
 - Recipe changes need an end-to-end test, and exact resume where the recipe supports resume.

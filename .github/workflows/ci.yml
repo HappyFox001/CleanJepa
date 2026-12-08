@@ -42,15 +42,20 @@ jobs:
       - name: Run unit tests
         run: pytest -v
 
-      - name: Smoke test training recipes
+      - name: Smoke test training and evaluation recipes
         run: |
           # The toy dataset from the Hub (downloaded once by the first command, then read from the cache)
           TOY=CleanJepa/toy-square/toy.h5
+          SMOKE_DIR=$(mktemp -d)
           python recipes/train_wm.py --data $TOY --preset toy --epochs 1 --batch-size 64 --log-every 100
-          python recipes/train_ijepa.py --data $TOY --img-size 16 --patch-size 4 --epochs 1 --batch-size 256 --embed-dim 32 --heads 4
-          python recipes/train_vjepa.py --data $TOY --frameskip 1 --epochs 1 --batch-size 64 --num-frames 4 --img-size 16 --patch-size 4 --embed-dim 32 --heads 4 --depth 2
           python recipes/train_vjepa2_ac.py --data $TOY --frameskip 1 --img-size 16 --patch-size 4 --epochs 1 --batch-size 64 --enc-dim 32 --enc-depth 1 --enc-heads 4 --pred-dim 48 --pred-depth 2 --pred-heads 4 --log-every 100
           python recipes/train_lewam.py --data $TOY --frameskip 1 --img-size 16 --patch-size 4 --embed-dim 32 --enc-depth 1 --enc-heads 4 --z-dim 32 --proj-hidden 64 --d-model 32 --depth 2 --epochs 1 --batch-size 64 --steps-per-epoch 20 --log-every 100
+          python recipes/pretrain_image.py --config configs/ijepa_vit_b.yaml --data.source synthetic --data.batch_size 16 --data.num_workers 0 --encoder.img_size 16 --encoder.patch_size 4 --encoder.embed_dim 32 --encoder.depth 1 --encoder.heads 4 --predictor.embed_dim 32 --predictor.pred_dim 32 --predictor.depth 1 --predictor.heads 4 --masking.num_targets 2 --masking.min_keep 2 --epochs 1 --save_dir "$SMOKE_DIR/ijepa" --system.device cpu --system.amp none
+          python recipes/pretrain_image.py --config configs/lejepa_vit_s.yaml --data.source synthetic --data.batch_size 16 --data.num_workers 0 --encoder.img_size 16 --encoder.patch_size 4 --encoder.embed_dim 32 --encoder.depth 1 --encoder.heads 4 --masking.num_global_views 2 --masking.num_local_views 2 --objective.num_proj 32 --objective.extra.proj_dim 16 --objective.extra.proj_hidden_dim 32 --epochs 1 --save_dir "$SMOKE_DIR/lejepa" --system.device cpu --system.amp none
+          python recipes/pretrain_video.py --config configs/vjepa_vit_s_wsd.yaml --data.source synthetic --data.batch_size 8 --data.num_workers 0 --encoder.num_frames 4 --encoder.tubelet_size 2 --encoder.img_size 16 --encoder.patch_size 4 --encoder.embed_dim 32 --encoder.depth 1 --encoder.heads 4 --predictor.embed_dim 32 --predictor.pred_dim 32 --predictor.depth 1 --predictor.heads 4 --masking.num_targets 2 --masking.min_keep 2 --epochs 1 --save_dir "$SMOKE_DIR/vjepa" --system.device cpu --system.amp none
+          python recipes/pretrain_multimodal.py --config configs/vljepa_base.yaml --data.source synthetic --data.batch_size 16 --data.num_workers 0 --encoder.img_size 16 --encoder.patch_size 4 --encoder.embed_dim 32 --encoder.depth 1 --encoder.heads 4 --predictor.embed_dim 32 --predictor.pred_dim 32 --predictor.depth 1 --predictor.heads 4 --predictor.mlp_dim 64 --predictor.extra.latent_dim 32 --predictor.extra.text_vocab_size 256 --predictor.extra.text_max_seq_len 16 --predictor.extra.text_embed_dim 32 --predictor.extra.text_depth 1 --predictor.extra.text_heads 4 --objective.num_proj 32 --epochs 1 --save_dir "$SMOKE_DIR/vljepa" --system.device cpu --system.amp none
+          python recipes/eval_probe.py --synthetic --synthetic-train-samples 32 --synthetic-val-samples 16 --img-size 16 --patch-size 8 --embed-dim 24 --depth 1 --heads 3 --probe-epochs 3 --attentive-epochs 3 --device cpu --out "$SMOKE_DIR/probe.json"
+          python recipes/eval_retrieval.py --synthetic --synthetic-samples 24 --img-size 16 --patch-size 8 --embed-dim 24 --depth 1 --heads 3 --vocab-size 256 --device cpu --out "$SMOKE_DIR/retrieval.json"
 
   # The oldest versions pyproject.toml promises (python >= 3.10, torch >= 2.1). A separate job keeps
   # the required "test" check name unchanged.
