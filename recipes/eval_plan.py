@@ -10,6 +10,10 @@ its world reaches the goal at any step; the episode then stops. Results use the
 Worlds (`--env`), each with its own task protocol, in its class docstring:
   toy           `ToyPlanningWorld`: reach a position in the toy square world (exact dynamics).
   grid9-l0..l5  `Grid9PlanningWorld`: reach a cell in a Grid9 level after a 12-move random walk.
+                `--far` uses the harder distant-goal protocol (walk 200, at least 12 cells away;
+                L0 gets a 16-step budget) and warm-starts CEM. It is defined for L0, L1, L2, and
+                L4 only: on L3 the block rarely moves 12 cells, and on L5 the lookup baseline still
+                solves almost every task, so neither level would measure distant-goal planning.
   pusht, tworoom, reacher, cube
                 `SwmPlanningWorld`: LeWM's evaluation in stable-worldmodel, with start and goal
                 states from `--data` (`cleanjepa.worlds.swm` lists its differences from LeWM's
@@ -85,6 +89,9 @@ from cleanjepa.worlds.grid9 import LEVELS
 from cleanjepa.worlds.swm import ENV_PRESETS
 
 GRID9_ENVS = tuple(f"grid9-{level}" for level in LEVELS)
+# Distant goals only measure planning where the baselines do not already solve the level: L3's block
+# rarely moves 12 cells (many tasks start at their goal), and L5's lookup still solves almost all.
+FAR_ENVS = ("grid9-l0", "grid9-l1", "grid9-l2", "grid9-l4")
 ENVS = ("toy", *GRID9_ENVS, *ENV_PRESETS)
 
 # Defaults of the flags left unset, per world family.
@@ -139,6 +146,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     grid9 = p.add_argument_group("grid9")
     grid9.add_argument("--walk", type=int, default=12, help="Random moves from the start to the goal.")
     grid9.add_argument("--min-dist", type=int, default=None, help="Least goal distance in cells (default: 4, L3: 2).")
+    grid9.add_argument("--far", action="store_true",
+                       help="Distant Grid9 goals (L0/L1/L2/L4): walk 200, min-dist 12, L0 budget 16; "
+                            "CEM warm-starts.")  # fmt: skip
     swm = p.add_argument_group("swm")
     swm.add_argument("--goal-offset", type=int, default=None, help="Steps from start to goal (preset: 25).")
     swm.add_argument("--receding-horizon", type=int, default=None, help="Blocks executed per plan (preset: 5).")
@@ -161,6 +171,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             setattr(args, key, value)
     if args.topk is None:
         args.topk = max(1, args.num_samples // 10)
+    if args.far:
+        if kind != "grid9":
+            p.error("--far applies to --env grid9-<level> only")
+        if args.env not in FAR_ENVS:
+            reason = {
+                "grid9-l3": "a 200-move random walk rarely moves the block 12 cells, so tasks often start at their goal",
+                "grid9-l5": "the lookup baseline still solves almost every task",
+            }.get(args.env, "the distant-goal protocol is not defined for this level")
+            p.error(f"--far is not defined for {args.env}: {reason}.")
+        args.walk, args.min_dist = 200, 12
+        if args.env == "grid9-l0":
+            args.budget = 16
+        if args.planner == "cem":
+            args.warm_start = True
     if args.warm_start and args.planner != "cem":
         p.error("--warm-start is implemented for --planner cem only")
     if kind == "swm" and not 1 <= args.receding_horizon <= args.horizon:
@@ -259,7 +283,7 @@ def main(argv: list[str] | None = None) -> None:
     world = make_world(args)
     config: dict[str, object] = {k: getattr(args, k) for k in (
         "env", "ckpt", "planner", "num_eval", "horizon", "budget", "num_samples", "n_steps", "topk",
-        "warm_start", "amp", "seed",
+        "warm_start", "far", "amp", "seed",
     )}  # fmt: skip
     config.update(world.protocol)
     if args.planner == "mppi":
