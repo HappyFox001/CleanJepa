@@ -1181,13 +1181,22 @@ def test_push_to_hub_mocked_hf_api_and_round_trip(
 
     # 2. Auto-inferred config (`config=None`) works for built-in CleanJepa modules.
     ac_pred = ACPredictor(
-        embed_dim=16, action_dim=4, grid_size=(2, 2), state_dim=3, pred_dim=24, depth=2, heads=2
+        embed_dim=16,
+        action_dim=4,
+        grid_size=(2, 2),
+        state_dim=3,
+        pred_dim=24,
+        depth=2,
+        heads=2,
+        rope_layout="block",
     ).eval()
     url_ac = push_to_hub(ac_pred, "CleanJepa/test-ac-pred")
     assert url_ac == "https://huggingface.co/CleanJepa/test-ac-pred"
     reloaded_ac, bundle_ac = from_pretrained(uploaded_snapshots[1], return_config=True)
     assert isinstance(reloaded_ac, ACPredictor)
+    assert reloaded_ac.rope_layout == "block"
     assert bundle_ac["kind"] == "predictor"
+    assert bundle_ac["config"]["rope_layout"] == "block"
     _assert_state_dicts_equal(ac_pred, reloaded_ac)
     z = torch.randn(1, 2, 4, 16)
     act = torch.randn(1, 2, 4)
@@ -1427,20 +1436,19 @@ def test_official_vjepa2_ac_conversion_inference_and_parity(
     z = torch.randn(2, 3, 6, 32)
     act = torch.randn(2, 3, 7)
     states = torch.randn(2, 3, 7)
-    if hasattr(loaded, "rope_layout"):
-        assert loaded.rope_layout == "block"
-        with torch.no_grad():
-            assert torch.allclose(ref(z, act, states), loaded(z, act, states), atol=1e-5, rtol=1e-5)
+    assert loaded.rope_layout == "block"
+    with torch.no_grad():
+        assert torch.allclose(ref(z, act, states), loaded(z, act, states), atol=1e-5, rtol=1e-5)
 
-        # Round-trip through cleanjepa/v2 preserves rope_layout="block" and exact outputs.
-        bundle_dir = save_pretrained(loaded, tmp_path / "vjepa2_ac_v2")
-        reloaded, bundle = from_pretrained(bundle_dir, return_config=True)
-        assert isinstance(reloaded, ACPredictor)
-        assert reloaded.rope_layout == "block"
-        assert bundle["config"]["rope_layout"] == "block"
-        _assert_state_dicts_equal(loaded, reloaded)
-        with torch.no_grad():
-            assert torch.equal(loaded(z, act, states), reloaded(z, act, states))
+    # Round-trip through cleanjepa/v2 preserves rope_layout="block" and exact outputs.
+    bundle_dir = save_pretrained(loaded, tmp_path / "vjepa2_ac_v2")
+    reloaded, bundle = from_pretrained(bundle_dir, return_config=True)
+    assert isinstance(reloaded, ACPredictor)
+    assert reloaded.rope_layout == "block"
+    assert bundle["config"]["rope_layout"] == "block"
+    _assert_state_dicts_equal(loaded, reloaded)
+    with torch.no_grad():
+        assert torch.equal(loaded(z, act, states), reloaded(z, act, states))
 
     # 3. Checkpoint without state_encoder infers state_dim=0 and runs without states.
     ref_nostate = _OfficialVJEPA2ACPredictor(
@@ -1455,13 +1463,13 @@ def test_official_vjepa2_ac_conversion_inference_and_parity(
     ).eval()
     loaded_nostate = load_official_vjepa2_ac_predictor(ref_nostate.state_dict(), grid_size=(2, 2))
     assert loaded_nostate.state_dim == 0 and loaded_nostate.state_encoder is None
+    assert loaded_nostate.rope_layout == "block"
     z_ns = torch.randn(1, 2, 4, 16)
     act_ns = torch.randn(1, 2, 4)
-    if hasattr(loaded_nostate, "rope_layout"):
-        with torch.no_grad():
-            assert torch.allclose(
-                ref_nostate(z_ns, act_ns), loaded_nostate(z_ns, act_ns), atol=1e-5, rtol=1e-5
-            )
+    with torch.no_grad():
+        assert torch.allclose(
+            ref_nostate(z_ns, act_ns), loaded_nostate(z_ns, act_ns), atol=1e-5, rtol=1e-5
+        )
 
     # 4. Built-in `vjepa2-ac-vitg` alias loads through `from_pretrained` (mocked download + cache).
     ref_alias = _OfficialVJEPA2ACPredictor(
@@ -1488,12 +1496,23 @@ def test_official_vjepa2_ac_conversion_inference_and_parity(
         "vjepa2-ac-vitg", cache_dir=cache_dir, return_config=True
     )
     assert isinstance(pred_alias, ACPredictor)
+    assert pred_alias.rope_layout == "block"
     assert meta_alias["alias"] == "vjepa2-ac-vitg"
     assert meta_alias["kind"] == "predictor"
     assert len(downloads) == 1
     pred_alias_cached = from_pretrained("vjepa2-ac-vitg", cache_dir=cache_dir)
     assert len(downloads) == 1
     _assert_state_dicts_equal(pred_alias, pred_alias_cached)
+    z_alias = torch.randn(1, 2, 256, 32)
+    act_alias = torch.randn(1, 2, 7)
+    st_alias = torch.randn(1, 2, 7)
+    with torch.no_grad():
+        assert torch.allclose(
+            ref_alias(z_alias, act_alias, st_alias),
+            pred_alias(z_alias, act_alias, st_alias),
+            atol=1e-5,
+            rtol=1e-5,
+        )
 
     # 5. Error handling.
     with pytest.raises(ValueError, match="empty"):

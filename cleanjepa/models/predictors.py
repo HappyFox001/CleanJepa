@@ -144,6 +144,7 @@ def _build_ac(cfg: Mapping[str, object]) -> nn.Module:
         depth=int(cfg.get("depth", 24)),
         heads=int(cfg.get("heads", 16)),
         mlp_ratio=float(cfg.get("mlp_ratio", 4.0)),
+        rope_layout=str(cfg.get("rope_layout", "interleaved")),
     )
 
 

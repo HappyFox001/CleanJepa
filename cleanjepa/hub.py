@@ -795,31 +795,6 @@ def _build_predictor_from_config(cfg: Mapping[str, Any]) -> nn.Module:
                 _set_layernorm_eps(model, desired_eps)
             if "pos_embed_type" not in pred_params and desired_pos == "sincos":
                 model.pos_embed.requires_grad_(False)
-    elif name == "ac" and isinstance(model, ACPredictor):
-        ac_params = inspect.signature(ACPredictor.__init__).parameters
-        desired_layout = (
-            str(flat["rope_layout"])
-            if "rope_layout" in flat
-            else getattr(model, "rope_layout", "interleaved")
-        )
-        if desired_layout != getattr(model, "rope_layout", "interleaved"):
-            grid = flat["grid_size"]
-            grid_size: int | tuple[int, int] = (
-                tuple(int(v) for v in grid) if isinstance(grid, (list, tuple)) else int(grid)
-            )
-            ac_kwargs: dict[str, Any] = {
-                "embed_dim": int(flat["embed_dim"]),
-                "action_dim": int(flat["action_dim"]),
-                "grid_size": grid_size,
-                "state_dim": int(flat.get("state_dim", 0)),
-                "pred_dim": int(flat.get("pred_dim", 1024)),
-                "depth": int(flat.get("depth", 24)),
-                "heads": int(flat.get("heads", 16)),
-                "mlp_ratio": float(flat.get("mlp_ratio", 4.0)),
-            }
-            if "rope_layout" in ac_params:
-                ac_kwargs["rope_layout"] = desired_layout
-            model = ACPredictor(**ac_kwargs)
     return model
 
 
@@ -1964,21 +1939,17 @@ def load_official_vjepa2_ac_predictor(
             f"Cannot infer attention head count for pred_dim={pred_dim}; pass heads= explicitly."
         )
 
-    ac_params = inspect.signature(ACPredictor.__init__).parameters
-    kwargs: dict[str, Any] = {
-        "embed_dim": embed_dim,
-        "action_dim": action_dim,
-        "grid_size": grid_size,
-        "state_dim": state_dim,
-        "pred_dim": pred_dim,
-        "depth": depth,
-        "heads": int(resolved_heads),
-        "mlp_ratio": mlp_ratio,
-    }
-    if "rope_layout" in ac_params:
-        kwargs["rope_layout"] = rope_layout
-
-    predictor = ACPredictor(**kwargs)
+    predictor = ACPredictor(
+        embed_dim=embed_dim,
+        action_dim=action_dim,
+        grid_size=grid_size,
+        state_dim=state_dim,
+        pred_dim=pred_dim,
+        depth=depth,
+        heads=int(resolved_heads),
+        mlp_ratio=mlp_ratio,
+        rope_layout=rope_layout,
+    )
     predictor.load_state_dict(converted, strict=strict)
     predictor = predictor.to(device)
     predictor.eval()
