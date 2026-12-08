@@ -337,7 +337,8 @@ def load_encoder_checkpoint(
         encoder = _extract_encoder_module(model, which=which).to(device).eval()
         if isinstance(cfg, Mapping):
             inner_cfg = cfg["config"] if isinstance(cfg.get("config"), Mapping) else cfg
-            enc_cfg = dict(inner_cfg.get("encoder", inner_cfg))
+            enc_sub = inner_cfg.get("encoder")
+            enc_cfg = dict(enc_sub) if isinstance(enc_sub, Mapping) else dict(inner_cfg)
         else:
             enc_cfg = {}
         extra = enc_cfg.pop("extra", None)
@@ -355,10 +356,8 @@ def load_encoder_checkpoint(
         "config" in payload and ("encoder" in payload or "target" in payload)
     ):
         raw_cfg = payload["config"]
-        if isinstance(raw_cfg, Mapping) and "encoder" in raw_cfg:
-            enc_cfg = dict(raw_cfg["encoder"])
-        else:
-            enc_cfg = dict(raw_cfg)
+        enc_sub = raw_cfg.get("encoder") if isinstance(raw_cfg, Mapping) else None
+        enc_cfg = dict(enc_sub) if isinstance(enc_sub, Mapping) else dict(raw_cfg)
         extra = enc_cfg.pop("extra", None)
         if isinstance(extra, Mapping):
             enc_cfg = {**extra, **enc_cfg}

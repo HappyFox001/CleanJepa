@@ -875,3 +875,54 @@ def test_eval_probe_loads_pretrain_video_vjepa_and_build_video_dataset(monkeypat
     assert parsed["schema"] == SCHEMA
     assert parsed["data"]["num_classes"] == 3 and parsed["data"]["num_frames"] == 4
     assert "attentive_top1" in parsed["metrics"] and "random/attentive_top1" in parsed["metrics"]
+
+
+def test_eval_probe_loads_flat_string_encoder_config_v2_bundle_and_ckpt(tmp_path):
+    from cleanjepa import save_pretrained
+
+    eval_probe = _load_recipe("eval_probe")
+    device = torch.device("cpu")
+
+    torch.manual_seed(0)
+    enc = ViTEncoder(
+        img_size=16,
+        patch_size=8,
+        embed_dim=24,
+        depth=1,
+        heads=2,
+        use_cls_token=False,
+        pos_embed_type="sincos",
+        norm_eps=1e-6,
+    )
+    flat_cfg = {
+        "encoder": "vit",
+        "img_size": 16,
+        "patch_size": 8,
+        "embed_dim": 24,
+        "depth": 1,
+        "heads": 2,
+        "use_cls_token": False,
+        "pos_embed_type": "sincos",
+        "norm_eps": 1e-6,
+    }
+
+    # 1. Real cleanjepa/v2 directory bundle whose inner config has string "encoder": "vit".
+    bundle_dir = tmp_path / "flat_v2_bundle"
+    save_pretrained(enc, bundle_dir, config=flat_cfg, kind="encoder")
+    loaded, loaded_cfg = eval_probe.load_encoder_checkpoint(str(bundle_dir), device)
+    assert loaded_cfg["encoder"] == "vit" and loaded_cfg["embed_dim"] == 24
+    assert all(torch.equal(loaded.state_dict()[k], enc.state_dict()[k]) for k in enc.state_dict())
+    rand_enc = eval_probe.make_random_baseline_encoder(loaded, loaded_cfg, device, seed=5)
+    assert isinstance(rand_enc, ViTEncoder) and rand_enc.use_cls_token is False
+
+    # 2. .pt checkpoint whose top-level "config" is also a flat mapping with "encoder": "vit".
+    flat_ckpt = tmp_path / "flat_ckpt.pt"
+    torch.save(
+        {"format": "cleanjepa.pretrain_image/v1", "config": flat_cfg, "encoder": enc.state_dict()},
+        flat_ckpt,
+    )
+    loaded_pt, loaded_pt_cfg = eval_probe.load_encoder_checkpoint(str(flat_ckpt), device)
+    assert loaded_pt_cfg["encoder"] == "vit" and loaded_pt_cfg["embed_dim"] == 24
+    assert all(
+        torch.equal(loaded_pt.state_dict()[k], enc.state_dict()[k]) for k in enc.state_dict()
+    )
