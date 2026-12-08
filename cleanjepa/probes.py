@@ -1,4 +1,4 @@
-"""Frozen-representation evaluation: feature extraction, kNN, linear, and attentive probes.
+"""Frozen-representation evaluation: feature extraction, kNN, linear, attentive, and dense probes.
 
 Implements standard self-supervised visual and spatiotemporal evaluation protocols in pure PyTorch
 (`torch` only):
@@ -10,6 +10,9 @@ Implements standard self-supervised visual and spatiotemporal evaluation protoco
     explicit SGD + cosine annealing (MAE / DINO / I-JEPA linear probe protocol).
   - `AttentiveProbe` / `attentive_probe_evaluate`: V-JEPA / V-JEPA 2 (Bardes et al.) cross-attention
     readout probe with a learned query token attending over frozen patch/tubelet token sequences.
+  - `extract_patch_grids` / `DenseLinearProbe` / `train_dense_probe` / `eval_dense_probe`: DINOv2
+    (Oquab et al. 2023) linear dense probe, a per-patch `1x1 Conv2d` on normalized frozen patch
+    grids with bilinear upsampling, scored with pixel accuracy + mIoU or R^2 + RMSE.
 """
 
 from __future__ import annotations
@@ -787,3 +790,349 @@ def attentive_probe_evaluate(
         "top5": 100.0 * top5_correct / n_val,
         "val_loss": val_loss_sum / n_val,
     }
+
+
+_VALID_DENSE_TASKS = ("classification", "regression")
+_VALID_DENSE_NORMS = ("batchnorm", "layernorm")
+
+
+def _tokens_to_patch_grid(encoder: nn.Module, tokens: torch.Tensor) -> torch.Tensor:
+    """Reshape patch/tubelet tokens `(B, N, D)` into a spatial grid `(B, H_p, W_p, D)`.
+
+    Video encoders exposing `t_grid` / `h_grid` / `w_grid` return `N = T_p * H_p * W_p` tubelet
+    tokens in `(t, h, w)` raster order; they are averaged over `T_p` so the grid is clip-level
+    spatial. Image encoders use `grid_size` when present, else a square `N = H_p * W_p`.
+    """
+    B, N, D = tokens.shape
+    t_grid = getattr(encoder, "t_grid", None)
+    h_grid = getattr(encoder, "h_grid", None)
+    w_grid = getattr(encoder, "w_grid", None)
+    if all(isinstance(g, int) for g in (t_grid, h_grid, w_grid)):
+        if N != t_grid * h_grid * w_grid:
+            raise ValueError(f"Expected {t_grid}*{h_grid}*{w_grid} tubelet tokens, got N={N}")
+        return tokens.reshape(B, t_grid, h_grid, w_grid, D).mean(dim=1)  # (B, H_p, W_p, D)
+
+    grid = getattr(encoder, "grid_size", None)
+    side = grid if isinstance(grid, int) else round(N**0.5)
+    if side * side != N:
+        raise ValueError(
+            f"Cannot reshape N={N} patch tokens into a square grid; the encoder needs a "
+            "`grid_size` (image) or `t_grid`/`h_grid`/`w_grid` (video) attribute"
+        )
+    return tokens.reshape(B, side, side, D)  # (B, H_p, W_p, D)
+
+
+@torch.no_grad()
+def extract_patch_grids(
+    encoder: nn.Module,
+    dataloader: Iterable[Any],
+    device: torch.device | str = "cpu",
+    amp: str = "none",
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Extract frozen FP32 patch grids `(N, H_p, W_p, D)` and dense targets for `DenseLinearProbe`.
+
+    Runs `encoder` under `eval_mode` and `torch.no_grad()` with the same input handling as
+    `extract_features`. Video tubelet tokens are averaged over the temporal grid. Dense targets
+    are returned unchanged, at their own resolution.
+
+    Args:
+        encoder: Frozen `ViTEncoder`, `VideoViTEncoder`, or any encoder returning patch tokens
+            `(B, N, D)` that form a square grid.
+        dataloader: Iterable yielding `(inputs, targets)` tuples or mappings, where `targets` are
+            integer masks `(B, H, W)` or float maps `(B, H, W)` / `(B, C, H, W)`.
+        device: Target compute device for the forward pass.
+        amp: Autocast precision for the forward pass: `"none"`, `"bf16"`, or `"fp16"`.
+
+    Returns:
+        Tuple `(grids, targets)` on CPU:
+            - `grids`: `(N, H_p, W_p, D)` float32 tensor.
+            - `targets`: `(N, H, W)` or `(N, C, H, W)` tensor with the dataloader's dtype.
+    """
+    if amp not in _VALID_AMPS:
+        raise ValueError(f"Unknown amp={amp!r}; expected one of {_VALID_AMPS}")
+
+    dev = torch.device(device)
+    accepts_rt = _accepts_return_tokens(encoder)
+    enc_img_size = _encoder_img_size(encoder)
+
+    grid_chunks: list[torch.Tensor] = []
+    target_chunks: list[torch.Tensor] = []
+
+    with eval_mode(encoder), torch.no_grad():
+        for batch in dataloader:
+            inputs, targets = _unpack_batch(batch)
+            prepared = _prepare_batch_inputs(inputs, encoder, dev, enc_img_size)
+            with _autocast_context(dev, amp):
+                tokens = _encode_token_batch(encoder, prepared, accepts_rt)
+            grid_chunks.append(_tokens_to_patch_grid(encoder, tokens.detach().float()).cpu())
+            target_chunks.append(targets.detach().cpu())
+
+    if not grid_chunks:
+        raise ValueError("dataloader yielded no batches")
+
+    return torch.cat(grid_chunks, dim=0), torch.cat(target_chunks, dim=0)
+
+
+class DenseLinearProbe(nn.Module):
+    """Per-patch linear head on frozen patch grids, upsampled bilinearly to the target size.
+
+    Follows the DINOv2 (Oquab et al. 2023) linear segmentation protocol: a parameter-free
+    normalization followed by a `1x1 Conv2d` maps each frozen patch embedding to per-class
+    logits (or regression outputs), which are bilinearly upsampled to the label resolution.
+    The head sees one patch at a time, so it only succeeds if the spatial structure is already
+    present in the frozen patch tokens.
+
+    Args:
+        embed_dim: Patch embedding dimension `D`.
+        num_outputs: Number of classes for dense classification, or output channels for dense
+            regression.
+        norm: `"batchnorm"` (`BatchNorm2d(affine=False)`) or `"layernorm"`
+            (`LayerNorm(elementwise_affine=False)` over `D` per patch).
+    """
+
+    def __init__(self, embed_dim: int, num_outputs: int, norm: str = "batchnorm") -> None:
+        super().__init__()
+        if embed_dim < 1:
+            raise ValueError(f"embed_dim must be >= 1, got {embed_dim}")
+        if num_outputs < 1:
+            raise ValueError(f"num_outputs must be >= 1, got {num_outputs}")
+        if norm not in _VALID_DENSE_NORMS:
+            raise ValueError(f"Unknown norm={norm!r}; expected one of {_VALID_DENSE_NORMS}")
+        self.embed_dim = embed_dim
+        self.num_outputs = num_outputs
+        self.norm_type = norm
+        if norm == "batchnorm":
+            self.norm: nn.Module = nn.BatchNorm2d(embed_dim, affine=False)
+        else:
+            self.norm = nn.LayerNorm(embed_dim, elementwise_affine=False)
+        self.head = nn.Conv2d(embed_dim, num_outputs, kernel_size=1)
+
+    def forward(self, grid: torch.Tensor, out_size: tuple[int, int] | None = None) -> torch.Tensor:
+        """Map patch grids `(B, H_p, W_p, D)` to dense outputs `(B, num_outputs, H, W)`.
+
+        Args:
+            grid: `(B, H_p, W_p, D)` frozen patch embeddings.
+            out_size: Target `(H, W)`; outputs stay at `(H_p, W_p)` when `None`.
+        """
+        if grid.ndim != 4 or grid.size(-1) != self.embed_dim:
+            raise ValueError(
+                f"Expected grid of shape (B, H_p, W_p, {self.embed_dim}), got {tuple(grid.shape)}"
+            )
+        if self.norm_type == "layernorm":
+            x = self.norm(grid).permute(0, 3, 1, 2)  # (B, D, H_p, W_p)
+        else:
+            x = self.norm(grid.permute(0, 3, 1, 2))  # (B, D, H_p, W_p)
+        out = self.head(x)  # (B, num_outputs, H_p, W_p)
+        if out_size is not None and tuple(out.shape[-2:]) != tuple(out_size):
+            out = F.interpolate(out, size=tuple(out_size), mode="bilinear", align_corners=False)
+        return out
+
+
+def _check_dense_inputs(
+    grids: torch.Tensor, targets: torch.Tensor, task: str, name: str
+) -> torch.Tensor:
+    """Validate `(N, H_p, W_p, D)` grids against dense targets; return targets in loss layout."""
+    if task not in _VALID_DENSE_TASKS:
+        raise ValueError(f"Unknown task={task!r}; expected one of {_VALID_DENSE_TASKS}")
+    if grids.ndim != 4:
+        raise ValueError(f"{name} grids must be 4D (N, H_p, W_p, D), got {tuple(grids.shape)}")
+    if grids.size(0) == 0:
+        raise ValueError(f"{name} grids must be non-empty")
+    if targets.size(0) != grids.size(0):
+        raise ValueError(f"{name} targets have {targets.size(0)} samples, grids {grids.size(0)}")
+    if task == "classification":
+        if targets.ndim != 3:
+            raise ValueError(
+                f"{name} classification targets must be (N, H, W), got {tuple(targets.shape)}"
+            )
+        return targets.long()
+    if targets.ndim == 3:
+        targets = targets.unsqueeze(1)  # (N, 1, H, W)
+    if targets.ndim != 4:
+        raise ValueError(
+            f"{name} regression targets must be (N, H, W) or (N, C, H, W), "
+            f"got {tuple(targets.shape)}"
+        )
+    return targets.float()
+
+
+def train_dense_probe(
+    train_grids: torch.Tensor,
+    train_targets: torch.Tensor,
+    num_outputs: int,
+    task: str = "classification",
+    norm: str = "batchnorm",
+    epochs: int = 20,
+    lr: float = 1e-3,
+    weight_decay: float = 1e-4,
+    batch_size: int = 32,
+    ignore_index: int = 255,
+    seed: int = 0,
+    device: torch.device | str | None = None,
+) -> DenseLinearProbe:
+    """Train a `DenseLinearProbe` on frozen patch grids with an explicit AdamW + cosine loop.
+
+    Classification uses per-pixel cross-entropy (skipping `ignore_index`); regression uses MSE.
+    Outputs are upsampled to the target resolution before the loss. Seeding is isolated, so
+    repeated calls with the same `seed` give identical probes without mutating global RNG.
+
+    Args:
+        train_grids: `(N, H_p, W_p, D)` frozen patch grids.
+        train_targets: `(N, H, W)` integer masks in `[0, num_outputs)` (classification) or
+            `(N, H, W)` / `(N, C, H, W)` float maps with `C = num_outputs` (regression).
+        num_outputs: Number of classes or regression channels.
+        task: `"classification"` or `"regression"`.
+        norm: `"batchnorm"` or `"layernorm"` (see `DenseLinearProbe`).
+        epochs: Number of training epochs.
+        lr: Initial AdamW learning rate (cosine-annealed to 0).
+        weight_decay: AdamW weight decay.
+        batch_size: Mini-batch size.
+        ignore_index: Mask value skipped by the classification loss.
+        seed: Seed controlling head initialization and epoch shuffling.
+        device: Optional compute device (defaults to `train_grids.device`).
+
+    Returns:
+        The trained `DenseLinearProbe` in eval mode.
+    """
+    targets = _check_dense_inputs(train_grids, train_targets, task, "train")
+    if task == "classification" and num_outputs < 2:
+        raise ValueError(f"num_outputs must be >= 2 for classification, got {num_outputs}")
+    if task == "regression" and targets.size(1) != num_outputs:
+        raise ValueError(
+            f"Regression targets have {targets.size(1)} channels, num_outputs={num_outputs}"
+        )
+    if epochs < 1:
+        raise ValueError(f"epochs must be >= 1, got {epochs}")
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+
+    dev = torch.device(device) if device is not None else train_grids.device
+    n_train = train_grids.size(0)
+    eff_batch = min(batch_size, n_train)
+    out_size = (int(targets.size(-2)), int(targets.size(-1)))
+
+    train_x = train_grids.detach().to(device=dev, dtype=torch.float32)
+    train_y = targets.detach().to(dev)
+
+    fork_devices = [dev] if dev.type == "cuda" else []
+    with torch.random.fork_rng(devices=fork_devices):
+        torch.manual_seed(seed)
+        probe = DenseLinearProbe(train_x.size(-1), num_outputs, norm=norm).to(dev)
+
+    optimizer = torch.optim.AdamW(probe.parameters(), lr=lr, weight_decay=weight_decay)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
+    perm_gen = torch.Generator().manual_seed(seed)
+
+    with disable_autocast(dev):
+        probe.train()
+        for _ in range(epochs):
+            perm = torch.randperm(n_train, generator=perm_gen)
+            if dev.type != "cpu":
+                perm = perm.to(dev)
+            for start in range(0, n_train, eff_batch):
+                idx = perm[start : start + eff_batch]
+                outputs = probe(train_x[idx], out_size=out_size)  # (b, C, H, W)
+                if task == "classification":
+                    loss = F.cross_entropy(outputs, train_y[idx], ignore_index=ignore_index)
+                else:
+                    loss = F.mse_loss(outputs, train_y[idx])
+                optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                optimizer.step()
+            scheduler.step()
+    probe.eval()
+    return probe
+
+
+@torch.no_grad()
+def eval_dense_probe(
+    probe: DenseLinearProbe,
+    val_grids: torch.Tensor,
+    val_targets: torch.Tensor,
+    task: str = "classification",
+    ignore_index: int = 255,
+    batch_size: int = 64,
+    device: torch.device | str | None = None,
+) -> dict[str, float]:
+    """Evaluate a `DenseLinearProbe` with standard dense metrics accumulated over all pixels.
+
+    Classification: pixel accuracy and mean IoU (percent) from one confusion matrix over the
+    whole split, skipping `ignore_index` pixels; mIoU averages over classes that appear in the
+    targets or predictions. Regression: `R^2` (one minus residual over total sum of squares, per
+    output channel, averaged over channels) and `RMSE`.
+
+    Args:
+        probe: Trained `DenseLinearProbe`.
+        val_grids: `(N, H_p, W_p, D)` frozen patch grids.
+        val_targets: Dense targets in the layout `train_dense_probe` accepts.
+        task: `"classification"` or `"regression"`.
+        ignore_index: Mask value skipped by classification metrics.
+        batch_size: Evaluation chunk size.
+        device: Optional compute device (defaults to the probe's device).
+
+    Returns:
+        Classification: `{"pixel_acc", "miou", "val_loss"}` (`val_loss` is mean cross-entropy).
+        Regression: `{"r2", "rmse", "val_loss"}` (`val_loss` is mean squared error).
+    """
+    targets = _check_dense_inputs(val_grids, val_targets, task, "val")
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+    dev = torch.device(device) if device is not None else next(probe.parameters()).device
+    n_val = val_grids.size(0)
+    out_size = (int(targets.size(-2)), int(targets.size(-1)))
+    c = probe.num_outputs
+
+    with eval_mode(probe), disable_autocast(dev):
+        if task == "classification":
+            confusion = torch.zeros(c * c, dtype=torch.float64, device=dev)
+            loss_sum, n_valid = 0.0, 0
+            for start in range(0, n_val, batch_size):
+                x = val_grids[start : start + batch_size].to(device=dev, dtype=torch.float32)
+                y = targets[start : start + batch_size].to(dev)
+                logits = probe(x, out_size=out_size)  # (b, C, H, W)
+                valid = y != ignore_index
+                true = y[valid]
+                if true.numel() == 0:
+                    continue
+                if int(true.min().item()) < 0 or int(true.max().item()) >= c:
+                    raise ValueError(f"Mask values must lie in [0, {c}) or equal ignore_index")
+                loss_sum += float(
+                    F.cross_entropy(logits, y, ignore_index=ignore_index, reduction="sum").item()
+                )
+                n_valid += true.numel()
+                pred = logits.argmax(dim=1)[valid]
+                confusion += torch.bincount(true * c + pred, minlength=c * c).to(confusion.dtype)
+            if n_valid == 0:
+                raise ValueError("val_targets contain no pixels other than ignore_index")
+            conf = confusion.reshape(c, c)  # rows: target class, columns: predicted class
+            tp = conf.diagonal()
+            union = conf.sum(dim=0) + conf.sum(dim=1) - tp
+            present = union > 0
+            return {
+                "pixel_acc": 100.0 * float(tp.sum().item()) / n_valid,
+                "miou": 100.0 * float((tp[present] / union[present]).mean().item()),
+                "val_loss": loss_sum / n_valid,
+            }
+
+        # Regression: per-channel float64 sums, so the total sum of squares is exact over the split.
+        sq_err = torch.zeros(c, dtype=torch.float64, device=dev)
+        y_sum = torch.zeros(c, dtype=torch.float64, device=dev)
+        y_sq_sum = torch.zeros(c, dtype=torch.float64, device=dev)
+        n_pix = 0
+        for start in range(0, n_val, batch_size):
+            x = val_grids[start : start + batch_size].to(device=dev, dtype=torch.float32)
+            y = targets[start : start + batch_size].to(dev).double()
+            if y.size(1) != c:
+                raise ValueError(f"Regression targets have {y.size(1)} channels, probe outputs {c}")
+            pred = probe(x, out_size=out_size).double()  # (b, C, H, W)
+            sq_err += (pred - y).pow(2).sum(dim=(0, 2, 3))
+            y_sum += y.sum(dim=(0, 2, 3))
+            y_sq_sum += y.pow(2).sum(dim=(0, 2, 3))
+            n_pix += y.size(0) * y.size(2) * y.size(3)
+        sst = (y_sq_sum - y_sum.pow(2) / n_pix).clamp_min(1e-12)
+        mse = float(sq_err.sum().item()) / (n_pix * c)
+        return {
+            "r2": float((1.0 - sq_err / sst).mean().item()),
+            "rmse": mse**0.5,
+            "val_loss": mse,
+        }

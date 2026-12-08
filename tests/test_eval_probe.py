@@ -19,11 +19,15 @@ from cleanjepa import VideoViTEncoder, ViTEncoder
 from cleanjepa.accel import gpu_normalize_pixels
 from cleanjepa.probes import (
     AttentiveProbe,
+    DenseLinearProbe,
     attentive_probe_evaluate,
+    eval_dense_probe,
     extract_features,
+    extract_patch_grids,
     extract_token_features,
     knn_evaluate,
     linear_probe_evaluate,
+    train_dense_probe,
 )
 from cleanjepa.results import SCHEMA, load_results
 
@@ -926,3 +930,196 @@ def test_eval_probe_loads_flat_string_encoder_config_v2_bundle_and_ckpt(tmp_path
     assert all(
         torch.equal(loaded_pt.state_dict()[k], enc.state_dict()[k]) for k in enc.state_dict()
     )
+
+
+def test_eval_dense_probe_matches_hand_computed_metrics():
+    # Identity 1x1 head on one-hot patch features: the prediction is the patch's hot index. With
+    # default BatchNorm running stats (mean 0, var 1) the eval-mode norm only divides by
+    # sqrt(1 + eps), so a weight of sqrt(1 + eps) makes the head an exact identity.
+    eps = 1e-5
+    probe = DenseLinearProbe(embed_dim=3, num_outputs=3)
+    with torch.no_grad():
+        probe.head.weight.copy_(torch.eye(3).reshape(3, 3, 1, 1) * math.sqrt(1.0 + eps))
+        probe.head.bias.zero_()
+
+    pred_map = torch.tensor([[0, 1], [1, 1]])
+    grids = torch.nn.functional.one_hot(pred_map, 3).float().unsqueeze(0) * 4.0  # (1, 2, 2, 3)
+    masks = torch.tensor([[[0, 1], [0, 255]]])  # (1, 2, 2); one ignored pixel
+    out = eval_dense_probe(probe, grids, masks, task="classification", ignore_index=255)
+    # Valid pixels: (0,0) 0->0, (0,1) 1->1, (1,0) 0->1. Confusion [[1, 1], [0, 1]] over classes
+    # {0, 1}: IoU_0 = 1 / 2, IoU_1 = 1 / 2. Class 2 never appears, so it is left out of the mean.
+    assert out["pixel_acc"] == pytest.approx(100.0 * 2 / 3)
+    assert out["miou"] == pytest.approx(50.0)
+    logits = grids[0].reshape(4, 3)[:3]  # valid pixels in raster order
+    ref_loss = torch.nn.functional.cross_entropy(logits, torch.tensor([0, 1, 0]))
+    assert out["val_loss"] == pytest.approx(float(ref_loss), rel=1e-4)
+
+    # Regression: head copies channel 0. Targets equal it (R^2 = 1, RMSE = 0), then shift by +1:
+    # SSE = 4 * 1, SST = sum((x - 1.5)^2) = 5 over x = 0..3, so R^2 = 1 - 4 / 5 and RMSE = 1.
+    reg = DenseLinearProbe(embed_dim=2, num_outputs=1)
+    with torch.no_grad():
+        reg.head.weight.copy_(torch.tensor([1.0, 0.0]).reshape(1, 2, 1, 1) * math.sqrt(1.0 + eps))
+        reg.head.bias.zero_()
+    values = torch.arange(4.0).reshape(1, 2, 2)
+    reg_grids = torch.stack([values, torch.zeros_like(values)], dim=-1)  # (1, 2, 2, 2)
+    exact = eval_dense_probe(reg, reg_grids, values, task="regression")
+    assert exact["r2"] == pytest.approx(1.0, abs=1e-6)
+    assert exact["rmse"] == pytest.approx(0.0, abs=1e-5)
+    shifted = eval_dense_probe(reg, reg_grids, values + 1.0, task="regression")
+    assert shifted["r2"] == pytest.approx(0.2, abs=1e-5)
+    assert shifted["rmse"] == pytest.approx(1.0, abs=1e-5)
+    assert shifted["val_loss"] == pytest.approx(1.0, abs=1e-5)
+
+
+def _make_block_grids(num_samples: int, seed: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """4x4 patch grids with one 2x2 block of class 1 or 2 on background 0, plus 16x16 masks."""
+    gen = torch.Generator().manual_seed(seed)
+    patch_labels = torch.zeros(num_samples, 4, 4, dtype=torch.long)
+    for i in range(num_samples):
+        r, c = (int(v) for v in torch.randint(0, 3, (2,), generator=gen))
+        patch_labels[i, r : r + 2, c : c + 2] = 1 + i % 2
+    feats = torch.nn.functional.one_hot(patch_labels, 8).float() * 2.0  # (N, 4, 4, 8)
+    grids = feats + 0.3 * torch.randn(feats.shape, generator=gen)
+    masks = patch_labels.repeat_interleave(4, dim=1).repeat_interleave(4, dim=2)  # (N, 16, 16)
+    return grids, masks
+
+
+def test_dense_probe_needs_spatial_patch_structure():
+    tr_grids, tr_masks = _make_block_grids(32, seed=0)
+    va_grids, va_masks = _make_block_grids(32, seed=1)
+    # Spatially collapsed control: every patch carries the image's mean patch embedding.
+    tr_flat = tr_grids.mean(dim=(1, 2), keepdim=True).expand_as(tr_grids)
+    va_flat = va_grids.mean(dim=(1, 2), keepdim=True).expand_as(va_grids)
+    kwargs = {"num_outputs": 3, "epochs": 15, "lr": 5e-2, "weight_decay": 0.0, "batch_size": 16}
+
+    torch.manual_seed(123)
+    before_rng = torch.get_rng_state().clone()
+    probe = train_dense_probe(tr_grids, tr_masks, seed=3, **kwargs)
+    assert torch.equal(before_rng, torch.get_rng_state())
+    again = train_dense_probe(tr_grids, tr_masks, seed=3, **kwargs)
+    for key, value in probe.state_dict().items():
+        assert torch.equal(value, again.state_dict()[key])
+
+    spatial = eval_dense_probe(probe, va_grids, va_masks)
+    flat_probe = train_dense_probe(tr_flat, tr_masks, seed=3, **kwargs)
+    flat = eval_dense_probe(flat_probe, va_flat, va_masks)
+    # Bilinear upsampling only blurs the block corners, so the per-patch head is near perfect.
+    assert spatial["pixel_acc"] > 95.0 and spatial["miou"] > 85.0
+    # One prediction per image cannot localize a block covering 25% of it: the best constant
+    # guess is background (75% pixel accuracy, IoU 0.75 / 0 / 0 -> mIoU 25%).
+    assert flat["pixel_acc"] < 80.0 and flat["miou"] < 40.0
+    assert spatial["miou"] - flat["miou"] > 45.0
+
+    # Dense regression on the same layout: target is the class index as a float "depth" map.
+    tr_depth, va_depth = tr_masks.float(), va_masks.float()
+    reg_kwargs = {**kwargs, "num_outputs": 1, "task": "regression", "norm": "layernorm"}
+    reg = eval_dense_probe(
+        train_dense_probe(tr_grids, tr_depth, **reg_kwargs), va_grids, va_depth, task="regression"
+    )
+    reg_flat = eval_dense_probe(
+        train_dense_probe(tr_flat, tr_depth, **reg_kwargs), va_flat, va_depth, task="regression"
+    )
+    assert reg["r2"] > 0.7 and reg_flat["r2"] < 0.1
+    assert reg["rmse"] < reg_flat["rmse"]
+
+
+def test_extract_patch_grids_image_and_video_encoders_stay_frozen():
+    torch.manual_seed(0)
+    img_enc = ViTEncoder(img_size=16, patch_size=4, embed_dim=12, depth=1, heads=3)
+    images = torch.randn(6, 3, 16, 16)
+    masks = torch.randint(0, 3, (6, 16, 16))
+    loader = DataLoader(TensorDataset(images, masks), batch_size=4, shuffle=False)
+
+    grids, out_masks = extract_patch_grids(img_enc, loader, device="cpu")
+    assert grids.shape == (6, 4, 4, 12) and grids.dtype == torch.float32
+    assert not grids.requires_grad
+    assert torch.equal(out_masks, masks)
+    with torch.no_grad():
+        ref = img_enc.eval()(images, return_tokens="patches").reshape(6, 4, 4, 12)
+    assert torch.allclose(grids, ref, atol=1e-5)
+
+    # Video tubelet tokens (t, h, w) are averaged over the temporal grid.
+    vid_enc = VideoViTEncoder(
+        num_frames=4, img_size=16, patch_size=4, tubelet_size=2, embed_dim=12, depth=1, heads=3
+    )
+    clips = torch.randn(5, 3, 4, 16, 16)  # (B, C, T, H, W)
+    vid_loader = DataLoader(TensorDataset(clips, masks[:5]), batch_size=2, shuffle=False)
+    vid_grids, _ = extract_patch_grids(vid_enc, vid_loader, device="cpu")
+    with torch.no_grad():
+        ref_vid = vid_enc.eval()(clips).reshape(5, 2, 4, 4, 12).mean(dim=1)
+    assert vid_grids.shape == (5, 4, 4, 12)
+    assert torch.allclose(vid_grids, ref_vid, atol=1e-5)
+
+    probe = train_dense_probe(grids, out_masks, num_outputs=3, epochs=2, batch_size=4)
+    assert probe(grids).shape == (6, 3, 4, 4)
+    assert probe(grids, out_size=(16, 16)).shape == (6, 3, 16, 16)
+    for enc in (img_enc, vid_enc):
+        assert all(p.grad is None for p in enc.parameters())
+
+
+@pytest.mark.parametrize("video", [False, True])
+def test_eval_probe_recipe_dense_synthetic_end_to_end(tmp_path, video):
+    out_file = tmp_path / "dense.json"
+    repo_root = Path(__file__).resolve().parents[1]
+    data_flags = (
+        ["--synthetic-video", "--num-frames", "4", "--tubelet-size", "2"]
+        if video
+        else ["--synthetic"]
+    )
+    cmd = [
+        sys.executable,
+        str(repo_root / "recipes" / "eval_probe.py"),
+        *data_flags,
+        "--probe",
+        "dense",
+        "--synthetic-train-samples",
+        "24",
+        "--synthetic-val-samples",
+        "12",
+        "--img-size",
+        "16",
+        "--patch-size",
+        "4",
+        "--embed-dim",
+        "24",
+        "--depth",
+        "1",
+        "--heads",
+        "2",
+        "--dense-epochs",
+        "3",
+        "--device",
+        "cpu",
+        "--out",
+        str(out_file),
+    ]
+    env = {**os.environ, "PYTHONPATH": str(repo_root)}
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+
+    (res,) = load_results([out_file])
+    assert res["schema"] == SCHEMA and res["kind"] == "eval_probe"
+    assert res["config"]["probe"] == "dense"
+    assert res["data"]["source"] == ("synthetic_dense_video" if video else "synthetic_dense")
+    assert res["data"]["num_classes"] == 4
+    metrics = res["metrics"]
+    for prefix in ("", "random/"):
+        for key in ("dense_pixel_acc", "dense_miou", "dense_val_loss", "effective_rank"):
+            assert math.isfinite(metrics[f"{prefix}{key}"])
+        assert 0.0 <= metrics[f"{prefix}dense_pixel_acc"] <= 100.0
+        assert 0.0 <= metrics[f"{prefix}dense_miou"] <= 100.0
+    assert "linear_top1" not in metrics
+
+
+def test_eval_probe_dense_rejects_datasets_without_masks():
+    eval_probe = _load_recipe("eval_probe")
+    args = eval_probe.parse_args(["--probe", "dense", "--data", "/does/not/matter"])
+    with pytest.raises(SystemExit, match="per-pixel masks"):
+        eval_probe._build_datasets(args, img_size=16, num_frames=4, is_video=False)
+
+    ds = eval_probe.SyntheticDenseDataset(num_samples=6, img_size=8, num_classes=3, seed=0)
+    image, mask = ds[0]
+    assert image.shape == (3, 8, 8) and image.dtype == torch.uint8
+    assert mask.shape == (8, 8) and mask.dtype == torch.long
+    # One 4x4 foreground square of a class in [1, 3) on background 0.
+    assert int((mask > 0).sum()) == 16 and set(mask.unique().tolist()) <= {0, 1, 2}

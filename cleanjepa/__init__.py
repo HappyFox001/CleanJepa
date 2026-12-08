@@ -162,11 +162,15 @@ from cleanjepa.planners import (
 # Probes
 from cleanjepa.probes import (
     AttentiveProbe,
+    DenseLinearProbe,
     attentive_probe_evaluate,
+    eval_dense_probe,
     extract_features,
+    extract_patch_grids,
     extract_token_features,
     knn_evaluate,
     linear_probe_evaluate,
+    train_dense_probe,
 )
 
 # Provenance
@@ -335,11 +339,15 @@ __all__ = [
     "build_planner",
     # Probes
     "AttentiveProbe",
+    "DenseLinearProbe",
     "attentive_probe_evaluate",
+    "eval_dense_probe",
     "extract_features",
+    "extract_patch_grids",
     "extract_token_features",
     "knn_evaluate",
     "linear_probe_evaluate",
+    "train_dense_probe",
     # Provenance
     "file_fingerprint",
     "run_metadata",
