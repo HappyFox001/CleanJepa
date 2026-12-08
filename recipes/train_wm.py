@@ -61,6 +61,62 @@ size 14), and use `--amp bf16`, which also lowers activation memory. For example
   python recipes/train_wm.py --preset lewm --data CleanJepa/grid9-l1-maze/grid_l1.h5 --frameskip 1 \
       --batch-size 32 --amp bf16 --save-dir runs/grid9_l1
 
+Differences from the official code. The presets compose CleanJepa's world-model recipe; the
+official projects mostly train image/video encoders, so some settings have no one-to-one
+counterpart. The main remaining differences are:
+
+LeWM (`lucas-maes/le-wm` at 8edfeb3, `config/train/lewm.yaml`, `jepa.py`, `train.py`):
+  - Data: the official loader reads stable-worldmodel Pusht windows with `frameskip: 5`,
+    `history_size: 3`, and the `proprio`/`state` columns, and splits 90/10 over windows. CleanJepa
+    reads HDF5 `pixels`/`action` only, keeps the same frameskip/history defaults, and holds out 10%
+    of episodes (`--val-fraction 0.1`) instead of windows.
+  - Defaults: the official run is 100 epochs, bf16, batch 128. CleanJepa's parser defaults are 10
+    epochs and `--amp none`; the `lewm` preset sets only the model choices. The shared settings
+    match: AdamW 5e-5 with 1e-3 weight decay, gradient clip 1, and SIGReg weight 0.09 with 17 knots
+    and 1024 projections.
+  - Schedule: the official config uses stable-pretraining's
+    `LinearWarmupCosineAnnealingLR`; CleanJepa warms up for 5% of the steps and cosine-decays
+    (`warmup_cosine(total_steps, total_steps // 20)`).
+  - Checkpointing: the official code uses Lightning object dumps every epoch. CleanJepa writes
+    `epoch_*.pt` files with the resolved args, provenance, validation metrics, and exact resume.
+  - Projector/predictor: the LeWM preset matches the official MLP widths, BatchNorm, predictor
+    depth/heads/dim-head, MLP width, and dropout. CleanJepa additionally exposes residual heads and
+    token predictors, which the `lewm` preset does not use.
+
+DINO-WM (`gaoyuezhou/dino_wm` at 0a9492f, `conf/train.yaml`, `conf/predictor/vit.yaml`,
+`models/visual_world_model.py`):
+  - The official model is a frozen DINOv2 ViT-S/14 patch encoder, a causal ViT predictor (depth 6,
+    heads 16, MLP 2048, dropout 0.1, mean pooling), proprio/action encoders, and a VQVAE decoder
+    trained with reconstruction and latent losses. CleanJepa's `dino-wm` preset freezes the same
+    DINOv2 patch tokens but predicts them with `TokenPredictor` (AdaLN action conditioning, no
+    causal token stream), and has no proprio encoder, action-repeat, decoder, or reconstruction loss.
+  - The official run uses batch 32, predictor/action learning rate 5e-4, decoder learning rate
+    3e-4, and 100 epochs. CleanJepa uses one AdamW (default 5e-5) for the predictor and action
+    encoder, batch 128, and 10 epochs.
+  - `conf/train.yaml` uses `frameskip: 5`, `num_hist: 3`, `num_pred: 1`. CleanJepa matches
+    frameskip and history, but always predicts `history_size` steps per window, so it has no
+    separate `num_pred`.
+
+LpWM (`YilunKuang/rectified-lp-jepa` at 5ae61ab,
+`scripts/pretrain/imagenet-100/rectified_lpjepa_imagenet.yaml`,
+`solo/losses/rectified_lpjepa.py`):
+  - The official recipe is image pretraining: ResNet-50, two 224 crops with RRC/color/blur/
+    solarization/flip, LARS at 0.165, batch 128, 1000 epochs, a 2048-wide projector with 8192
+    projections, invariance weight 25 and RDM weight 125, with p=1, mu=0, and sigma_GN.
+  - CleanJepa's `lpwm` preset is an action-conditioned world model: CLS ViT, direct head, RDMReg
+    with p=1 and mu=0 at weight 0.5, AdamW 5e-5, batch 128, 10 epochs, and HDF5 trajectories. It
+    has no multi-view augmentation, invariance term, or official image-pretraining optimizer.
+
+VICReg (official image recipe, `scripts/pretrain/imagenet-100/vicreg.yaml` and
+`solo/losses/vicreg.py`):
+  - The official run uses ResNet18, LARS at 0.3, batch 128, 400 epochs, two-view augmentations, and
+    VICReg's variance/covariance weights 25/1. CleanJepa's `vicreg` preset applies the same VICReg
+    variance/covariance form (std 25, cov 1, unbiased std) as a world-model regularizer at weight
+    0.09, with AdamW 5e-5, batch 128, and 10 epochs. Its prediction loss and HDF5 trajectory data
+    have no official VICReg counterpart.
+
+The `toy` preset is CleanJepa-only; it has no official counterpart.
+
 SADL (`--sadl-weight`, arXiv:2611.21596) adds `sadl_weight * bridge` to the LeWM loss, where the
 bridge compares the CLS encoder features with the projected embeddings (`cleanjepa.SADL`).
 Differences from the official SADL code (github.com/zju3dv/SADL, commit 45dc31a): this LeWM
