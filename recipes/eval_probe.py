@@ -1,37 +1,40 @@
-"""Frozen linear-probe and weighted-kNN representation evaluation for CleanJepa encoders.
+"""Frozen linear-probe, weighted-kNN, and V-JEPA attentive-probe evaluation for CleanJepa encoders.
 
-Loads a frozen visual encoder from any CleanJepa checkpoint format:
+Loads a frozen image or video encoder from any CleanJepa checkpoint format:
   - `recipes/pretrain_image.py` (`cleanjepa.pretrain_image/v1`, preferring EMA `target` if present)
-  - `recipes/train_ijepa.py` (preferring EMA `target` if present)
+  - `recipes/pretrain_video.py` (`cleanjepa.pretrain_video/v1`, preferring EMA `target` if present)
+  - `recipes/train_ijepa.py` / `recipes/train_vjepa.py` (preferring EMA `target` if present)
   - `recipes/train_wm.py` / `recipes/train_lewam.py` (`cleanjepa.wm/v1`, extracting `.encoder`)
   - `cleanjepa/v2` local directory or Hugging Face Hub repo ID (via `cleanjepa.hub.from_pretrained`)
 
-Extracts frozen features on a labeled image dataset (`imagefolder`, `hf`, `webdataset`, or the
-zero-download `--synthetic` clustered benchmark), scores cosine-similarity weighted kNN and a
-standardized frozen linear probe (`BatchNorm1d(affine=False) + Linear`), computes latent health
-diagnostics (`effective_rank`, `emb_std`, `emb_min_std`), and always evaluates a matched
-random-initialized encoder baseline (`random/*`) on the same splits.
+Evaluates frozen representations on labeled image (`imagefolder`, `hf`, `webdataset`, `--synthetic`)
+or video (`video_folder`, `hdf5`, `--synthetic-video`) datasets via `--probe` (`linear`, `knn`,
+`attentive`, or `all`), computes latent health diagnostics (`effective_rank`, `emb_std`,
+`emb_min_std`), and always reports a matched random-init baseline (`random/*`) on the same splits.
 
 Results are written in standard `cleanjepa.result/v1` JSON format when `--out` is provided.
 
-Differences from official evaluation scripts (I-JEPA / DINO):
-  - Features are extracted once over a single deterministic pass (no multi-crop or random-crop
-    augmentation during linear-probe training, matching fast frozen-feature probing).
-  - Linear probing trains one `BatchNorm1d(affine=False) + Linear` head with SGD + cosine LR
-    rather than sweeping a grid of learning rates in parallel.
+Differences from official evaluation scripts (I-JEPA / V-JEPA / DINO):
+  - Features / token sequences are extracted once over a single deterministic pass (no multi-crop or
+    random-crop augmentation during probe training, matching fast frozen-feature probing).
+  - Linear probing trains one `BatchNorm1d(affine=False) + Linear` head with SGD + cosine LR and
+    attentive probing trains one `AttentiveProbe` head with AdamW + cosine LR rather than sweeping
+    a grid of learning rates in parallel.
 
 Example:
-  python recipes/eval_probe.py --synthetic --out runs/probe_synthetic.json
+  python recipes/eval_probe.py --synthetic --probe all --out runs/probe_synthetic.json
+  python recipes/eval_probe.py --synthetic-video --probe all --out runs/probe_video.json
   python recipes/eval_probe.py --ckpt runs/ijepa/epoch_10.pt --data /path/to/imagenet \\
       --out runs/ijepa/probe.json
-  python recipes/eval_probe.py --ckpt CleanJepa/ijepa-vit-b --data /path/to/cifar10 \\
-      --data-source imagefolder
+  python recipes/eval_probe.py --ckpt runs/vjepa/epoch_10.pt --data /path/to/videos \\
+      --data-source video_folder --probe attentive --out runs/vjepa/probe.json
 """
 
 from __future__ import annotations
 
 import argparse
 import copy
+import inspect
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -41,6 +44,7 @@ from torch import nn
 from torch.utils.data import DataLoader, Dataset
 
 from cleanjepa import (
+    VideoViTEncoder,
     ViTEncoder,
     build_encoder,
     import_encoder_modules,
@@ -48,7 +52,13 @@ from cleanjepa import (
     pick_device,
 )
 from cleanjepa.checkpoint import load_world_model
-from cleanjepa.probes import extract_features, knn_evaluate, linear_probe_evaluate
+from cleanjepa.probes import (
+    attentive_probe_evaluate,
+    extract_features,
+    extract_token_features,
+    knn_evaluate,
+    linear_probe_evaluate,
+)
 from cleanjepa.results import make_result, write_result
 
 
@@ -90,14 +100,75 @@ class SyntheticClusterDataset(Dataset):
         perm = torch.randperm(num_samples, generator=gen)
         self.labels = labels[perm]
         noise = torch.randn(num_samples, 3, img_size, img_size, generator=gen) * noise_std
-        imgs = (prototypes[self.labels] + noise).clamp(0.0, 255.0).to(torch.uint8)
-        self.images = imgs
+        self.images = (prototypes[self.labels] + noise).clamp(0.0, 255.0).to(torch.uint8)
 
     def __len__(self) -> int:
         return self.num_samples
 
     def __getitem__(self, index: int) -> tuple[torch.Tensor, int]:
         return self.images[index], int(self.labels[index].item())
+
+
+class SyntheticVideoClusterDataset(Dataset):
+    """Deterministic pure-PyTorch synthetic moving-square RGB video dataset for smoke runs.
+
+    Each class corresponds to a distinct spatiotemporal trajectory and color signature across `T`
+    frames. Yields `(clip, label)` where `clip` is `(T, 3, img_size, img_size)` uint8 in `[0, 255]`
+    and `label` is an integer in `[0, num_classes)`.
+    """
+
+    def __init__(
+        self,
+        num_samples: int = 64,
+        num_frames: int = 8,
+        img_size: int = 16,
+        num_classes: int = 4,
+        seed: int = 0,
+        noise_std: float = 12.0,
+    ) -> None:
+        if num_samples < 1:
+            raise ValueError(f"num_samples must be >= 1, got {num_samples}")
+        if num_frames < 2:
+            raise ValueError(f"num_frames must be >= 2, got {num_frames}")
+        if num_classes < 2:
+            raise ValueError(f"num_classes must be >= 2, got {num_classes}")
+
+        self.num_samples = num_samples
+        self.num_frames = num_frames
+        self.img_size = img_size
+        self.num_classes = num_classes
+
+        gen = torch.Generator().manual_seed(seed)
+        labels = torch.arange(num_samples, dtype=torch.long) % num_classes
+        perm = torch.randperm(num_samples, generator=gen)
+        self.labels = labels[perm]
+
+        proto_gen = torch.Generator().manual_seed(20_000 + num_classes * 37 + img_size)
+        colors = torch.rand(num_classes, 3, generator=proto_gen) * 160.0 + 75.0  # (C, 3)
+        directions = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)]
+        box = max(2, img_size // 4)
+        span = max(1, img_size - box)
+
+        clips = torch.full((num_samples, num_frames, 3, img_size, img_size), 32.0)
+        for i in range(num_samples):
+            cls = int(self.labels[i].item())
+            dy, dx = directions[cls % len(directions)]
+            r0 = int(torch.randint(0, span + 1, (1,), generator=gen).item())
+            c0 = int(torch.randint(0, span + 1, (1,), generator=gen).item())
+            color = colors[cls].view(3, 1, 1)
+            for t in range(num_frames):
+                r = (r0 + t * dy * max(1, span // num_frames)) % (span + 1)
+                c = (c0 + t * dx * max(1, span // num_frames)) % (span + 1)
+                clips[i, t, :, r : r + box, c : c + box] = color
+
+        noise = torch.randn(clips.shape, generator=gen) * noise_std
+        self.clips = (clips + noise).clamp(0.0, 255.0).to(torch.uint8)
+
+    def __len__(self) -> int:
+        return self.num_samples
+
+    def __getitem__(self, index: int) -> tuple[torch.Tensor, int]:
+        return self.clips[index], int(self.labels[index].item())
 
 
 def _strip_compile_prefix(state: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
@@ -120,12 +191,32 @@ def _json_safe(value: Any) -> Any:
     return value
 
 
-def _build_vit_from_cfg(cfg: Mapping[str, object]) -> nn.Module:
-    """Build a ViTEncoder from a flat or nested encoder config mapping."""
+def _build_encoder_from_cfg(cfg: Mapping[str, object]) -> nn.Module:
+    """Build a `ViTEncoder`, `VideoViTEncoder`, or registered encoder from a config mapping."""
     enc_name = str(cfg.get("encoder", cfg.get("name", "vit")))
+    if enc_name == "video_vit":
+        kwargs: dict[str, Any] = {
+            "num_frames": int(cfg["num_frames"]),
+            "img_size": int(cfg["img_size"]),
+            "patch_size": int(cfg["patch_size"]),
+            "tubelet_size": int(cfg.get("tubelet_size", 2)),
+            "in_chans": int(cfg.get("in_chans", 3)),
+            "embed_dim": int(cfg["embed_dim"]),
+            "depth": int(cfg["enc_depth"] if "enc_depth" in cfg else cfg["depth"]),
+            "heads": int(cfg["enc_heads"] if "enc_heads" in cfg else cfg["heads"]),
+            "mlp_ratio": float(cfg.get("mlp_ratio", 4.0)),
+            "dropout": float(cfg.get("dropout", 0.0)),
+        }
+        sig_params = inspect.signature(VideoViTEncoder.__init__).parameters
+        for opt_key in ("pos_embed_type", "norm_eps", "uniform_power"):
+            if opt_key in cfg and opt_key in sig_params:
+                kwargs[opt_key] = cfg[opt_key]
+        return VideoViTEncoder(**kwargs)
+
     if enc_name != "vit":
         return build_encoder(cfg)
-    kwargs: dict[str, Any] = {
+
+    kwargs = {
         "img_size": int(cfg["img_size"]),
         "patch_size": int(cfg["patch_size"]),
         "in_chans": int(cfg.get("in_chans", 3)),
@@ -138,8 +229,6 @@ def _build_vit_from_cfg(cfg: Mapping[str, object]) -> nn.Module:
     if "use_cls_token" in cfg:
         kwargs["use_cls_token"] = bool(cfg["use_cls_token"])
     # Forward optional official I-JEPA architecture flags if supported by this ViTEncoder version.
-    import inspect
-
     sig_params = inspect.signature(ViTEncoder.__init__).parameters
     for opt_key in ("pos_embed_type", "norm_eps"):
         if opt_key in cfg and opt_key in sig_params:
@@ -172,6 +261,39 @@ def _extract_encoder_module(model: nn.Module, which: str = "auto") -> nn.Module:
     if isinstance(inner, nn.Module):
         return inner
     return model
+
+
+def _is_video_encoder(encoder: nn.Module, enc_cfg: Mapping[str, object]) -> bool:
+    """Return True if `encoder` or its config describes a 3D spatiotemporal video encoder."""
+    if isinstance(getattr(encoder, "tubelet_embed", None), nn.Conv3d):
+        return True
+    name = str(enc_cfg.get("encoder", enc_cfg.get("name", "")))
+    return name == "video_vit"
+
+
+def _infer_encoder_spatial_and_temporal(
+    encoder: nn.Module,
+    enc_cfg: Mapping[str, object],
+    default_img_size: int,
+    default_num_frames: int,
+) -> tuple[int, int]:
+    """Infer `(img_size, num_frames)` expected by `encoder`."""
+    img_size = getattr(encoder, "img_size", None)
+    if not isinstance(img_size, int):
+        h_grid = getattr(encoder, "h_grid", None)
+        tubelet = getattr(encoder, "tubelet_embed", None)
+        if isinstance(h_grid, int) and isinstance(tubelet, nn.Conv3d):
+            img_size = h_grid * int(tubelet.stride[1])
+        else:
+            img_size = int(enc_cfg.get("img_size", default_img_size))
+
+    t_grid = getattr(encoder, "t_grid", None)
+    tubelet = getattr(encoder, "tubelet_embed", None)
+    if isinstance(t_grid, int) and isinstance(tubelet, nn.Conv3d):
+        num_frames = t_grid * int(tubelet.stride[0])
+    else:
+        num_frames = int(enc_cfg.get("num_frames", default_num_frames))
+    return int(img_size), int(num_frames)
 
 
 def load_encoder_checkpoint(
@@ -227,9 +349,9 @@ def load_encoder_checkpoint(
     if not isinstance(payload, Mapping):
         raise ValueError(f"Unsupported checkpoint payload type {type(payload).__name__} in {ckpt}")
 
-    # 1. pretrain_image.py checkpoint (cleanjepa.pretrain_image/v1):
-    #    {"format": ..., "config": {...}, "encoder": ..., "target"?: ...}
-    if payload.get("format") == "cleanjepa.pretrain_image/v1" or (
+    # 1. pretrain_image.py / pretrain_video.py checkpoints (cleanjepa.pretrain_{image,video}/v1).
+    fmt = payload.get("format")
+    if fmt in ("cleanjepa.pretrain_image/v1", "cleanjepa.pretrain_video/v1") or (
         "config" in payload and ("encoder" in payload or "target" in payload)
     ):
         raw_cfg = payload["config"]
@@ -240,35 +362,40 @@ def load_encoder_checkpoint(
         extra = enc_cfg.pop("extra", None)
         if isinstance(extra, Mapping):
             enc_cfg = {**extra, **enc_cfg}
-        state = _select_encoder_state(payload, which)
+        state = _strip_compile_prefix(_select_encoder_state(payload, which))
+        if fmt == "cleanjepa.pretrain_video/v1" or "tubelet_embed.weight" in state:
+            enc_cfg.setdefault("encoder", "video_vit")
         enc_name = str(enc_cfg.get("encoder", enc_cfg.get("name", "vit")))
         if "cls_token" not in state and enc_name == "vit":
             enc_cfg.setdefault("use_cls_token", False)
-        encoder = _build_vit_from_cfg(enc_cfg).to(device)
-        encoder.load_state_dict(_strip_compile_prefix(state))
+        encoder = _build_encoder_from_cfg(enc_cfg).to(device)
+        encoder.load_state_dict(state)
         encoder.eval()
         return encoder, enc_cfg
 
-    # 2. train_ijepa.py checkpoint: {"encoder": ..., "target": ..., "args": {...}}
+    # 2. train_ijepa.py / train_vjepa.py checkpoints: {"encoder": ..., "target": ..., "args": {...}}
     if "encoder" in payload and "args" in payload:
         args_cfg = dict(payload["args"])
-        state = _select_encoder_state(payload, which)
-        args_cfg.setdefault("encoder", "vit")
-        args_cfg.setdefault("use_cls_token", "cls_token" in state)
-        encoder = _build_vit_from_cfg(args_cfg).to(device)
-        encoder.load_state_dict(_strip_compile_prefix(state))
+        state = _strip_compile_prefix(_select_encoder_state(payload, which))
+        if "tubelet_embed.weight" in state or "tubelet_size" in args_cfg:
+            args_cfg.setdefault("encoder", "video_vit")
+        else:
+            args_cfg.setdefault("encoder", "vit")
+            args_cfg.setdefault("use_cls_token", "cls_token" in state)
+        encoder = _build_encoder_from_cfg(args_cfg).to(device)
+        encoder.load_state_dict(state)
         encoder.eval()
         return encoder, args_cfg
 
     # 3. train_wm.py / train_lewam.py checkpoint (cleanjepa.wm/v1): {"model": ..., "args": ...}
     if "model" in payload and "args" in payload:
         wm, wm_cfg, _ = load_world_model(path, device=device)
-        encoder = _extract_encoder_module(wm).to(device).eval()
+        encoder = _extract_encoder_module(wm, which=which).to(device).eval()
         return encoder, dict(wm_cfg)
 
     raise ValueError(
-        f"Unrecognized checkpoint structure in {ckpt}; expected pretrain_image, train_ijepa, "
-        f"or train_wm checkpoint keys, got {sorted(payload)}"
+        f"Unrecognized checkpoint structure in {ckpt}; expected pretrain_image, pretrain_video, "
+        f"train_ijepa, train_vjepa, or train_wm checkpoint keys, got {sorted(payload)}"
     )
 
 
@@ -301,7 +428,7 @@ def make_random_baseline_encoder(
         torch.manual_seed(seed)
         if enc_cfg and any(k in enc_cfg for k in ("embed_dim", "encoder", "name")):
             try:
-                rand_enc = _build_vit_from_cfg(enc_cfg).to(device)
+                rand_enc = _build_encoder_from_cfg(enc_cfg).to(device)
                 rand_enc.eval()
                 return rand_enc
             except (KeyError, ValueError, TypeError):
@@ -322,18 +449,58 @@ def make_random_baseline_encoder(
         return rand_enc
 
 
+def _resolve_attentive_heads(embed_dim: int, requested: int | None) -> int:
+    """Resolve `num_heads` for `AttentiveProbe`, defaulting to 6 or a clean divisor of `D`."""
+    if requested is not None:
+        return requested
+    if embed_dim % 6 == 0:
+        return 6
+    for candidate in (8, 4, 3, 2, 1):
+        if embed_dim % candidate == 0:
+            return candidate
+    return 1
+
+
 def _build_datasets(
-    args: argparse.Namespace, img_size: int
+    args: argparse.Namespace,
+    img_size: int,
+    num_frames: int,
+    is_video: bool,
 ) -> tuple[Dataset, Dataset, dict[str, Any]]:
     """Build `(train_dataset, val_dataset, data_metadata)` from CLI flags."""
+    if args.synthetic_video:
+        train_ds: Dataset = SyntheticVideoClusterDataset(
+            num_samples=args.synthetic_train_samples,
+            num_frames=num_frames,
+            img_size=img_size,
+            num_classes=args.synthetic_classes,
+            seed=args.seed,
+        )
+        val_ds: Dataset = SyntheticVideoClusterDataset(
+            num_samples=args.synthetic_val_samples,
+            num_frames=num_frames,
+            img_size=img_size,
+            num_classes=args.synthetic_classes,
+            seed=args.seed + 1000,
+        )
+        data_meta: dict[str, Any] = {
+            "source": "synthetic_video",
+            "img_size": img_size,
+            "num_frames": num_frames,
+            "num_classes": args.synthetic_classes,
+            "train_samples": len(train_ds),
+            "val_samples": len(val_ds),
+        }
+        return train_ds, val_ds, data_meta
+
     if args.synthetic:
-        train_ds: Dataset = SyntheticClusterDataset(
+        train_ds = SyntheticClusterDataset(
             num_samples=args.synthetic_train_samples,
             img_size=img_size,
             num_classes=args.synthetic_classes,
             seed=args.seed,
         )
-        val_ds: Dataset = SyntheticClusterDataset(
+        val_ds = SyntheticClusterDataset(
             num_samples=args.synthetic_val_samples,
             img_size=img_size,
             num_classes=args.synthetic_classes,
@@ -349,7 +516,51 @@ def _build_datasets(
         return train_ds, val_ds, data_meta
 
     if not args.data:
-        raise SystemExit("Pass --data <path_or_repo> or --synthetic for a zero-download smoke run.")
+        raise SystemExit(
+            "Pass --data <path_or_repo>, --synthetic, or --synthetic-video for a smoke run."
+        )
+
+    use_video_loader = is_video or args.data_source in ("video_folder", "hdf5")
+    if use_video_loader:
+        try:
+            from cleanjepa.data.video import build_video_dataset
+        except ImportError as error:
+            raise SystemExit(
+                "Real video datasets require cleanjepa.data.video.build_video_dataset "
+                "(or pass --synthetic-video for a zero-download smoke run)."
+            ) from error
+        video_source = (
+            args.data_source if args.data_source in ("video_folder", "hdf5") else "video_folder"
+        )
+        train_cfg: dict[str, Any] = {
+            "source": video_source,
+            "path": args.data,
+            "split": args.train_split,
+            "num_frames": num_frames,
+            "frameskip": args.frameskip,
+            "img_size": img_size,
+        }
+        val_cfg: dict[str, Any] = {
+            "source": video_source,
+            "path": args.val_data or args.data,
+            "split": args.val_split,
+            "num_frames": num_frames,
+            "frameskip": args.frameskip,
+            "img_size": img_size,
+        }
+        train_ds = build_video_dataset(train_cfg)
+        val_ds = build_video_dataset(val_cfg)
+        data_meta = {
+            "source": video_source,
+            "path": args.data,
+            "val_path": args.val_data or args.data,
+            "train_split": args.train_split,
+            "val_split": args.val_split,
+            "img_size": img_size,
+            "num_frames": num_frames,
+            "frameskip": args.frameskip,
+        }
+        return train_ds, val_ds, data_meta
 
     try:
         from cleanjepa.data.vision import build_image_dataset
@@ -401,65 +612,139 @@ def _evaluate_one_encoder(
     args: argparse.Namespace,
     num_classes: int | None = None,
 ) -> tuple[dict[str, float], int]:
-    """Extract features and run kNN, linear probe, and latent health diagnostics."""
-    train_feats, train_labels = extract_features(
-        encoder, train_loader, device=device, pool=args.pool, amp=args.amp
-    )
-    val_feats, val_labels = extract_features(
-        encoder, val_loader, device=device, pool=args.pool, amp=args.amp
-    )
+    """Extract features/tokens and run the selected probes (`knn`, `linear`, `attentive`, `all`)."""
+    run_knn = args.probe in ("knn", "all")
+    run_linear = args.probe in ("linear", "all")
+    run_attentive = args.probe in ("attentive", "all")
 
+    train_tokens: torch.Tensor | None = None
+    val_tokens: torch.Tensor | None = None
+    train_feats: torch.Tensor | None = None
+    val_feats: torch.Tensor | None = None
+
+    if run_attentive:
+        train_tokens, train_labels = extract_token_features(
+            encoder, train_loader, device=device, amp=args.amp
+        )
+        val_tokens, val_labels = extract_token_features(
+            encoder, val_loader, device=device, amp=args.amp
+        )
+        if args.pool == "mean":
+            # Reuse the single frozen encoder pass for mean-pooled kNN, linear probe, and rank.
+            train_feats = train_tokens.mean(dim=1)
+            val_feats = val_tokens.mean(dim=1)
+
+    if (run_knn or run_linear) and (train_feats is None or val_feats is None):
+        train_feats, train_labels = extract_features(
+            encoder, train_loader, device=device, pool=args.pool, amp=args.amp
+        )
+        val_feats, val_labels = extract_features(
+            encoder, val_loader, device=device, pool=args.pool, amp=args.amp
+        )
+
+    assert val_labels is not None and train_labels is not None
     inferred_classes = int(max(int(train_labels.max().item()), int(val_labels.max().item()))) + 1
     n_classes = num_classes if num_classes is not None else inferred_classes
 
-    knn = knn_evaluate(
-        train_feats,
-        train_labels,
-        val_feats,
-        val_labels,
-        k=args.knn_k,
-        temperature=args.knn_temp,
-        chunk_size=args.knn_chunk_size,
-        device=device,
-    )
-    lin = linear_probe_evaluate(
-        train_feats,
-        train_labels,
-        val_feats,
-        val_labels,
-        num_classes=n_classes,
-        epochs=args.probe_epochs,
-        lr=args.probe_lr,
-        weight_decay=args.probe_wd,
-        batch_size=args.probe_batch_size,
-        seed=args.seed,
-        device=device,
-    )
-    diag = latent_diagnostics(val_feats)
+    metrics: dict[str, float] = {}
+    if run_knn:
+        assert train_feats is not None and val_feats is not None
+        knn = knn_evaluate(
+            train_feats,
+            train_labels,
+            val_feats,
+            val_labels,
+            k=args.knn_k,
+            temperature=args.knn_temp,
+            chunk_size=args.knn_chunk_size,
+            device=device,
+        )
+        metrics["knn_top1"] = float(knn["top1"])
+        metrics["knn_top5"] = float(knn["top5"])
 
-    metrics = {
-        "knn_top1": float(knn["top1"]),
-        "knn_top5": float(knn["top5"]),
-        "linear_top1": float(lin["top1"]),
-        "linear_top5": float(lin["top5"]),
-        "linear_val_loss": float(lin["val_loss"]),
-        "effective_rank": float(diag["eff_rank"].item()),
-        "emb_std": float(diag["emb_std"].item()),
-        "emb_min_std": float(diag["emb_min_std"].item()),
-    }
+    if run_linear:
+        assert train_feats is not None and val_feats is not None
+        lin = linear_probe_evaluate(
+            train_feats,
+            train_labels,
+            val_feats,
+            val_labels,
+            num_classes=n_classes,
+            epochs=args.probe_epochs,
+            lr=args.probe_lr,
+            weight_decay=args.probe_wd,
+            batch_size=args.probe_batch_size,
+            seed=args.seed,
+            device=device,
+        )
+        metrics["linear_top1"] = float(lin["top1"])
+        metrics["linear_top5"] = float(lin["top5"])
+        metrics["linear_val_loss"] = float(lin["val_loss"])
+
+    if run_attentive:
+        assert train_tokens is not None and val_tokens is not None
+        att_heads = _resolve_attentive_heads(train_tokens.size(-1), args.attentive_heads)
+        att = attentive_probe_evaluate(
+            train_tokens,
+            train_labels,
+            val_tokens,
+            val_labels,
+            num_classes=n_classes,
+            num_heads=att_heads,
+            depth=args.attentive_depth,
+            epochs=args.attentive_epochs,
+            lr=args.attentive_lr,
+            weight_decay=args.attentive_wd,
+            batch_size=args.attentive_batch_size,
+            seed=args.seed,
+            device=device,
+        )
+        metrics["attentive_top1"] = float(att["top1"])
+        metrics["attentive_top5"] = float(att["top5"])
+        metrics["attentive_val_loss"] = float(att["val_loss"])
+
+    diag_src = val_feats if val_feats is not None else val_tokens.mean(dim=1)  # type: ignore[union-attr]
+    diag = latent_diagnostics(diag_src)
+    metrics["effective_rank"] = float(diag["eff_rank"].item())
+    metrics["emb_std"] = float(diag["emb_std"].item())
+    metrics["emb_min_std"] = float(diag["emb_min_std"].item())
     return metrics, n_classes
+
+
+def _format_summary_line(label: str, metrics: Mapping[str, float], prefix: str = "") -> str:
+    """Format a concise one-line metric summary for stdout."""
+    parts: list[str] = []
+    if f"{prefix}knn_top1" in metrics:
+        parts.append(
+            f"knn_top1={metrics[f'{prefix}knn_top1']:.2f}% "
+            f"knn_top5={metrics[f'{prefix}knn_top5']:.2f}%"
+        )
+    if f"{prefix}linear_top1" in metrics:
+        parts.append(
+            f"linear_top1={metrics[f'{prefix}linear_top1']:.2f}% "
+            f"linear_top5={metrics[f'{prefix}linear_top5']:.2f}% "
+            f"linear_loss={metrics[f'{prefix}linear_val_loss']:.4f}"
+        )
+    if f"{prefix}attentive_top1" in metrics:
+        parts.append(
+            f"attentive_top1={metrics[f'{prefix}attentive_top1']:.2f}% "
+            f"attentive_top5={metrics[f'{prefix}attentive_top5']:.2f}% "
+            f"attentive_loss={metrics[f'{prefix}attentive_val_loss']:.4f}"
+        )
+    parts.append(f"eff_rank={metrics[f'{prefix}effective_rank']:.2f}")
+    return f"{label:6s} | " + " ".join(parts)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Evaluate frozen encoder representations with kNN and linear probing."
+        description="Evaluate frozen image/video encoders with kNN, linear, and attentive probes."
     )
     p.add_argument(
         "--ckpt",
         type=str,
         default=None,
         help="Path to a CleanJepa .pt checkpoint, cleanjepa/v2 directory, or HF Hub repo ID "
-        "(optional with --synthetic).",
+        "(optional with --synthetic or --synthetic-video).",
     )
     p.add_argument(
         "--which",
@@ -473,16 +758,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=[],
         help="Python module to import before loading a custom registered encoder (repeatable).",
     )
+    p.add_argument(
+        "--probe",
+        choices=["linear", "knn", "attentive", "all"],
+        default="all",
+        help="Which frozen evaluation probe(s) to run (default: all).",
+    )
     p.add_argument("--data", type=str, default=None, help="Dataset path or HF dataset repo ID.")
     p.add_argument("--val-data", type=str, default=None, help="Optional separate validation path.")
     p.add_argument(
         "--data-source",
-        choices=["imagefolder", "hf", "webdataset"],
+        choices=["imagefolder", "hf", "webdataset", "video_folder", "hdf5"],
         default="imagefolder",
         help="Dataset backend when --data is passed (default: imagefolder).",
     )
     p.add_argument("--train-split", type=str, default="train")
     p.add_argument("--val-split", type=str, default="val")
+    p.add_argument("--frameskip", type=int, default=1)
     p.add_argument("--hf-name", type=str, default=None, help="Optional HF dataset config name.")
     p.add_argument("--image-key", type=str, default="image")
     p.add_argument("--label-key", type=str, default="label")
@@ -492,13 +784,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Run on a zero-download synthetic clustered image dataset.",
     )
+    p.add_argument(
+        "--synthetic-video",
+        action="store_true",
+        help="Run on a zero-download synthetic moving-square video dataset.",
+    )
     p.add_argument("--synthetic-classes", type=int, default=4)
     p.add_argument("--synthetic-train-samples", type=int, default=128)
     p.add_argument("--synthetic-val-samples", type=int, default=64)
 
-    # Fallback tiny ViT dimensions used only when --synthetic is run without --ckpt.
+    # Fallback tiny ViT / VideoViT sizes used when --synthetic / --synthetic-video has no --ckpt.
     p.add_argument("--img-size", type=int, default=32)
     p.add_argument("--patch-size", type=int, default=8)
+    p.add_argument("--num-frames", type=int, default=8)
+    p.add_argument("--tubelet-size", type=int, default=2)
     p.add_argument("--embed-dim", type=int, default=64)
     p.add_argument("--depth", type=int, default=2)
     p.add_argument("--heads", type=int, default=2)
@@ -517,6 +816,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--probe-wd", type=float, default=0.0)
     p.add_argument("--probe-batch-size", type=int, default=256)
 
+    p.add_argument("--attentive-heads", type=int, default=None)
+    p.add_argument("--attentive-depth", type=int, default=1)
+    p.add_argument("--attentive-epochs", type=int, default=30)
+    p.add_argument("--attentive-lr", type=float, default=1e-3)
+    p.add_argument("--attentive-wd", type=float, default=1e-2)
+    p.add_argument("--attentive-batch-size", type=int, default=128)
+
     p.add_argument("--num-classes", type=int, default=None)
     p.add_argument("--device", type=str, default="auto")
     p.add_argument("--seed", type=int, default=0)
@@ -534,6 +840,18 @@ def main(argv: list[str] | None = None) -> dict[str, object]:
 
     if args.ckpt:
         encoder, enc_cfg = load_encoder_checkpoint(args.ckpt, device=device, which=args.which)
+    elif args.synthetic_video:
+        enc_cfg = {
+            "encoder": "video_vit",
+            "num_frames": args.num_frames,
+            "img_size": args.img_size,
+            "patch_size": args.patch_size,
+            "tubelet_size": args.tubelet_size,
+            "embed_dim": args.embed_dim,
+            "depth": args.depth,
+            "heads": args.heads,
+        }
+        encoder = _build_encoder_from_cfg(enc_cfg).to(device).eval()
     elif args.synthetic:
         enc_cfg = {
             "encoder": "vit",
@@ -544,12 +862,17 @@ def main(argv: list[str] | None = None) -> dict[str, object]:
             "heads": args.heads,
             "use_cls_token": True,
         }
-        encoder = _build_vit_from_cfg(enc_cfg).to(device).eval()
+        encoder = _build_encoder_from_cfg(enc_cfg).to(device).eval()
     else:
-        raise SystemExit("--ckpt is required unless --synthetic is specified.")
+        raise SystemExit("--ckpt is required unless --synthetic or --synthetic-video is passed.")
 
-    img_size = int(getattr(encoder, "img_size", enc_cfg.get("img_size", args.img_size)))
-    train_ds, val_ds, data_meta = _build_datasets(args, img_size=img_size)
+    is_video = args.synthetic_video or _is_video_encoder(encoder, enc_cfg)
+    img_size, num_frames = _infer_encoder_spatial_and_temporal(
+        encoder, enc_cfg, args.img_size, args.num_frames
+    )
+    train_ds, val_ds, data_meta = _build_datasets(
+        args, img_size=img_size, num_frames=num_frames, is_video=is_video
+    )
 
     train_loader = DataLoader(
         train_ds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers
@@ -577,6 +900,7 @@ def main(argv: list[str] | None = None) -> dict[str, object]:
     config: dict[str, object] = {
         "ckpt": args.ckpt,
         "which": args.which,
+        "probe": args.probe,
         "pool": args.pool,
         "amp": args.amp,
         "knn_k": args.knn_k,
@@ -585,6 +909,12 @@ def main(argv: list[str] | None = None) -> dict[str, object]:
         "probe_lr": args.probe_lr,
         "probe_wd": args.probe_wd,
         "probe_batch_size": args.probe_batch_size,
+        "attentive_heads": args.attentive_heads,
+        "attentive_depth": args.attentive_depth,
+        "attentive_epochs": args.attentive_epochs,
+        "attentive_lr": args.attentive_lr,
+        "attentive_wd": args.attentive_wd,
+        "attentive_batch_size": args.attentive_batch_size,
         "seed": args.seed,
         "encoder": _json_safe(enc_cfg),
     }
@@ -597,19 +927,8 @@ def main(argv: list[str] | None = None) -> dict[str, object]:
         device=device,
     )
 
-    print(
-        f"model  | knn_top1={metrics['knn_top1']:.2f}% knn_top5={metrics['knn_top5']:.2f}% "
-        f"linear_top1={metrics['linear_top1']:.2f}% linear_top5={metrics['linear_top5']:.2f}% "
-        f"val_loss={metrics['linear_val_loss']:.4f} eff_rank={metrics['effective_rank']:.2f}"
-    )
-    print(
-        f"random | knn_top1={metrics['random/knn_top1']:.2f}% "
-        f"knn_top5={metrics['random/knn_top5']:.2f}% "
-        f"linear_top1={metrics['random/linear_top1']:.2f}% "
-        f"linear_top5={metrics['random/linear_top5']:.2f}% "
-        f"val_loss={metrics['random/linear_val_loss']:.4f} "
-        f"eff_rank={metrics['random/effective_rank']:.2f}"
-    )
+    print(_format_summary_line("model", metrics))
+    print(_format_summary_line("random", metrics, prefix="random/"))
 
     if args.out:
         write_result(args.out, result)

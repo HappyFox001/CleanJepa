@@ -63,9 +63,8 @@ Examples:
 from __future__ import annotations
 
 import hashlib
-import math
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
@@ -87,7 +86,6 @@ from cleanjepa import (
     gpu_normalize_pixels,
     import_encoder_modules,
     latent_diagnostics,
-    make_adamw,
     maybe_compile,
     pick_device,
     run_metadata,
@@ -103,6 +101,13 @@ from cleanjepa.configs import (
 )
 from cleanjepa.data import build_image_dataset
 from cleanjepa.masking import build_masker
+from cleanjepa.optim import (
+    apply_lr_wd,
+    build_lr_schedule,
+    build_optimizer,
+    cosine_weight_decay,
+    linear_ema_momentum,
+)
 from cleanjepa.training import (
     append_jsonl,
     prepare_save_dir,
@@ -124,6 +129,15 @@ RESUME_FREE_KEYS = {
     "data.num_workers",
     "system.compile",
     "system.device",
+}
+
+# Additional config keys allowed to change on WSD stage-1 -> stage-2 cooldown resume.
+WSD_COOLDOWN_FREE_KEYS = {
+    "epochs",
+    "optim.min_lr",
+    "objective.extra.wsd_cooldown",
+    "objective.extra.wsd_decay_frac",
+    "objective.extra.wsd_decay_type",
 }
 
 MAX_VAL_BATCHES = 20
@@ -165,12 +179,27 @@ def resolve_config(cfg: TrainConfig) -> TrainConfig:
         raise ValueError(f"data.batch_size must be >= 1, got {cfg.data.batch_size}")
     if cfg.optim.lr <= 0:
         raise ValueError(f"optim.lr must be > 0, got {cfg.optim.lr}")
-    if cfg.optim.optimizer != "adamw":
-        raise ValueError(f"Unsupported optimizer {cfg.optim.optimizer!r}; expected 'adamw'.")
-    if cfg.optim.schedule not in ("cosine", "constant"):
+    if cfg.optim.optimizer not in ("adamw", "muon"):
         raise ValueError(
-            f"Unsupported schedule {cfg.optim.schedule!r}; expected 'cosine' or 'constant'."
+            f"Unsupported optimizer {cfg.optim.optimizer!r}; expected 'adamw' or 'muon'."
         )
+    if cfg.optim.schedule not in ("cosine", "wsd", "constant"):
+        raise ValueError(
+            f"Unsupported schedule {cfg.optim.schedule!r}; expected 'cosine', 'wsd', or 'constant'."
+        )
+    if cfg.optim.schedule == "wsd":
+        decay_frac = float(cfg.objective.extra.get("wsd_decay_frac", 0.2))
+        if not 0.0 <= decay_frac <= 1.0:
+            raise ValueError(f"objective.extra.wsd_decay_frac must be in [0, 1], got {decay_frac}")
+        decay_type = str(cfg.objective.extra.get("wsd_decay_type", "cosine"))
+        if decay_type not in ("cosine", "linear", "sqrt"):
+            raise ValueError(
+                f"Unsupported wsd_decay_type {decay_type!r}; use 'cosine', 'linear', or 'sqrt'."
+            )
+        if bool(cfg.objective.extra.get("wsd_cooldown", False)) and cfg.resume is None:
+            raise ValueError("objective.extra.wsd_cooldown=true requires --resume <checkpoint>.")
+    elif bool(cfg.objective.extra.get("wsd_cooldown", False)):
+        raise ValueError("objective.extra.wsd_cooldown=true requires optim.schedule='wsd'.")
     if cfg.masking.name not in ("multiblock_2d", "multiview"):
         raise ValueError(
             f"pretrain_image.py supports masking.name in ('multiblock_2d', 'multiview'), "
@@ -226,28 +255,47 @@ def resolve_config(cfg: TrainConfig) -> TrainConfig:
 
 
 def compute_lr(step: int, total_steps: int, optim: OptimConfig, steps_per_epoch: int) -> float:
-    """Compute the learning rate for 0-based update `step` of `total_steps`.
-
-    Linear warmup over `optim.warmup_epochs * steps_per_epoch` steps followed by cosine decay to
-    `optim.min_lr` (or constant `optim.lr` when `optim.schedule == "constant"`).
-    """
-    warmup_steps = max(0, optim.warmup_epochs * steps_per_epoch)
-    if warmup_steps > 0 and step < warmup_steps:
-        return optim.lr * (step + 1) / warmup_steps
-    if optim.schedule == "constant":
-        return optim.lr
-    decay_steps = max(1, total_steps - warmup_steps)
-    progress = min(max((step - warmup_steps) / decay_steps, 0.0), 1.0)
-    return optim.min_lr + 0.5 * (optim.lr - optim.min_lr) * (1.0 + math.cos(math.pi * progress))
+    """Compute the learning rate for 0-based update `step` of `total_steps`."""
+    schedule = build_lr_schedule(optim, total_steps, steps_per_epoch=steps_per_epoch)
+    return schedule(step)
 
 
 def compute_wd(step: int, total_steps: int, optim: OptimConfig) -> float:
     """Compute cosine-scheduled weight decay from `weight_decay` to `weight_decay_end`."""
-    if optim.weight_decay == optim.weight_decay_end:
-        return optim.weight_decay
-    progress = min(max((step + 1) / max(1, total_steps), 0.0), 1.0)
-    return optim.weight_decay_end + 0.5 * (optim.weight_decay - optim.weight_decay_end) * (
-        1.0 + math.cos(math.pi * progress)
+    return cosine_weight_decay(step, total_steps, optim.weight_decay, optim.weight_decay_end)
+
+
+def make_lr_schedule(
+    cfg: TrainConfig,
+    total_steps: int,
+    steps_per_epoch: int,
+    *,
+    cooldown_start_step: int | None = None,
+) -> Callable[[int], float]:
+    """Build the step-level LR schedule, including WSD stage-2 cooldown when active."""
+    if cfg.optim.schedule != "wsd":
+        return build_lr_schedule(cfg.optim, total_steps, steps_per_epoch=steps_per_epoch)
+    decay_type = str(cfg.objective.extra.get("wsd_decay_type", "cosine"))
+    if cooldown_start_step is not None:
+        warmup_steps = max(0, cfg.optim.warmup_epochs * steps_per_epoch)
+        stable_steps = max(0, cooldown_start_step - warmup_steps)
+        decay_steps = max(1, total_steps - cooldown_start_step)
+        return build_lr_schedule(
+            cfg.optim,
+            total_steps,
+            steps_per_epoch=steps_per_epoch,
+            warmup_steps=warmup_steps,
+            stable_steps=stable_steps,
+            decay_steps=decay_steps,
+            decay_type=decay_type,
+        )
+    decay_frac = float(cfg.objective.extra.get("wsd_decay_frac", 0.2))
+    return build_lr_schedule(
+        cfg.optim,
+        total_steps,
+        steps_per_epoch=steps_per_epoch,
+        decay_frac=decay_frac,
+        decay_type=decay_type,
     )
 
 
@@ -580,25 +628,6 @@ def validate(
     }
 
 
-def _build_optimizer(
-    trainable_params: list[nn.Parameter],
-    cfg: TrainConfig,
-    device: torch.device,
-) -> torch.optim.AdamW:
-    """Create AdamW with zero weight decay on biases and 1D norm parameters."""
-    betas = (float(cfg.optim.betas[0]), float(cfg.optim.betas[1]))
-    groups = [
-        {"params": [p for p in trainable_params if p.ndim > 1], "decay": True, "betas": betas},
-        {
-            "params": [p for p in trainable_params if p.ndim <= 1],
-            "decay": False,
-            "weight_decay": 0.0,
-            "betas": betas,
-        },
-    ]
-    return make_adamw(groups, lr=cfg.optim.lr, weight_decay=cfg.optim.weight_decay, device=device)
-
-
 def main(argv: Sequence[str] | None = None) -> None:
     """Entry point for unified Image JEPA pretraining."""
     cfg = resolve_config(parse_config_cli(TrainConfig, argv))
@@ -662,9 +691,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         objective = build_objective(cfg.objective, online_encoder=encoder).to(device)
         ema: EMAEncoder | None = objective if isinstance(objective, EMAEncoder) else None
         projector: nn.Module | None = None
-        trainable_params = [
-            p for m in (encoder, predictor) for p in m.parameters() if p.requires_grad
-        ]
+        trainable_modules: list[nn.Module] = [encoder, predictor]
     else:
         masker = build_masker(cfg.masking, global_size=cfg.encoder.img_size)
         predictor = None
@@ -682,17 +709,18 @@ def main(argv: Sequence[str] | None = None) -> None:
             ).to(device)
         else:
             projector = nn.Identity().to(device)
-        trainable_params = [
-            p for m in (encoder, projector) for p in m.parameters() if p.requires_grad
-        ]
+        trainable_modules = [encoder, projector]
 
-    optimizer = _build_optimizer(trainable_params, cfg, device)
+    optimizer = build_optimizer(trainable_modules, cfg.optim, device=device)
+    trainable_params = [p for group in optimizer.param_groups for p in group["params"]]
     scaler = torch.amp.GradScaler("cuda") if use_scaler else None
     total_steps = cfg.epochs * steps_per_epoch
     mask_gen = torch.Generator().manual_seed(cfg.system.seed + 1)
 
     start_epoch = 1
     global_step = 0
+    wsd_cooldown_start_step: int | None = None
+    is_wsd_cooldown = bool(cfg.objective.extra.get("wsd_cooldown", False))
     if cfg.resume is not None:
         ckpt = torch.load(cfg.resume, map_location=device)
         if ckpt.get("format") != CHECKPOINT_FORMAT:
@@ -700,11 +728,19 @@ def main(argv: Sequence[str] | None = None) -> None:
                 f"--resume checkpoint format mismatch ({ckpt.get('format')!r} vs "
                 f"{CHECKPOINT_FORMAT!r})."
             )
-        mismatches = config_mismatches(ckpt["config"], cfg, ignore=RESUME_FREE_KEYS)
+        ignore_keys = (
+            RESUME_FREE_KEYS | WSD_COOLDOWN_FREE_KEYS if is_wsd_cooldown else RESUME_FREE_KEYS
+        )
+        mismatches = config_mismatches(ckpt["config"], cfg, ignore=ignore_keys)
         if mismatches:
             details = ", ".join(f"{k}: {old!r} -> {new!r}" for k, (old, new) in mismatches.items())
             raise SystemExit(
                 f"--resume config mismatch ({details}); start a new run to change settings."
+            )
+        if is_wsd_cooldown and int(ckpt["epoch"]) >= cfg.epochs:
+            raise SystemExit(
+                f"WSD cooldown requires epochs ({cfg.epochs}) > checkpoint epoch "
+                f"({ckpt['epoch']})."
             )
         encoder.load_state_dict(ckpt["encoder"])
         if predictor is not None and "predictor" in ckpt:
@@ -720,6 +756,15 @@ def main(argv: Sequence[str] | None = None) -> None:
             mask_gen.set_state(ckpt["mask_rng"].cpu())
         start_epoch = int(ckpt["epoch"]) + 1
         global_step = int(ckpt["global_step"])
+        if is_wsd_cooldown:
+            wsd_cooldown_start_step = int(ckpt.get("wsd_cooldown_start_step", global_step))
+
+    lr_schedule = make_lr_schedule(
+        cfg,
+        total_steps,
+        steps_per_epoch,
+        cooldown_start_step=wsd_cooldown_start_step,
+    )
 
     save_dir = Path(cfg.save_dir) if cfg.save_dir else None
     if save_dir is not None:
@@ -762,12 +807,9 @@ def main(argv: Sequence[str] | None = None) -> None:
                 break
             images = extract_images(batch).to(device, non_blocking=pin_memory)
 
-            lr = compute_lr(global_step, total_steps, cfg.optim, steps_per_epoch)
+            lr = lr_schedule(global_step)
             wd = compute_wd(global_step, total_steps, cfg.optim)
-            for group in optimizer.param_groups:
-                group["lr"] = lr
-                if group.get("decay", False):
-                    group["weight_decay"] = wd
+            apply_lr_wd(optimizer, lr, wd)
 
             momentum: float | None = None
             if is_masked:
@@ -819,11 +861,11 @@ def main(argv: Sequence[str] | None = None) -> None:
                 optimizer.step()
 
             if ema is not None:
-                momentum = EMAEncoder.linear_momentum(
+                momentum = linear_ema_momentum(
                     global_step,
                     total_steps,
-                    base=cfg.objective.ema_start,
-                    final=cfg.objective.ema_end,
+                    start=cfg.objective.ema_start,
+                    end=cfg.objective.ema_end,
                 )
                 ema.update(encoder, momentum=momentum)
 
@@ -923,6 +965,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                 payload["target"] = ema.target.state_dict()
             if scaler is not None and scaler.is_enabled():
                 payload["scaler"] = scaler.state_dict()
+            if wsd_cooldown_start_step is not None:
+                payload["wsd_cooldown_start_step"] = wsd_cooldown_start_step
             torch.save(payload, save_dir / f"epoch_{epoch:02d}.pt")
             prune_epoch_checkpoints(save_dir, cfg.keep_last)
 

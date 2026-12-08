@@ -1,4 +1,5 @@
 # V-JEPA ViT-L/16 preset (Bardes et al., 2024)
+# Run: python recipes/pretrain_video.py --config configs/vjepa_vit_l.yaml --data.path /path/to/videos
 encoder:
   name: video_vit
   num_frames: 16
@@ -8,6 +9,9 @@ encoder:
   embed_dim: 1024
   depth: 24
   heads: 16
+  extra:
+    pos_embed_type: sincos
+    norm_eps: 1.0e-6
 
 predictor:
   name: masked
@@ -16,8 +20,10 @@ predictor:
   depth: 12
   heads: 12
   num_tokens: 1568
-  num_mask_tokens: 2
+  num_mask_tokens: 1
   zero_init_mask_tokens: true
+  extra:
+    norm_eps: 1.0e-6
 
 masking:
   name: multiblock_3d
@@ -26,9 +32,13 @@ masking:
   context_scale: [0.85, 1.0]
   aspect_ratio: [0.75, 1.5]
   min_keep: 10
+  extra:
+    temporal_scale: [1.0, 1.0]
+    random_crop: true
 
 objective:
   name: ema
+  weight: 1.0
   ema_start: 0.998
   ema_end: 1.0
 
@@ -40,17 +50,24 @@ optim:
   weight_decay_end: 0.4
   warmup_epochs: 12
   betas: [0.9, 0.95]
+  grad_clip: 1.0
   schedule: cosine
 
 data:
-  source: hdf5
+  source: video_folder
   batch_size: 64
   num_workers: 8
+  frameskip: 1
+  split: train
 
 system:
   amp: bf16
   compile: false
   seed: 0
+  device: auto
 
 epochs: 100
 save_dir: runs/vjepa_vit_l
+log_every: 50
+eval_every: 1
+keep_last: 0

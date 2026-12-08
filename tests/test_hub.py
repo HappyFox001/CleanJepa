@@ -25,6 +25,7 @@ from cleanjepa import (
     save_pretrained,
 )
 from cleanjepa.checkpoint import CHECKPOINT_FORMAT, save_world_model
+from cleanjepa.hub import convert_official_vjepa_state_dict, load_official_vjepa_encoder
 from cleanjepa.models import MaskedPredictor
 
 
@@ -553,3 +554,228 @@ def test_save_pretrained_strips_compile_prefixes(tmp_path: Path):
     reloaded = from_pretrained(out_dir)
     assert isinstance(reloaded, ViTEncoder)
     _assert_state_dicts_equal(enc, reloaded)
+
+
+class _OfficialVJEPAPatchEmbed3D(nn.Module):
+    """Exact `facebookresearch/jepa` & `vjepa2` PatchEmbed3D (`patch_embed.proj`)."""
+
+    def __init__(
+        self,
+        num_frames: int,
+        img_size: int,
+        patch_size: int,
+        tubelet_size: int,
+        in_chans: int,
+        embed_dim: int,
+    ) -> None:
+        super().__init__()
+        self.num_tokens = (num_frames // tubelet_size) * (img_size // patch_size) ** 2
+        self.proj = nn.Conv3d(
+            in_chans,
+            embed_dim,
+            kernel_size=(tubelet_size, patch_size, patch_size),
+            stride=(tubelet_size, patch_size, patch_size),
+        )
+
+    def forward(self, video: torch.Tensor) -> torch.Tensor:
+        return self.proj(video).flatten(2).transpose(1, 2)
+
+
+class _OfficialVJEPAEncoder(nn.Module):
+    """Reference implementation matching `facebookresearch/jepa` & `vjepa2` 3D ViT keys & math."""
+
+    def __init__(
+        self,
+        num_frames: int = 4,
+        img_size: int = 16,
+        patch_size: int = 8,
+        tubelet_size: int = 2,
+        in_chans: int = 3,
+        embed_dim: int = 192,
+        depth: int = 2,
+        num_heads: int = 3,
+        mlp_ratio: float = 4.0,
+    ) -> None:
+        super().__init__()
+        self.patch_embed = _OfficialVJEPAPatchEmbed3D(
+            num_frames, img_size, patch_size, tubelet_size, in_chans, embed_dim
+        )
+        self.pos_embed = nn.Parameter(
+            torch.randn(1, self.patch_embed.num_tokens, embed_dim) * 0.02, requires_grad=False
+        )
+        self.blocks = nn.ModuleList(
+            [_OfficialIJEPABlock(embed_dim, num_heads, mlp_ratio) for _ in range(depth)]
+        )
+        self.norm = nn.LayerNorm(embed_dim, eps=1e-6)
+
+    def forward(
+        self, video: torch.Tensor, mask_indices: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        x = self.patch_embed(video) + self.pos_embed
+        if mask_indices is not None:
+            idx = mask_indices.unsqueeze(-1).expand(-1, -1, x.size(-1))
+            x = torch.gather(x, dim=1, index=idx)
+        for blk in self.blocks:
+            x = blk(x)
+        return self.norm(x)
+
+
+def test_official_vjepa_state_dict_conversion_and_forward_equivalence(tmp_path: Path):
+    torch.manual_seed(101)
+    ref_target = _OfficialVJEPAEncoder(
+        num_frames=4, img_size=16, patch_size=8, tubelet_size=2, embed_dim=192, depth=2, num_heads=3
+    ).eval()
+    ref_online = _OfficialVJEPAEncoder(
+        num_frames=4, img_size=16, patch_size=8, tubelet_size=2, embed_dim=192, depth=2, num_heads=3
+    ).eval()
+
+    # Official V-JEPA / V-JEPA 2 checkpoints wrap DDP + MultiSeqWrapper (`module.backbone.`).
+    wrapped_target = {f"module.backbone.{k}": v.clone() for k, v in ref_target.state_dict().items()}
+    wrapped_online = {f"backbone.{k}": v.clone() for k, v in ref_online.state_dict().items()}
+    full_ckpt = {
+        "target_encoder": wrapped_target,
+        "encoder": wrapped_online,
+        "predictor": {"dummy": torch.zeros(1)},
+        "epoch": 100,
+    }
+
+    # 1. Exact 1-to-1 key coverage against CleanJepa's VideoViTEncoder.
+    converted = convert_official_vjepa_state_dict(full_ckpt, which="target_encoder")
+    expected_template = VideoViTEncoder(
+        num_frames=4, img_size=16, patch_size=8, tubelet_size=2, embed_dim=192, depth=2, heads=3
+    )
+    expected_keys = set(expected_template.state_dict().keys())
+    assert set(converted.keys()) == expected_keys
+    assert len(converted) == 12 * 2 + 5
+
+    # Dict iteration order independence: bias appearing before weight still maps to tubelet_embed.
+    reversed_sd = dict(reversed(list(wrapped_target.items())))
+    converted_rev = convert_official_vjepa_state_dict(reversed_sd)
+    assert set(converted_rev.keys()) == expected_keys
+    for key in expected_keys:
+        assert torch.equal(converted[key], converted_rev[key])
+
+    # 2. Load from disk checkpoint with either num_frames= or img_size= inferred.
+    ckpt_path = tmp_path / "vjepa_official.pth.tar"
+    torch.save(full_ckpt, ckpt_path)
+    loaded_by_frames = load_official_vjepa_encoder(ckpt_path, num_frames=4)
+    loaded_by_size = load_official_vjepa_encoder(ckpt_path, img_size=16)
+
+    for loaded in (loaded_by_frames, loaded_by_size):
+        assert isinstance(loaded, VideoViTEncoder)
+        assert (loaded.t_grid, loaded.h_grid, loaded.w_grid) == (2, 2, 2)
+        assert loaded.embed_dim == 192 and len(loaded.blocks) == 2
+        assert not loaded.pos_embed.requires_grad
+        assert all(m.eps == 1e-6 for m in loaded.modules() if isinstance(m, nn.LayerNorm))
+
+    video = torch.randn(2, 3, 4, 16, 16)
+    mask_idx = torch.tensor([[0, 2, 5, 7], [1, 3, 4, 6]])
+    with torch.no_grad():
+        ref_full = ref_target(video)
+        cj_full = loaded_by_frames(video)
+        assert torch.allclose(ref_full, cj_full, atol=1e-5, rtol=1e-5)
+        assert torch.equal(cj_full, loaded_by_size(video))
+
+        ref_masked = ref_target(video, mask_indices=mask_idx)
+        cj_masked = loaded_by_frames(video, mask_indices=mask_idx)
+        assert torch.allclose(ref_masked, cj_masked, atol=1e-5, rtol=1e-5)
+
+    # 3. Loading `which="encoder"` loads the online encoder weights instead of target_encoder.
+    loaded_online = load_official_vjepa_encoder(full_ckpt, which="encoder", num_frames=4)
+    with torch.no_grad():
+        assert torch.allclose(ref_online(video), loaded_online(video), atol=1e-5, rtol=1e-5)
+        assert not torch.allclose(loaded_by_frames(video), loaded_online(video))
+
+
+def test_official_vjepa_224_auto_infer_and_2d_vit_and_round_trip(tmp_path: Path):
+    torch.manual_seed(102)
+    # Standard 224x224 V-JEPA grid (patch_size=16, tubelet_size=2, 4 frames -> 2*14*14=392 tokens)
+    # infers both num_frames and img_size automatically without extra kwargs.
+    ref_224 = _OfficialVJEPAEncoder(
+        num_frames=4,
+        img_size=224,
+        patch_size=16,
+        tubelet_size=2,
+        embed_dim=192,
+        depth=1,
+        num_heads=3,
+    ).eval()
+    loaded_224 = load_official_vjepa_encoder(ref_224.state_dict())
+    assert isinstance(loaded_224, VideoViTEncoder)
+    assert (loaded_224.t_grid, loaded_224.h_grid, loaded_224.w_grid) == (2, 14, 14)
+
+    # Round-trip a loaded official V-JEPA encoder via cleanjepa/v2 save_pretrained/from_pretrained.
+    ref_small = _OfficialVJEPAEncoder(
+        num_frames=4, img_size=16, patch_size=8, tubelet_size=2, embed_dim=192, depth=1, num_heads=3
+    ).eval()
+    loaded_small = load_official_vjepa_encoder(ref_small.state_dict(), num_frames=4)
+    cfg = {
+        "encoder": "video_vit",
+        "num_frames": 4,
+        "img_size": 16,
+        "patch_size": 8,
+        "tubelet_size": 2,
+        "embed_dim": 192,
+        "depth": 1,
+        "heads": 3,
+    }
+    bundle_dir = save_pretrained(loaded_small, tmp_path / "vjepa_v2", cfg)
+    reloaded, bundle = from_pretrained(bundle_dir, return_config=True)
+    assert isinstance(reloaded, VideoViTEncoder)
+    assert bundle["config"]["norm_eps"] == pytest.approx(1e-6)
+    assert all(m.eps == 1e-6 for m in reloaded.modules() if isinstance(m, nn.LayerNorm))
+    _assert_state_dicts_equal(loaded_small, reloaded)
+    vid = torch.randn(1, 3, 4, 16, 16)
+    with torch.no_grad():
+        assert torch.allclose(ref_small(vid), reloaded(vid), atol=1e-5, rtol=1e-5)
+
+    # Official 2D image ViT with `module.backbone.` prefix loads cleanly into ViTEncoder.
+    ref_2d = _OfficialIJEPAEncoder(
+        img_size=32, patch_size=8, embed_dim=192, depth=1, num_heads=3
+    ).eval()
+    wrapped_2d = {f"module.backbone.{k}": v.clone() for k, v in ref_2d.state_dict().items()}
+    loaded_2d = load_official_vjepa_encoder(wrapped_2d)
+    assert isinstance(loaded_2d, ViTEncoder)
+    assert loaded_2d.use_cls_token is False
+    img = torch.randn(1, 3, 32, 32)
+    with torch.no_grad():
+        assert torch.allclose(
+            ref_2d(img), loaded_2d(img, return_tokens="patches"), atol=1e-5, rtol=1e-5
+        )
+
+
+def test_official_vjepa_rope_no_pos_embed_and_error_handling():
+    ref = _OfficialVJEPAEncoder(
+        num_frames=4, img_size=16, patch_size=8, tubelet_size=2, embed_dim=192, depth=1, num_heads=3
+    ).eval()
+
+    # Ambiguous grid without num_frames or img_size (224 does not divide num_tokens=8).
+    with pytest.raises(ValueError, match="Cannot uniquely infer"):
+        load_official_vjepa_encoder(ref.state_dict())
+
+    # Conflicting (num_frames, img_size) vs pos_embed token count.
+    with pytest.raises(ValueError, match="implies"):
+        load_official_vjepa_encoder(ref.state_dict(), num_frames=8, img_size=16)
+
+    # RoPE-style V-JEPA 2 checkpoint without pos_embed: requires explicit num_frames & img_size.
+    no_pos = {k: v for k, v in ref.state_dict().items() if k != "pos_embed"}
+    with pytest.raises(ValueError, match="no 'pos_embed'"):
+        load_official_vjepa_encoder(no_pos, num_frames=4, strict=False)
+
+    loaded_rope = load_official_vjepa_encoder(no_pos, num_frames=4, img_size=16, strict=False)
+    assert isinstance(loaded_rope, VideoViTEncoder)
+    assert torch.equal(loaded_rope.tubelet_embed.weight, ref.patch_embed.proj.weight)
+
+    # Error handling for invalid keys / empty dicts / missing sub-dicts.
+    with pytest.raises(ValueError, match="empty"):
+        convert_official_vjepa_state_dict({})
+    with pytest.raises(KeyError, match="missing_branch"):
+        convert_official_vjepa_state_dict(
+            {"target_encoder": {"norm.weight": torch.ones(8)}}, which="missing_branch"
+        )
+    with pytest.raises(ValueError, match="Unrecognized official V-JEPA key"):
+        convert_official_vjepa_state_dict({"backbone.cls_token": torch.zeros(1, 1, 8)})
+    with pytest.raises(ValueError, match="Unrecognized official V-JEPA block key"):
+        convert_official_vjepa_state_dict(
+            {"backbone.blocks.0.attn.bogus.weight": torch.zeros(8, 8)}
+        )

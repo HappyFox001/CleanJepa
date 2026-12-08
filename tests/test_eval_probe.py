@@ -15,9 +15,16 @@ import torch
 from helpers import _load_recipe
 from torch.utils.data import DataLoader, TensorDataset
 
-from cleanjepa import ViTEncoder
+from cleanjepa import VideoViTEncoder, ViTEncoder
 from cleanjepa.accel import gpu_normalize_pixels
-from cleanjepa.probes import extract_features, knn_evaluate, linear_probe_evaluate
+from cleanjepa.probes import (
+    AttentiveProbe,
+    attentive_probe_evaluate,
+    extract_features,
+    extract_token_features,
+    knn_evaluate,
+    linear_probe_evaluate,
+)
 from cleanjepa.results import SCHEMA, load_results
 
 
@@ -231,6 +238,8 @@ def test_eval_probe_recipe_synthetic_end_to_end(tmp_path):
         "2",
         "--probe-epochs",
         "10",
+        "--attentive-epochs",
+        "5",
         "--device",
         "cpu",
         "--seed",
@@ -259,6 +268,9 @@ def test_eval_probe_recipe_synthetic_end_to_end(tmp_path):
             "linear_top1",
             "linear_top5",
             "linear_val_loss",
+            "attentive_top1",
+            "attentive_top5",
+            "attentive_val_loss",
             "effective_rank",
             "emb_std",
             "emb_min_std",
@@ -497,3 +509,369 @@ def test_eval_probe_dispatches_to_build_image_dataset(monkeypatch, tmp_path):
     }
     res = json.loads(out_json.read_text())
     assert res["schema"] == SCHEMA and res["data"]["num_classes"] == 3
+
+
+def test_attentive_probe_solves_localized_signal_where_mean_pooling_fails():
+    # Each sample has N=8 tokens of dim D=12 (4 classes):
+    #   - one randomly placed signal token:     [+3, 0, +4*e_c, 0...]
+    #   - one randomly placed cancelling token: [-3, 0, -4*e_c, 0...]
+    #   - remaining tokens are zero.
+    # Because signal + cancelling token sum to exact zero, global mean pooling is identically
+    # zero for every class and cannot beat chance (25%), while AttentiveProbe attends to the
+    # salience key [+3, 0] and recovers 100.0% top-1 accuracy regardless of token position.
+    def make_localized(num_samples: int, seed: int) -> tuple[torch.Tensor, torch.Tensor]:
+        gen = torch.Generator().manual_seed(seed)
+        n_tokens, dim, n_classes = 8, 12, 4
+        tokens = torch.zeros(num_samples, n_tokens, dim)
+        labels = torch.arange(num_samples, dtype=torch.long) % n_classes
+        for i in range(num_samples):
+            cls = int(labels[i].item())
+            perm = torch.randperm(n_tokens, generator=gen)
+            pos, anti_pos = int(perm[0].item()), int(perm[1].item())
+            sig = torch.zeros(dim)
+            sig[0] = 3.0
+            sig[2 + cls] = 4.0
+            tokens[i, pos] = sig
+            tokens[i, anti_pos] = -sig
+        return tokens, labels
+
+    tr_tok, tr_y = make_localized(96, seed=0)
+    va_tok, va_y = make_localized(32, seed=1)
+
+    # Global mean pooling cancels the localized signal identically to zero.
+    tr_mean, va_mean = tr_tok.mean(dim=1), va_tok.mean(dim=1)
+    assert tr_mean.abs().max().item() == 0.0 and va_mean.abs().max().item() == 0.0
+    knn_mean = knn_evaluate(tr_mean, tr_y, va_mean, va_y, k=5)
+    lin_mean = linear_probe_evaluate(tr_mean, tr_y, va_mean, va_y, num_classes=4, epochs=20, seed=0)
+    assert knn_mean["top1"] <= 25.0 + 1e-6
+    assert lin_mean["top1"] <= 25.0 + 1e-6
+
+    # AttentiveProbe solves the localized task to 100% and is deterministic without touching RNG.
+    torch.manual_seed(777)
+    before_rng = torch.get_rng_state().clone()
+    att1 = attentive_probe_evaluate(
+        tr_tok,
+        tr_y,
+        va_tok,
+        va_y,
+        num_classes=4,
+        num_heads=3,
+        depth=1,
+        epochs=40,
+        lr=1e-2,
+        weight_decay=0.0,
+        batch_size=32,
+        seed=11,
+    )
+    assert torch.equal(before_rng, torch.get_rng_state())
+
+    att2 = attentive_probe_evaluate(
+        tr_tok,
+        tr_y,
+        va_tok,
+        va_y,
+        num_classes=4,
+        num_heads=3,
+        depth=1,
+        epochs=40,
+        lr=1e-2,
+        weight_decay=0.0,
+        batch_size=32,
+        seed=11,
+    )
+    assert att1 == att2
+    assert att1["top1"] == 100.0
+    assert att1["top5"] == 100.0
+    assert math.isfinite(att1["val_loss"]) and att1["val_loss"] < 0.05
+
+    # Multi-depth AttentiveProbe produces expected logit shape and propagates gradients.
+    probe = AttentiveProbe(embed_dim=12, num_classes=4, num_heads=3, depth=2)
+    logits = probe(tr_tok[:4])
+    assert logits.shape == (4, 4)
+    logits.sum().backward()
+    assert probe.query_token.grad is not None and probe.query_token.grad.abs().sum().item() > 0.0
+
+
+def test_extract_token_features_image_and_video_encoders():
+    torch.manual_seed(0)
+    img_enc = ViTEncoder(img_size=16, patch_size=8, embed_dim=18, depth=1, heads=3, dropout=0.5)
+    img_enc.train()
+    imgs_u8 = torch.randint(0, 256, (6, 3, 16, 16), dtype=torch.uint8)
+    labels = torch.arange(6, dtype=torch.long) % 3
+    img_loader = DataLoader(TensorDataset(imgs_u8, labels), batch_size=3, shuffle=False)
+
+    img_toks, out_y = extract_token_features(img_enc, img_loader, device="cpu", amp="none")
+    assert img_enc.training is True  # eval_mode restored
+    assert img_toks.shape == (6, 4, 18) and img_toks.dtype == torch.float32
+    assert torch.equal(out_y, labels)
+    with torch.no_grad():
+        img_enc.eval()
+        ref_img = img_enc(gpu_normalize_pixels(imgs_u8, img_size=16), return_tokens="patches")
+    assert torch.allclose(img_toks, ref_img, atol=1e-5)
+
+    # CPU bf16 autocast returns FP32 tokens close to FP32 reference.
+    bf16_toks, _ = extract_token_features(img_enc, img_loader, device="cpu", amp="bf16")
+    assert bf16_toks.dtype == torch.float32
+    assert torch.allclose(bf16_toks, ref_img, atol=5e-2, rtol=5e-2)
+
+    # 3D VideoViTEncoder with (B, T, 3, H, W) uint8 clips -> (N, t_grid * h_grid * w_grid, D).
+    vid_enc = VideoViTEncoder(
+        num_frames=4, img_size=16, patch_size=8, tubelet_size=2, embed_dim=18, depth=1, heads=3
+    )
+    vid_enc.train()
+    clips_u8 = torch.randint(0, 256, (5, 4, 3, 16, 16), dtype=torch.uint8)
+    vlabels = torch.arange(5, dtype=torch.long) % 2
+    vid_loader = DataLoader(TensorDataset(clips_u8, vlabels), batch_size=2, shuffle=False)
+
+    vid_toks, vout_y = extract_token_features(vid_enc, vid_loader, device="cpu")
+    assert vid_enc.training is True
+    assert vid_toks.shape == (5, 8, 18) and vid_toks.dtype == torch.float32
+    assert torch.equal(vout_y, vlabels)
+
+    norm_clips = gpu_normalize_pixels(clips_u8, img_size=16).permute(0, 2, 1, 3, 4)
+    with torch.no_grad():
+        vid_enc.eval()
+        ref_vid = vid_enc(norm_clips)
+    assert torch.allclose(vid_toks, ref_vid, atol=1e-5)
+
+    # extract_features also supports VideoViTEncoder directly (mean-pooled over tubelet tokens).
+    vid_pooled, _ = extract_features(vid_enc, vid_loader, device="cpu", pool="mean")
+    assert torch.allclose(vid_pooled, ref_vid.mean(dim=1), atol=1e-5)
+
+
+def test_eval_probe_recipe_synthetic_video_end_to_end(tmp_path):
+    out_file = tmp_path / "video_probe.json"
+    repo_root = Path(__file__).resolve().parents[1]
+    cmd = [
+        sys.executable,
+        str(repo_root / "recipes" / "eval_probe.py"),
+        "--synthetic-video",
+        "--probe",
+        "all",
+        "--synthetic-classes",
+        "4",
+        "--synthetic-train-samples",
+        "32",
+        "--synthetic-val-samples",
+        "16",
+        "--num-frames",
+        "4",
+        "--tubelet-size",
+        "2",
+        "--img-size",
+        "16",
+        "--patch-size",
+        "8",
+        "--embed-dim",
+        "24",
+        "--depth",
+        "1",
+        "--heads",
+        "3",
+        "--probe-epochs",
+        "5",
+        "--attentive-epochs",
+        "5",
+        "--device",
+        "cpu",
+        "--seed",
+        "0",
+        "--out",
+        str(out_file),
+    ]
+    env = {**os.environ, "PYTHONPATH": str(repo_root)}
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+
+    loaded = load_results([out_file])
+    assert len(loaded) == 1
+    res = loaded[0]
+    assert res["schema"] == SCHEMA and res["kind"] == "eval_probe"
+    assert res["data"]["source"] == "synthetic_video"
+    assert res["data"]["num_frames"] == 4 and res["data"]["num_classes"] == 4
+
+    metrics = res["metrics"]
+    for prefix in ("", "random/"):
+        for key in (
+            "knn_top1",
+            "linear_top1",
+            "attentive_top1",
+            "attentive_top5",
+            "attentive_val_loss",
+            "effective_rank",
+        ):
+            full_key = f"{prefix}{key}"
+            assert full_key in metrics, f"missing {full_key}"
+            assert math.isfinite(metrics[full_key])
+    assert 0.0 <= metrics["attentive_top1"] <= 100.0
+    assert 0.0 <= metrics["random/attentive_top1"] <= 100.0
+
+    # --probe attentive runs only attentive probe + diagnostics (no knn/linear keys).
+    eval_probe = _load_recipe("eval_probe")
+    att_only = eval_probe.main(
+        [
+            "--synthetic-video",
+            "--probe",
+            "attentive",
+            "--synthetic-train-samples",
+            "16",
+            "--synthetic-val-samples",
+            "8",
+            "--num-frames",
+            "4",
+            "--tubelet-size",
+            "2",
+            "--img-size",
+            "16",
+            "--patch-size",
+            "8",
+            "--embed-dim",
+            "24",
+            "--depth",
+            "1",
+            "--heads",
+            "3",
+            "--attentive-epochs",
+            "3",
+            "--device",
+            "cpu",
+        ]
+    )
+    att_metrics = att_only["metrics"]
+    assert "attentive_top1" in att_metrics and "random/attentive_top1" in att_metrics
+    assert "knn_top1" not in att_metrics and "linear_top1" not in att_metrics
+
+
+def test_eval_probe_loads_pretrain_video_vjepa_and_build_video_dataset(monkeypatch, tmp_path):
+    eval_probe = _load_recipe("eval_probe")
+    device = torch.device("cpu")
+
+    torch.manual_seed(10)
+    online_vid = VideoViTEncoder(
+        num_frames=4, img_size=16, patch_size=8, tubelet_size=2, embed_dim=24, depth=1, heads=3
+    )
+    torch.manual_seed(20)
+    target_vid = VideoViTEncoder(
+        num_frames=4, img_size=16, patch_size=8, tubelet_size=2, embed_dim=24, depth=1, heads=3
+    )
+
+    # 1. cleanjepa.pretrain_video/v1 checkpoint: auto prefers target, encoder selects online.
+    video_ckpt = tmp_path / "pretrain_video_epoch_01.pt"
+    torch.save(
+        {
+            "format": "cleanjepa.pretrain_video/v1",
+            "config": {
+                "encoder": {
+                    "name": "video_vit",
+                    "num_frames": 4,
+                    "img_size": 16,
+                    "patch_size": 8,
+                    "tubelet_size": 2,
+                    "embed_dim": 24,
+                    "depth": 1,
+                    "heads": 3,
+                }
+            },
+            "encoder": online_vid.state_dict(),
+            "target": target_vid.state_dict(),
+        },
+        video_ckpt,
+    )
+    loaded_auto, _ = eval_probe.load_encoder_checkpoint(str(video_ckpt), device, which="auto")
+    assert isinstance(loaded_auto, VideoViTEncoder)
+    assert all(
+        torch.equal(loaded_auto.state_dict()[k], target_vid.state_dict()[k])
+        for k in target_vid.state_dict()
+    )
+    loaded_enc, _ = eval_probe.load_encoder_checkpoint(str(video_ckpt), device, which="encoder")
+    assert all(
+        torch.equal(loaded_enc.state_dict()[k], online_vid.state_dict()[k])
+        for k in online_vid.state_dict()
+    )
+
+    # 2. train_vjepa.py checkpoint (flat args dict with num_frames + tubelet_size).
+    vjepa_ckpt = tmp_path / "vjepa_epoch_01.pt"
+    torch.save(
+        {
+            "encoder": online_vid.state_dict(),
+            "target": target_vid.state_dict(),
+            "args": {
+                "num_frames": 4,
+                "img_size": 16,
+                "patch_size": 8,
+                "tubelet_size": 2,
+                "embed_dim": 24,
+                "depth": 1,
+                "heads": 3,
+            },
+        },
+        vjepa_ckpt,
+    )
+    loaded_vjepa, _ = eval_probe.load_encoder_checkpoint(str(vjepa_ckpt), device)
+    assert isinstance(loaded_vjepa, VideoViTEncoder)
+    assert all(
+        torch.equal(loaded_vjepa.state_dict()[k], target_vid.state_dict()[k])
+        for k in target_vid.state_dict()
+    )
+
+    # 3. End-to-end dispatch to cleanjepa.data.video.build_video_dataset.
+    seen_cfgs: list[dict[str, object]] = []
+
+    def fake_build_video_dataset(cfg):
+        seen_cfgs.append(dict(cfg))
+        seed = 0 if cfg["split"] == "train" else 100
+        return eval_probe.SyntheticVideoClusterDataset(
+            num_samples=16,
+            num_frames=int(cfg["num_frames"]),
+            img_size=int(cfg["img_size"]),
+            num_classes=3,
+            seed=seed,
+        )
+
+    fake_video = types.ModuleType("cleanjepa.data.video")
+    fake_video.build_video_dataset = fake_build_video_dataset
+    monkeypatch.setitem(sys.modules, "cleanjepa.data.video", fake_video)
+
+    out_json = tmp_path / "video_folder_probe.json"
+    eval_probe.main(
+        [
+            "--ckpt",
+            str(video_ckpt),
+            "--data",
+            str(tmp_path / "clips"),
+            "--data-source",
+            "video_folder",
+            "--frameskip",
+            "2",
+            "--probe",
+            "attentive",
+            "--attentive-epochs",
+            "4",
+            "--device",
+            "cpu",
+            "--out",
+            str(out_json),
+        ]
+    )
+    assert seen_cfgs == [
+        {
+            "source": "video_folder",
+            "path": str(tmp_path / "clips"),
+            "split": "train",
+            "num_frames": 4,
+            "frameskip": 2,
+            "img_size": 16,
+        },
+        {
+            "source": "video_folder",
+            "path": str(tmp_path / "clips"),
+            "split": "val",
+            "num_frames": 4,
+            "frameskip": 2,
+            "img_size": 16,
+        },
+    ]
+    parsed = json.loads(out_json.read_text())
+    assert parsed["schema"] == SCHEMA
+    assert parsed["data"]["num_classes"] == 3 and parsed["data"]["num_frames"] == 4
+    assert "attentive_top1" in parsed["metrics"] and "random/attentive_top1" in parsed["metrics"]

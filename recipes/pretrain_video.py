@@ -1,0 +1,833 @@
+"""Unified Video JEPA pretraining recipe (V-JEPA 3D masking, EMA / SIGReg / RDMReg, Muon + WSD).
+
+Composes orthogonal CleanJepa primitives from registries (`build_encoder`, `build_predictor`,
+`build_masker`, `build_objective`, `build_video_dataset`, `build_optimizer`, `build_lr_schedule`)
+using typed `TrainConfig` YAML presets and dotted CLI overrides (`parse_config_cli`) around a
+flat, explicit PyTorch training loop:
+
+  1. **V-JEPA 3D masked prediction + EMA** (`masking.name=multiblock_3d`, `objective.name=ema`):
+     V-JEPA (Bardes et al., 2024) and V-JEPA 2 (Assran et al., 2025). Encodes visible 3D tubelets
+     with `VideoViTEncoder`, predicts masked 3D tubelet embeddings via `MaskedPredictor`, regresses
+     against layer-normalized `EMAEncoder` targets with L1 loss, and updates the target encoder
+     with a linear momentum schedule alongside AdamW or Muon and Cosine / WSD schedules.
+
+  2. **V-JEPA 3D masked prediction + Anti-Collapse** (`masking.name=multiblock_3d`,
+     `objective.name=sigreg|rdmreg|vicreg`):
+     Trains without an EMA teacher by pairing masked 3D tubelet prediction with `SIGReg` (LeJEPA,
+     Balestriero & LeCun, 2025), `RDMReg` (Rectified LpJEPA, via non-negative `MLPProjector`), or
+     `VICReg` (Bardes et al., 2022) applied to projected clip representations.
+
+  3. **Two-stage WSD cooldown** (`optim.schedule=wsd`):
+     Train Stage 1 on a constant plateau (`--set objective.extra.wsd_decay_frac=0.0`), then resume
+     into Stage 2 (`--resume <ckpt> --epochs <total> --set objective.extra.wsd_cooldown=true`)
+     to decay smoothly from `optim.lr` to `optim.min_lr` over the remaining epochs.
+
+Differences from the official code (`facebookresearch/jepa` / `facebookresearch/vjepa2`):
+  - Samples one `MultiBlock3DMasker` mask group per step (official V-JEPA averages two groups:
+    8 short-range blocks at 15% and 2 long-range blocks at 70%).
+  - Official 3D sin-cos position embeddings (`pos_embed_type=sincos`) and `norm_eps=1e-6` are
+    enabled in `configs/vjepa_vit_l.yaml` and `configs/vjepa_vit_s_wsd.yaml`.
+  - Optional compile-safe static 3D mask lengths (`fixed_context_len`, `fixed_target_len`) are
+    auto-populated when `system.compile=true` to avoid TorchInductor dynamic-shape recompiles.
+  - Linear LR warmup starts from `lr / warmup_steps` and spans `total_steps` without `ipe_scale`.
+  - Runs single-device (CPU/CUDA/MPS) without mandatory multi-node DDP launcher plumbing.
+
+Examples:
+  # V-JEPA ViT-S/16 with Muon + WSD on a local video folder
+  python recipes/pretrain_video.py --config configs/vjepa_vit_s_wsd.yaml --data.path /path/to/videos
+
+  # Stage 2 WSD cooldown resume from a Stage 1 plateau checkpoint
+  python recipes/pretrain_video.py --config configs/vjepa_vit_s_wsd.yaml \\
+      --data.path /path/to/videos --resume runs/vjepa_stage1/epoch_80.pt --epochs 100 \\
+      --set objective.extra.wsd_cooldown=true --save_dir runs/vjepa_cooldown
+
+  # Fast CPU smoke run on built-in synthetic moving-shape videos
+  python recipes/pretrain_video.py --config configs/vjepa_vit_s_wsd.yaml \\
+      --data.source synthetic --data.batch_size 4 --data.num_workers 0 \\
+      --encoder.num_frames 4 --encoder.tubelet_size 2 --encoder.img_size 32 \\
+      --encoder.patch_size 8 --encoder.embed_dim 32 --encoder.depth 1 --encoder.heads 4 \\
+      --predictor.pred_dim 16 --predictor.depth 1 --predictor.heads 4 \\
+      --masking.num_targets 4 --masking.min_keep 2 --system.amp none --epochs 2
+"""
+
+from __future__ import annotations
+
+import hashlib
+import time
+from collections.abc import Callable, Sequence
+from contextlib import ExitStack
+from pathlib import Path
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+from torch.utils.data import DataLoader, Dataset, IterableDataset, RandomSampler, Subset
+
+from cleanjepa import (
+    EMAEncoder,
+    MLPProjector,
+    build_encoder,
+    build_objective,
+    build_predictor,
+    enable_fast_math,
+    eval_mode,
+    file_fingerprint,
+    gpu_normalize_pixels,
+    import_encoder_modules,
+    latent_diagnostics,
+    maybe_compile,
+    pick_device,
+    run_metadata,
+    synchronize,
+)
+from cleanjepa.configs import (
+    OptimConfig,
+    TrainConfig,
+    config_mismatches,
+    parse_config_cli,
+    save_config,
+    to_dict,
+)
+from cleanjepa.data import build_video_dataset, gpu_video_random_resized_crop
+from cleanjepa.masking import build_masker
+from cleanjepa.optim import (
+    apply_lr_wd,
+    build_lr_schedule,
+    build_optimizer,
+    cosine_weight_decay,
+    linear_ema_momentum,
+)
+from cleanjepa.training import (
+    append_jsonl,
+    prepare_save_dir,
+    prune_epoch_checkpoints,
+    resolve_amp,
+    seed_epoch,
+)
+
+CHECKPOINT_FORMAT = "cleanjepa.pretrain_video/v1"
+
+# Dotted config keys that do not change experiment semantics across resume.
+RESUME_FREE_KEYS = {
+    "resume",
+    "save_dir",
+    "log_every",
+    "eval_every",
+    "keep_last",
+    "data.path",
+    "data.num_workers",
+    "system.compile",
+    "system.device",
+}
+
+# Additional config keys allowed to change on WSD stage-1 -> stage-2 cooldown resume.
+WSD_COOLDOWN_FREE_KEYS = {
+    "epochs",
+    "optim.min_lr",
+    "objective.extra.wsd_cooldown",
+    "objective.extra.wsd_decay_frac",
+    "objective.extra.wsd_decay_type",
+}
+
+MAX_VAL_BATCHES = 20
+
+
+def default_fixed_mask_lens_3d(
+    num_tokens: int,
+    num_targets: int,
+    target_scale: tuple[float, float] = (0.15, 0.2),
+    min_keep: int = 10,
+) -> tuple[int, int]:
+    """Choose compile-safe 3D `(fixed_context_len, fixed_target_len)` with `Mc + Mt <= N`.
+
+    In `MultiBlock3DMasker`, `fixed_target_len` is the total union target token count `Mt`.
+    Using conservative fractions of the expected visible and masked token counts keeps tensor
+    shapes constant across steps so `torch.compile` runs with zero recompilations.
+    """
+    k = max(1, num_targets)
+    p_mask = 1.0 - (1.0 - float(target_scale[0])) ** k
+    raw_mc = int(round(num_tokens * (1.0 - p_mask) * 0.55))
+    keep_floor = min(max(1, min_keep), max(1, num_tokens // 2))
+    fixed_context_len = max(1, min(num_tokens - 1, max(keep_floor, raw_mc)))
+
+    raw_mt = int(round(num_tokens * p_mask * 0.65))
+    fixed_target_len = max(1, min(num_tokens - fixed_context_len, raw_mt))
+    return fixed_context_len, fixed_target_len
+
+
+def resolve_config(cfg: TrainConfig) -> TrainConfig:
+    """Validate and resolve derived 3D video architecture, masking, and WSD defaults."""
+    if cfg.epochs < 1:
+        raise ValueError(f"epochs must be >= 1, got {cfg.epochs}")
+    if cfg.data.batch_size < 1:
+        raise ValueError(f"data.batch_size must be >= 1, got {cfg.data.batch_size}")
+    if cfg.optim.lr <= 0:
+        raise ValueError(f"optim.lr must be > 0, got {cfg.optim.lr}")
+    if cfg.optim.optimizer not in ("adamw", "muon"):
+        raise ValueError(
+            f"Unsupported optimizer {cfg.optim.optimizer!r}; expected 'adamw' or 'muon'."
+        )
+    if cfg.optim.schedule not in ("cosine", "wsd", "constant"):
+        raise ValueError(
+            f"Unsupported schedule {cfg.optim.schedule!r}; expected 'cosine', 'wsd', or 'constant'."
+        )
+    if cfg.masking.name != "multiblock_3d":
+        raise ValueError(
+            f"pretrain_video.py requires masking.name='multiblock_3d', got {cfg.masking.name!r}."
+        )
+    if cfg.optim.schedule == "wsd":
+        decay_frac = float(cfg.objective.extra.get("wsd_decay_frac", 0.2))
+        if not 0.0 <= decay_frac <= 1.0:
+            raise ValueError(f"objective.extra.wsd_decay_frac must be in [0, 1], got {decay_frac}")
+        decay_type = str(cfg.objective.extra.get("wsd_decay_type", "cosine"))
+        if decay_type not in ("cosine", "linear", "sqrt"):
+            raise ValueError(
+                f"Unsupported wsd_decay_type {decay_type!r}; use 'cosine', 'linear', or 'sqrt'."
+            )
+        if bool(cfg.objective.extra.get("wsd_cooldown", False)) and cfg.resume is None:
+            raise ValueError("objective.extra.wsd_cooldown=true requires --resume <checkpoint>.")
+    elif bool(cfg.objective.extra.get("wsd_cooldown", False)):
+        raise ValueError("objective.extra.wsd_cooldown=true requires optim.schedule='wsd'.")
+
+    if cfg.encoder.name == "video_vit":
+        if cfg.encoder.num_frames % cfg.encoder.tubelet_size != 0:
+            raise ValueError(
+                f"encoder.num_frames ({cfg.encoder.num_frames}) must be divisible by "
+                f"encoder.tubelet_size ({cfg.encoder.tubelet_size})."
+            )
+        if cfg.encoder.img_size % cfg.encoder.patch_size != 0:
+            raise ValueError(
+                f"encoder.img_size ({cfg.encoder.img_size}) must be divisible by "
+                f"encoder.patch_size ({cfg.encoder.patch_size})."
+            )
+        t_grid = cfg.encoder.num_frames // cfg.encoder.tubelet_size
+        h_grid = cfg.encoder.img_size // cfg.encoder.patch_size
+        w_grid = cfg.encoder.img_size // cfg.encoder.patch_size
+        num_tokens = t_grid * h_grid * w_grid
+        if cfg.predictor.name == "masked":
+            cfg.predictor.num_tokens = num_tokens
+            if cfg.encoder.extra.get("pos_embed_type") == "sincos":
+                cfg.predictor.extra.setdefault("pos_embed_type", "sincos")
+            if cfg.predictor.extra.get("pos_embed_type") == "sincos":
+                cfg.predictor.extra["grid_size"] = [t_grid, h_grid, w_grid]
+    else:
+        num_tokens = cfg.predictor.num_tokens
+
+    cfg.predictor.embed_dim = cfg.encoder.embed_dim
+    if cfg.system.compile:
+        default_mc, default_mt = default_fixed_mask_lens_3d(
+            num_tokens,
+            cfg.masking.num_targets,
+            cfg.masking.target_scale,
+            cfg.masking.min_keep,
+        )
+        cfg.masking.extra.setdefault("fixed_context_len", default_mc)
+        cfg.masking.extra.setdefault("fixed_target_len", default_mt)
+
+    if cfg.objective.name != "ema":
+        use_projector = bool(cfg.objective.extra.get("use_projector", True))
+        if cfg.objective.name == "rdmreg" and not use_projector:
+            raise ValueError(
+                "objective.name='rdmreg' requires objective.extra.use_projector=true to produce "
+                "non-negative embeddings via rep_relu."
+            )
+        default_proj_dim = cfg.predictor.pred_dim or cfg.encoder.embed_dim
+        proj_dim = int(cfg.objective.extra.get("proj_dim", default_proj_dim))
+        proj_hidden = int(cfg.objective.extra.get("proj_hidden_dim", cfg.predictor.mlp_dim))
+        cfg.objective.extra["use_projector"] = use_projector
+        cfg.objective.extra["proj_dim"] = proj_dim
+        cfg.objective.extra["proj_hidden_dim"] = proj_hidden
+
+    return cfg
+
+
+def compute_wd(step: int, total_steps: int, optim: OptimConfig) -> float:
+    """Compute cosine-scheduled weight decay from `weight_decay` to `weight_decay_end`."""
+    return cosine_weight_decay(step, total_steps, optim.weight_decay, optim.weight_decay_end)
+
+
+def make_lr_schedule(
+    cfg: TrainConfig,
+    total_steps: int,
+    steps_per_epoch: int,
+    *,
+    cooldown_start_step: int | None = None,
+) -> Callable[[int], float]:
+    """Build the step-level LR schedule, including WSD stage-2 cooldown when active."""
+    if cfg.optim.schedule != "wsd":
+        return build_lr_schedule(cfg.optim, total_steps, steps_per_epoch=steps_per_epoch)
+    decay_type = str(cfg.objective.extra.get("wsd_decay_type", "cosine"))
+    if cooldown_start_step is not None:
+        warmup_steps = max(0, cfg.optim.warmup_epochs * steps_per_epoch)
+        stable_steps = max(0, cooldown_start_step - warmup_steps)
+        decay_steps = max(1, total_steps - cooldown_start_step)
+        return build_lr_schedule(
+            cfg.optim,
+            total_steps,
+            steps_per_epoch=steps_per_epoch,
+            warmup_steps=warmup_steps,
+            stable_steps=stable_steps,
+            decay_steps=decay_steps,
+            decay_type=decay_type,
+        )
+    decay_frac = float(cfg.objective.extra.get("wsd_decay_frac", 0.2))
+    return build_lr_schedule(
+        cfg.optim,
+        total_steps,
+        steps_per_epoch=steps_per_epoch,
+        decay_frac=decay_frac,
+        decay_type=decay_type,
+    )
+
+
+def compute_dataset_fingerprint(cfg: TrainConfig, dataset: Dataset[Any]) -> dict[str, object]:
+    """Build a lightweight, deterministic fingerprint for provenance tracking."""
+    num_samples = len(dataset) if not isinstance(dataset, IterableDataset) else None
+    if cfg.data.path:
+        path = Path(cfg.data.path)
+        if path.is_file():
+            return {**file_fingerprint(path), "num_samples": num_samples}
+        if path.is_dir():
+            entries = sorted(p for p in path.rglob("*") if p.is_file())
+            digest = hashlib.sha256(str(len(entries)).encode())
+            for entry in entries[:4096]:
+                rel = entry.relative_to(path).as_posix()
+                digest.update(f"{rel}:{entry.stat().st_size}\n".encode())
+            return {
+                "dir_files": len(entries),
+                "dir_sha256": digest.hexdigest(),
+                "num_samples": num_samples,
+            }
+    return {
+        "source": cfg.data.source,
+        "split": cfg.data.split,
+        "num_samples": num_samples,
+    }
+
+
+def make_datasets(cfg: TrainConfig) -> tuple[Dataset[Any], Dataset[Any] | None]:
+    """Build training and optional held-out validation video datasets via `build_video_dataset`."""
+    common_kwargs: dict[str, object] = {
+        "num_frames": cfg.encoder.num_frames,
+        "frameskip": cfg.data.frameskip,
+        "img_size": cfg.encoder.img_size,
+    }
+    train_ds = build_video_dataset(cfg.data, **common_kwargs)
+    if cfg.eval_every <= 0 or isinstance(train_ds, IterableDataset):
+        return train_ds, None
+
+    if cfg.data.source == "video_folder" and cfg.data.path and cfg.data.split != "val":
+        val_dir = Path(cfg.data.path) / "val"
+        if val_dir.is_dir():
+            val_ds = build_video_dataset(cfg.data, split="val", **common_kwargs)
+            if len(val_ds) > 0:
+                return train_ds, val_ds
+
+    total = len(train_ds)
+    if total >= cfg.data.batch_size + 2:
+        val_count = min(max(2, int(total * 0.1)), total - cfg.data.batch_size)
+        perm = torch.randperm(total, generator=torch.Generator().manual_seed(0)).tolist()
+        val_indices = perm[:val_count]
+        train_indices = perm[val_count:]
+        return Subset(train_ds, train_indices), Subset(train_ds, val_indices)
+
+    return train_ds, None
+
+
+def extract_clips(batch: Any) -> torch.Tensor:
+    """Unpack `(clips, labels)` or a raw video tensor into `(B, T, C, H, W)` layout."""
+    clips = batch[0] if isinstance(batch, (tuple, list)) else batch
+    if isinstance(clips, dict):
+        clips = clips["pixels"]
+    if not isinstance(clips, torch.Tensor):
+        raise TypeError(f"Expected video Tensor batch, got {type(clips).__name__}")
+    if clips.ndim != 5:
+        raise ValueError(f"Expected 5D video batch (B, T, C, H, W), got shape {tuple(clips.shape)}")
+    if clips.shape[-1] in (1, 3) and clips.shape[2] not in (1, 3):
+        clips = clips.permute(0, 1, 4, 2, 3).contiguous()
+    return clips
+
+
+def call_regularizer(reg_fn: nn.Module, emb: torch.Tensor) -> tuple[torch.Tensor, dict[str, float]]:
+    """Invoke a regularizer returning either a scalar Tensor or `(loss, stats_dict)`."""
+    out = reg_fn(emb)
+    if isinstance(out, tuple):
+        loss, raw_stats = out
+        stats = {k: float(v.detach().item()) for k, v in raw_stats.items()}
+        return loss, stats
+    return out, {}
+
+
+def video_forward_loss(
+    clips_btchw: torch.Tensor,
+    enc_run: nn.Module,
+    pred_run: nn.Module,
+    proj_run: nn.Module | None,
+    ema: EMAEncoder | None,
+    objective: nn.Module,
+    masker: Any,
+    mask_gen: torch.Generator,
+    img_size: int,
+    random_crop: bool,
+    device: torch.device,
+    amp_dtype: torch.dtype,
+    use_amp: bool,
+    reg_weight: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, float]]:
+    """Run one 3D masked video JEPA forward step (EMA or anti-collapse regularizer).
+
+    Args:
+        clips_btchw: `(B, T, C, H, W)` uint8 or float32 video batch on `device`.
+
+    Returns:
+        `(loss, pred_loss, reg_loss, cos_sim, diag_emb, extra_stats)` where `diag_emb` has shape
+        `(B, D)` for `latent_diagnostics`.
+    """
+    clips = clips_btchw
+    if random_crop:
+        clips = gpu_video_random_resized_crop(
+            clips, img_size, layout="btchw", generator=mask_gen
+        )
+    clips = gpu_normalize_pixels(clips, img_size=img_size)  # (B, T, C, H, W) float32
+    video = clips.permute(0, 2, 1, 3, 4).contiguous()  # (B, C, T, H, W)
+
+    batch_size = video.size(0)
+    ctx_idx, tgt_idx = masker(batch_size, generator=mask_gen, device=device)
+
+    extra_stats: dict[str, float] = {}
+    if ema is not None:
+        with (
+            torch.no_grad(),
+            torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp),
+        ):
+            h = ema(video)  # (B, N, D)
+            h_norm = F.layer_norm(h.float(), (h.size(-1),))
+            gather_idx = tgt_idx.unsqueeze(-1).expand(-1, -1, h_norm.size(-1))
+            tgt = torch.gather(h_norm, 1, gather_idx)
+        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+            ctx = enc_run(video, mask_indices=ctx_idx)
+            pred = pred_run(ctx, ctx_idx, tgt_idx, mask_group=0)
+            pred_loss = F.l1_loss(pred.float(), tgt)
+        reg_loss = torch.zeros((), device=device, dtype=torch.float32)
+        loss = pred_loss
+        diag_emb = h.detach().float().mean(dim=1)  # (B, D)
+    else:
+        assert proj_run is not None
+        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+            h = enc_run(video)  # (B, N, D)
+            h_norm = F.layer_norm(h.float(), (h.size(-1),))
+            gather_idx = tgt_idx.unsqueeze(-1).expand(-1, -1, h_norm.size(-1))
+            tgt = torch.gather(h_norm, 1, gather_idx)
+            ctx = enc_run(video, mask_indices=ctx_idx)
+            pred = pred_run(ctx, ctx_idx, tgt_idx, mask_group=0)
+            pred_loss = F.l1_loss(pred.float(), tgt)
+            z_clip = proj_run(h.mean(dim=1))  # (B, D_proj)
+            reg_loss, extra_stats = call_regularizer(objective, z_clip)
+            loss = pred_loss + reg_weight * reg_loss
+        diag_emb = h.detach().float().mean(dim=1)  # (B, D)
+
+    cos_sim = F.cosine_similarity(pred.detach().float(), tgt.detach().float(), dim=-1).mean()
+    return loss, pred_loss, reg_loss, cos_sim, diag_emb, extra_stats
+
+
+@torch.no_grad()
+def validate(
+    cfg: TrainConfig,
+    val_loader: DataLoader[Any],
+    encoder: nn.Module,
+    predictor: nn.Module,
+    projector: nn.Module | None,
+    ema: EMAEncoder | None,
+    objective: nn.Module,
+    masker: Any,
+    device: torch.device,
+    amp_dtype: torch.dtype,
+    use_amp: bool,
+) -> dict[str, float]:
+    """Evaluate held-out validation loss and representation health without altering training RNG."""
+    cpu_rng_state = torch.get_rng_state()
+    cuda_rng_state = torch.cuda.get_rng_state(device) if device.type == "cuda" else None
+    torch.manual_seed(0)
+    val_mask_gen = torch.Generator().manual_seed(0)
+
+    modules_to_eval = [m for m in (encoder, predictor, projector, ema) if m is not None]
+    total_samples = 0
+    sum_loss = 0.0
+    sum_pred = 0.0
+    sum_reg = 0.0
+    sum_cos = 0.0
+    diag_batches: list[torch.Tensor] = []
+
+    try:
+        with ExitStack() as stack:
+            for mod in modules_to_eval:
+                stack.enter_context(eval_mode(mod))
+            for batch_idx, batch in enumerate(val_loader):
+                if batch_idx >= MAX_VAL_BATCHES:
+                    break
+                clips = extract_clips(batch).to(device, non_blocking=device.type == "cuda")
+                bsz = clips.size(0)
+                loss, pred_loss, reg_loss, cos_sim, diag_emb, _ = video_forward_loss(
+                    clips_btchw=clips,
+                    enc_run=encoder,
+                    pred_run=predictor,
+                    proj_run=projector,
+                    ema=ema,
+                    objective=objective,
+                    masker=masker,
+                    mask_gen=val_mask_gen,
+                    img_size=cfg.encoder.img_size,
+                    random_crop=False,
+                    device=device,
+                    amp_dtype=amp_dtype,
+                    use_amp=use_amp,
+                    reg_weight=cfg.objective.weight,
+                )
+                total_samples += bsz
+                sum_loss += float(loss.item()) * bsz
+                sum_pred += float(pred_loss.item()) * bsz
+                sum_reg += float(reg_loss.item()) * bsz
+                sum_cos += float(cos_sim.item()) * bsz
+                diag_batches.append(diag_emb.cpu())
+    finally:
+        torch.set_rng_state(cpu_rng_state)
+        if cuda_rng_state is not None:
+            torch.cuda.set_rng_state(cuda_rng_state, device)
+
+    if total_samples == 0:
+        return {}
+    all_diag = torch.cat(diag_batches, dim=0)
+    diag = latent_diagnostics(all_diag)
+    return {
+        "val_loss": sum_loss / total_samples,
+        "val_pred_loss": sum_pred / total_samples,
+        "val_reg_loss": sum_reg / total_samples,
+        "val_cos_sim": sum_cos / total_samples,
+        "val_eff_rank": float(diag["eff_rank"].item()),
+        "val_emb_std": float(diag["emb_std"].item()),
+    }
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    """Entry point for unified Video JEPA pretraining."""
+    cfg = resolve_config(parse_config_cli(TrainConfig, argv))
+
+    if cfg.encoder.modules:
+        import_encoder_modules(cfg.encoder.modules)
+
+    torch.manual_seed(cfg.system.seed)
+    enable_fast_math()
+    device = pick_device(cfg.system.device)
+    use_amp, amp_dtype, use_scaler = resolve_amp(cfg.system.amp, device)
+
+    train_ds, val_ds = make_datasets(cfg)
+    is_iterable = isinstance(train_ds, IterableDataset)
+    shuffle_rng = torch.Generator()
+    pin_memory = device.type == "cuda"
+    if is_iterable:
+        train_loader: DataLoader[Any] = DataLoader(
+            train_ds,
+            batch_size=cfg.data.batch_size,
+            drop_last=True,
+            num_workers=cfg.data.num_workers,
+            pin_memory=pin_memory,
+        )
+        steps_per_epoch = int(cfg.objective.extra.get("steps_per_epoch", 1000))
+    else:
+        train_loader = DataLoader(
+            train_ds,
+            batch_size=cfg.data.batch_size,
+            sampler=RandomSampler(train_ds, generator=shuffle_rng),
+            drop_last=True,
+            num_workers=cfg.data.num_workers,
+            pin_memory=pin_memory,
+            generator=torch.Generator(),
+        )
+        steps_per_epoch = len(train_loader)
+        if steps_per_epoch == 0:
+            raise SystemExit(
+                f"data.batch_size={cfg.data.batch_size} is larger than the training dataset "
+                f"({len(train_ds)} samples)."
+            )
+
+    val_loader: DataLoader[Any] | None = None
+    if val_ds is not None:
+        val_loader = DataLoader(
+            val_ds,
+            batch_size=min(cfg.data.batch_size, len(val_ds)),
+            shuffle=False,
+            drop_last=False,
+            num_workers=cfg.data.num_workers,
+            pin_memory=pin_memory,
+        )
+
+    # Build orthogonal components from registries.
+    encoder = build_encoder(cfg.encoder).to(device)
+    grid_3d = (
+        int(getattr(encoder, "t_grid", cfg.encoder.num_frames // cfg.encoder.tubelet_size)),
+        int(getattr(encoder, "h_grid", cfg.encoder.img_size // cfg.encoder.patch_size)),
+        int(getattr(encoder, "w_grid", cfg.encoder.img_size // cfg.encoder.patch_size)),
+    )
+    masker = build_masker(cfg.masking, grid_size=grid_3d)
+    predictor = build_predictor(cfg.predictor).to(device)
+    objective = build_objective(cfg.objective, online_encoder=encoder).to(device)
+    ema: EMAEncoder | None = objective if isinstance(objective, EMAEncoder) else None
+
+    projector: nn.Module | None = None
+    trainable_modules: list[nn.Module] = [encoder, predictor]
+    if ema is None:
+        use_projector = bool(cfg.objective.extra.get("use_projector", True))
+        if use_projector:
+            proj_dim = int(cfg.objective.extra["proj_dim"])
+            proj_hidden = int(cfg.objective.extra["proj_hidden_dim"])
+            projector = MLPProjector(
+                encoder.embed_dim,
+                proj_dim,
+                hidden_dim=proj_hidden,
+                relu_out=(cfg.objective.name == "rdmreg"),
+            ).to(device)
+        else:
+            projector = nn.Identity().to(device)
+        trainable_modules.append(projector)
+
+    optimizer = build_optimizer(trainable_modules, cfg.optim, device=device)
+    trainable_params = [p for group in optimizer.param_groups for p in group["params"]]
+    scaler = torch.amp.GradScaler("cuda") if use_scaler else None
+    total_steps = cfg.epochs * steps_per_epoch
+    mask_gen = torch.Generator().manual_seed(cfg.system.seed + 1)
+
+    start_epoch = 1
+    global_step = 0
+    wsd_cooldown_start_step: int | None = None
+    is_wsd_cooldown = bool(cfg.objective.extra.get("wsd_cooldown", False))
+    if cfg.resume is not None:
+        ckpt = torch.load(cfg.resume, map_location=device)
+        if ckpt.get("format") != CHECKPOINT_FORMAT:
+            raise SystemExit(
+                f"--resume checkpoint format mismatch ({ckpt.get('format')!r} vs "
+                f"{CHECKPOINT_FORMAT!r})."
+            )
+        ignore_keys = (
+            RESUME_FREE_KEYS | WSD_COOLDOWN_FREE_KEYS if is_wsd_cooldown else RESUME_FREE_KEYS
+        )
+        mismatches = config_mismatches(ckpt["config"], cfg, ignore=ignore_keys)
+        if mismatches:
+            details = ", ".join(f"{k}: {old!r} -> {new!r}" for k, (old, new) in mismatches.items())
+            raise SystemExit(
+                f"--resume config mismatch ({details}); start a new run to change settings."
+            )
+        if is_wsd_cooldown and int(ckpt["epoch"]) >= cfg.epochs:
+            raise SystemExit(
+                f"WSD cooldown requires epochs ({cfg.epochs}) > checkpoint epoch "
+                f"({ckpt['epoch']})."
+            )
+        encoder.load_state_dict(ckpt["encoder"])
+        predictor.load_state_dict(ckpt["predictor"])
+        if projector is not None and "projector" in ckpt:
+            projector.load_state_dict(ckpt["projector"])
+        if ema is not None and "target" in ckpt:
+            ema.target.load_state_dict(ckpt["target"])
+        optimizer.load_state_dict(ckpt["optimizer"])
+        if scaler is not None and "scaler" in ckpt:
+            scaler.load_state_dict(ckpt["scaler"])
+        if "mask_rng" in ckpt:
+            mask_gen.set_state(ckpt["mask_rng"].cpu())
+        start_epoch = int(ckpt["epoch"]) + 1
+        global_step = int(ckpt["global_step"])
+        if is_wsd_cooldown:
+            wsd_cooldown_start_step = int(ckpt.get("wsd_cooldown_start_step", global_step))
+
+    lr_schedule = make_lr_schedule(
+        cfg,
+        total_steps,
+        steps_per_epoch,
+        cooldown_start_step=wsd_cooldown_start_step,
+    )
+
+    save_dir = Path(cfg.save_dir) if cfg.save_dir else None
+    if save_dir is not None:
+        save_dir.mkdir(parents=True, exist_ok=True)
+        prepare_save_dir(save_dir, cfg.resume, global_step)
+        save_config(cfg, save_dir / "config.json")
+
+    # Compile AFTER loading resume state so checkpoints never store `_orig_mod.` keys.
+    compile_mode = "default" if cfg.system.compile else "none"
+    enc_run = maybe_compile(encoder, compile_mode)
+    pred_run = maybe_compile(predictor, compile_mode)
+    proj_run = maybe_compile(projector, compile_mode) if projector is not None else None
+
+    provenance: dict[str, object] = {
+        **run_metadata(device),
+        "data_source": cfg.data.source,
+        "data_path": cfg.data.path,
+        "dataset_fingerprint": compute_dataset_fingerprint(cfg, train_ds),
+    }
+    random_crop = bool(cfg.masking.extra.get("random_crop", False))
+
+    for epoch in range(start_epoch, cfg.epochs + 1):
+        epoch_seed = seed_epoch(cfg.system.seed, epoch, shuffle_rng)
+        mask_gen.manual_seed(epoch_seed + 1)
+
+        encoder.train()
+        predictor.train()
+        if projector is not None:
+            projector.train()
+
+        step_in_epoch = 0
+        t_window = time.perf_counter()
+        clips_window = 0
+
+        for batch in train_loader:
+            if is_iterable and step_in_epoch >= steps_per_epoch:
+                break
+            clips = extract_clips(batch).to(device, non_blocking=pin_memory)
+
+            lr = lr_schedule(global_step)
+            wd = compute_wd(global_step, total_steps, cfg.optim)
+            apply_lr_wd(optimizer, lr, wd)
+
+            loss, pred_loss, reg_loss, cos_sim, diag_emb, extra_stats = video_forward_loss(
+                clips_btchw=clips,
+                enc_run=enc_run,
+                pred_run=pred_run,
+                proj_run=proj_run,
+                ema=ema,
+                objective=objective,
+                masker=masker,
+                mask_gen=mask_gen,
+                img_size=cfg.encoder.img_size,
+                random_crop=random_crop,
+                device=device,
+                amp_dtype=amp_dtype,
+                use_amp=use_amp,
+                reg_weight=cfg.objective.weight,
+            )
+
+            optimizer.zero_grad(set_to_none=True)
+            if scaler is not None and scaler.is_enabled():
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                max_norm = cfg.optim.grad_clip if cfg.optim.grad_clip > 0 else float("inf")
+                grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable_params, max_norm).item())
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                loss.backward()
+                max_norm = cfg.optim.grad_clip if cfg.optim.grad_clip > 0 else float("inf")
+                grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable_params, max_norm).item())
+                optimizer.step()
+
+            momentum: float | None = None
+            if ema is not None:
+                momentum = linear_ema_momentum(
+                    global_step,
+                    total_steps,
+                    start=cfg.objective.ema_start,
+                    end=cfg.objective.ema_end,
+                )
+                ema.update(encoder, momentum=momentum)
+
+            global_step += 1
+            step_in_epoch += 1
+            clips_window += clips.size(0)
+
+            should_log = (
+                (cfg.log_every > 0 and global_step % cfg.log_every == 0)
+                or step_in_epoch == steps_per_epoch
+            )
+            if should_log:
+                synchronize(device)
+                elapsed = max(time.perf_counter() - t_window, 1e-6)
+                clips_per_s = clips_window / elapsed
+                diag = latent_diagnostics(diag_emb)
+                record: dict[str, object] = {
+                    "epoch": epoch,
+                    "step": global_step,
+                    "loss": float(loss.item()),
+                    "pred_loss": float(pred_loss.item()),
+                    "reg_loss": float(reg_loss.item()),
+                    "cos_sim": float(cos_sim.item()),
+                    "grad_norm": grad_norm,
+                    "eff_rank": float(diag["eff_rank"].item()),
+                    "emb_std": float(diag["emb_std"].item()),
+                    "emb_min_std": float(diag["emb_min_std"].item()),
+                    "lr": lr,
+                    "wd": wd,
+                    "clips_per_s": round(clips_per_s, 1),
+                    **extra_stats,
+                }
+                if momentum is not None:
+                    record["momentum"] = momentum
+                extra_msg = (
+                    f"momentum={momentum:.5f}"
+                    if momentum is not None
+                    else f"reg={record['reg_loss']:.4f}"
+                )
+                print(
+                    f"epoch {epoch:02d}/{cfg.epochs} step {global_step:05d} | "
+                    f"loss={record['loss']:.4f} pred={record['pred_loss']:.4f} {extra_msg} "
+                    f"cos={record['cos_sim']:.3f} grad={grad_norm:.2f} "
+                    f"eff_rank={record['eff_rank']:.2f} std={record['emb_std']:.3f} "
+                    f"lr={lr:.2e} {clips_per_s:.1f} clips/s"
+                )
+                if save_dir is not None:
+                    append_jsonl(save_dir / "metrics.jsonl", record)
+                t_window = time.perf_counter()
+                clips_window = 0
+
+        if val_loader is not None and cfg.eval_every > 0 and epoch % cfg.eval_every == 0:
+            val_metrics = validate(
+                cfg=cfg,
+                val_loader=val_loader,
+                encoder=encoder,
+                predictor=predictor,
+                projector=projector,
+                ema=ema,
+                objective=objective,
+                masker=masker,
+                device=device,
+                amp_dtype=amp_dtype,
+                use_amp=use_amp,
+            )
+            if val_metrics:
+                print(
+                    f"epoch {epoch:02d}/{cfg.epochs} val | "
+                    f"val_loss={val_metrics['val_loss']:.4f} "
+                    f"val_pred={val_metrics['val_pred_loss']:.4f} "
+                    f"val_cos={val_metrics['val_cos_sim']:.3f} "
+                    f"val_eff_rank={val_metrics['val_eff_rank']:.2f} "
+                    f"val_std={val_metrics['val_emb_std']:.3f}"
+                )
+                if save_dir is not None:
+                    append_jsonl(
+                        save_dir / "metrics.jsonl",
+                        {"epoch": epoch, "step": global_step, **val_metrics},
+                    )
+
+        if save_dir is not None:
+            payload: dict[str, object] = {
+                "format": CHECKPOINT_FORMAT,
+                "config": to_dict(cfg),
+                "encoder": encoder.state_dict(),
+                "predictor": predictor.state_dict(),
+                "optimizer": optimizer.state_dict(),
+                "epoch": epoch,
+                "global_step": global_step,
+                "mask_rng": mask_gen.get_state(),
+                "provenance": provenance,
+            }
+            if projector is not None:
+                payload["projector"] = projector.state_dict()
+            if ema is not None:
+                payload["target"] = ema.target.state_dict()
+            if scaler is not None and scaler.is_enabled():
+                payload["scaler"] = scaler.state_dict()
+            if wsd_cooldown_start_step is not None:
+                payload["wsd_cooldown_start_step"] = wsd_cooldown_start_step
+            torch.save(payload, save_dir / f"epoch_{epoch:02d}.pt")
+            prune_epoch_checkpoints(save_dir, cfg.keep_last)
+
+
+if __name__ == "__main__":
+    main()

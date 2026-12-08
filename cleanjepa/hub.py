@@ -12,9 +12,15 @@ A `cleanjepa/v2` bundle is a directory containing two files:
 repository ID, and falls back transparently to legacy `cleanjepa.wm/v1` `.pt` checkpoints (via
 `cleanjepa.checkpoint.load_world_model`) or `cleanjepa.wm/v1` safetensors exports.
 
-Official I-JEPA weight loading implements 1-to-1 key conversion from ``facebookresearch/ijepa``
-checkpoints ("Self-Supervised Learning from Images with a Joint-Embedding Predictive Architecture",
-Assran et al., 2023) into CleanJepa's `ViTEncoder`.
+Official weight loaders implement 1-to-1 key conversion from:
+
+- ``facebookresearch/ijepa`` ("Self-Supervised Learning from Images with a Joint-Embedding
+  Predictive Architecture", Assran et al., 2023) into CleanJepa's `ViTEncoder`.
+- ``facebookresearch/jepa`` ("Revisiting Feature Prediction for Learning Visual Representations
+  from Video", V-JEPA, Bardes et al., 2024) and ``facebookresearch/vjepa2`` ("V-JEPA 2:
+  Self-Supervised Video Models Enable Understanding, Prediction and Planning", Assran et al.,
+  2025) into CleanJepa's `VideoViTEncoder` (3D tubelet checkpoints) or `ViTEncoder` (2D image
+  checkpoints).
 """
 
 from __future__ import annotations
@@ -100,16 +106,19 @@ _IJEPA_BLOCK_KEY_MAP: dict[str, str] = {
 _BLOCK_KEY_RE = re.compile(r"^blocks\.(\d+)\.(.+)$")
 
 
-def _strip_wrapper_prefixes(key: str) -> str:
-    """Remove DDP (`module.`) and `torch.compile` (`_orig_mod.`) prefixes from a parameter key."""
+def _strip_wrapper_prefixes(key: str, *, strip_backbone: bool = False) -> str:
+    """Remove DDP (`module.`), `torch.compile` (`_orig_mod.`), and optional `backbone.` prefixes."""
     cleaned = key.replace("._orig_mod.", ".")
-    while True:
-        if cleaned.startswith("module."):
-            cleaned = cleaned[len("module.") :]
-        elif cleaned.startswith("_orig_mod."):
-            cleaned = cleaned[len("_orig_mod.") :]
-        else:
-            break
+    prefixes = (
+        ("module.", "_orig_mod.", "backbone.") if strip_backbone else ("module.", "_orig_mod.")
+    )
+    changed = True
+    while changed:
+        changed = False
+        for prefix in prefixes:
+            if cleaned.startswith(prefix):
+                cleaned = cleaned[len(prefix) :]
+                changed = True
     return cleaned
 
 
@@ -658,6 +667,46 @@ def from_pretrained(
     return (model, bundle) if return_config else model
 
 
+def _extract_official_subdict(
+    state_dict: Mapping[str, Any], *, which: str, label: str
+) -> Mapping[str, Any]:
+    """Select `which` from a multi-component official checkpoint or return a flat state_dict."""
+    if which in state_dict and isinstance(state_dict[which], Mapping):
+        raw: Mapping[str, Any] = state_dict[which]
+    elif any(
+        isinstance(state_dict.get(k), Mapping) for k in ("target_encoder", "encoder", "predictor")
+    ):
+        available = sorted(k for k, v in state_dict.items() if isinstance(v, Mapping))
+        raise KeyError(
+            f"Requested sub-checkpoint {which!r} not found; available mappings: {available}."
+        )
+    else:
+        raw = state_dict
+
+    if not raw:
+        raise ValueError(f"Official {label} state_dict is empty.")
+    return raw
+
+
+def _infer_transformer_depth_and_mlp(
+    converted: Mapping[str, torch.Tensor], embed_dim: int, label: str
+) -> tuple[int, float]:
+    """Infer Transformer depth and MLP expansion ratio from converted CleanJepa block weights."""
+    block_indices = {
+        int(match.group(1))
+        for key in converted
+        if (match := _BLOCK_KEY_RE.match(key)) is not None
+    }
+    if not block_indices:
+        raise ValueError(f"Converted {label} state_dict contains no transformer blocks.")
+    depth = max(block_indices) + 1
+    fc1_key = "blocks.0.mlp.0.weight"
+    mlp_ratio = (
+        float(converted[fc1_key].shape[0]) / float(embed_dim) if fc1_key in converted else 4.0
+    )
+    return depth, mlp_ratio
+
+
 def convert_official_ijepa_state_dict(
     state_dict: Mapping[str, Any],
     *,
@@ -693,20 +742,7 @@ def convert_official_ijepa_state_dict(
         KeyError: `state_dict` is a multi-component checkpoint that lacks `which`.
         ValueError: `state_dict` is empty or contains unrecognized official keys.
     """
-    if which in state_dict and isinstance(state_dict[which], Mapping):
-        raw: Mapping[str, Any] = state_dict[which]
-    elif any(
-        isinstance(state_dict.get(k), Mapping) for k in ("target_encoder", "encoder", "predictor")
-    ):
-        available = sorted(k for k, v in state_dict.items() if isinstance(v, Mapping))
-        raise KeyError(
-            f"Requested sub-checkpoint {which!r} not found; available mappings: {available}."
-        )
-    else:
-        raw = state_dict
-
-    if not raw:
-        raise ValueError("Official I-JEPA state_dict is empty.")
+    raw = _extract_official_subdict(state_dict, which=which, label="I-JEPA")
 
     converted: dict[str, torch.Tensor] = {}
     for raw_key, value in raw.items():
@@ -777,35 +813,68 @@ def load_official_ijepa_encoder(
         )
 
     converted = convert_official_ijepa_state_dict(payload, which=which)
-    for req in ("patch_embed.weight", "pos_embed"):
-        if req not in converted:
-            raise ValueError(f"Converted I-JEPA state_dict is missing required tensor {req!r}.")
+    return _build_and_load_vit_from_official(
+        converted,
+        label="I-JEPA",
+        heads=heads,
+        img_size=None,
+        device=device,
+        strict=strict,
+        norm_eps=norm_eps,
+        pos_embed_type=pos_embed_type,
+    )
 
+
+def _build_and_load_vit_from_official(
+    converted: Mapping[str, torch.Tensor],
+    *,
+    label: str,
+    heads: int | None,
+    img_size: int | None,
+    device: torch.device | str,
+    strict: bool,
+    norm_eps: float,
+    pos_embed_type: str,
+) -> ViTEncoder:
+    """Instantiate a `ViTEncoder` matching converted 2D official weights and load them."""
+    if "patch_embed.weight" not in converted:
+        raise ValueError(
+            f"Converted {label} state_dict is missing required tensor 'patch_embed.weight'."
+        )
     patch_w = converted["patch_embed.weight"]  # (D, C, P, P)
     if patch_w.ndim != 4 or patch_w.shape[2] != patch_w.shape[3]:
-        raise ValueError(f"Expected square 4D patch_embed.weight, got shape {tuple(patch_w.shape)}.")
-    embed_dim, in_chans, patch_size = int(patch_w.shape[0]), int(patch_w.shape[1]), int(patch_w.shape[2])
+        raise ValueError(
+            f"Expected square 4D patch_embed.weight, got shape {tuple(patch_w.shape)}."
+        )
+    embed_dim = int(patch_w.shape[0])
+    in_chans = int(patch_w.shape[1])
+    patch_size = int(patch_w.shape[2])
 
-    pos_embed = converted["pos_embed"]  # (1, N, D)
-    if pos_embed.ndim != 3 or pos_embed.shape[0] != 1 or pos_embed.shape[2] != embed_dim:
-        raise ValueError(f"Unexpected pos_embed shape {tuple(pos_embed.shape)} for embed_dim={embed_dim}.")
-    num_patches = int(pos_embed.shape[1])
-    grid_size = math.isqrt(num_patches)
-    if grid_size * grid_size != num_patches:
-        raise ValueError(f"pos_embed token count {num_patches} is not a perfect square.")
-    img_size = grid_size * patch_size
+    if "pos_embed" in converted:
+        pos_embed = converted["pos_embed"]  # (1, N, D)
+        if pos_embed.ndim != 3 or pos_embed.shape[0] != 1 or pos_embed.shape[2] != embed_dim:
+            raise ValueError(
+                f"Unexpected pos_embed shape {tuple(pos_embed.shape)} for embed_dim={embed_dim}."
+            )
+        num_patches = int(pos_embed.shape[1])
+        grid_size = math.isqrt(num_patches)
+        if grid_size * grid_size != num_patches:
+            raise ValueError(f"pos_embed token count {num_patches} is not a perfect square.")
+        inferred_img_size = grid_size * patch_size
+        if img_size is not None and int(img_size) != inferred_img_size:
+            raise ValueError(
+                f"img_size={img_size} conflicts with pos_embed token count {num_patches} "
+                f"(expected img_size={inferred_img_size} for patch_size={patch_size})."
+            )
+        resolved_img_size = inferred_img_size
+    else:
+        if img_size is None:
+            raise ValueError(
+                f"Converted {label} state_dict has no 'pos_embed'; pass img_size= explicitly."
+            )
+        resolved_img_size = int(img_size)
 
-    block_indices = {
-        int(match.group(1))
-        for key in converted
-        if (match := _BLOCK_KEY_RE.match(key)) is not None
-    }
-    if not block_indices:
-        raise ValueError("Converted I-JEPA state_dict contains no transformer blocks.")
-    depth = max(block_indices) + 1
-
-    fc1_key = "blocks.0.mlp.0.weight"
-    mlp_ratio = float(converted[fc1_key].shape[0]) / float(embed_dim) if fc1_key in converted else 4.0
+    depth, mlp_ratio = _infer_transformer_depth_and_mlp(converted, embed_dim, label)
 
     resolved_heads = heads if heads is not None else _STANDARD_VIT_HEADS.get(embed_dim)
     if resolved_heads is None:
@@ -815,7 +884,7 @@ def load_official_ijepa_encoder(
 
     vit_params = inspect.signature(ViTEncoder.__init__).parameters
     kwargs: dict[str, Any] = {
-        "img_size": img_size,
+        "img_size": resolved_img_size,
         "patch_size": patch_size,
         "in_chans": in_chans,
         "embed_dim": embed_dim,
@@ -834,6 +903,304 @@ def load_official_ijepa_encoder(
     if "norm_eps" not in vit_params:
         _set_layernorm_eps(encoder, norm_eps)
     if "pos_embed_type" not in vit_params and pos_embed_type == "sincos":
+        encoder.pos_embed.requires_grad_(False)
+
+    encoder.load_state_dict(converted, strict=strict)
+    encoder = encoder.to(device)
+    encoder.eval()
+    return encoder
+
+
+def convert_official_vjepa_state_dict(
+    state_dict: Mapping[str, Any],
+    *,
+    which: str = "target_encoder",
+) -> dict[str, torch.Tensor]:
+    """Convert an official ``facebookresearch/jepa`` or ``facebookresearch/vjepa2`` checkpoint.
+
+    Strips DDP (`module.`), `torch.compile` (`_orig_mod.`), and `MultiSeqWrapper` (`backbone.`)
+    prefixes and maps keys 1-to-1 into CleanJepa's `VideoViTEncoder` (for 5D 3D-tubelet
+    `patch_embed.proj.weight`) or `ViTEncoder(use_cls_token=False)` (for 4D 2D-patch
+    `patch_embed.proj.weight`):
+
+    - ``patch_embed.proj.{weight,bias}`` -> ``tubelet_embed.{weight,bias}`` (5D) or
+      ``patch_embed.{weight,bias}`` (4D)
+    - ``pos_embed`` -> ``pos_embed`` (when present; omitted in RoPE-only checkpoints)
+    - ``blocks.{i}.norm1.{weight,bias}`` -> ``blocks.{i}.norm1.{weight,bias}``
+    - ``blocks.{i}.attn.qkv.{weight,bias}`` -> ``blocks.{i}.qkv.{weight,bias}``
+    - ``blocks.{i}.attn.proj.{weight,bias}`` -> ``blocks.{i}.proj.{weight,bias}``
+    - ``blocks.{i}.norm2.{weight,bias}`` -> ``blocks.{i}.norm2.{weight,bias}``
+    - ``blocks.{i}.mlp.fc1.{weight,bias}`` -> ``blocks.{i}.mlp.0.{weight,bias}``
+    - ``blocks.{i}.mlp.fc2.{weight,bias}`` -> ``blocks.{i}.mlp.3.{weight,bias}``
+    - ``norm.{weight,bias}`` -> ``norm.{weight,bias}``
+
+    Args:
+        state_dict: Either a full official V-JEPA / V-JEPA 2 checkpoint dict (containing
+            `"target_encoder"` and/or `"encoder"`) or a raw encoder state_dict.
+        which: Sub-dict to extract when `state_dict` is a full checkpoint (`"target_encoder"` or
+            `"encoder"`). Ignored when `state_dict` is already a flat parameter mapping.
+
+    Returns:
+        Converted state_dict matching CleanJepa `VideoViTEncoder` (3D) or `ViTEncoder` (2D) keys
+        1-to-1.
+
+    Raises:
+        KeyError: `state_dict` is a multi-component checkpoint that lacks `which`.
+        ValueError: `state_dict` is empty, has non-tensor values, or contains unrecognized keys.
+    """
+    raw = _extract_official_subdict(state_dict, which=which, label="V-JEPA")
+
+    # Determine 3D video (`tubelet_embed`) vs 2D image (`patch_embed`) before mapping keys so
+    # `patch_embed.proj.bias` maps consistently regardless of dict iteration order.
+    stripped_items: list[tuple[str, str, torch.Tensor]] = []
+    patch_prefix = "tubelet_embed"
+    for raw_key, value in raw.items():
+        if not isinstance(value, torch.Tensor):
+            raise ValueError(
+                f"Expected Tensor for key {raw_key!r}, got {type(value).__name__}."
+            )
+        key = _strip_wrapper_prefixes(str(raw_key), strip_backbone=True)
+        if key == "patch_embed.proj.weight":
+            if value.ndim == 5:
+                patch_prefix = "tubelet_embed"
+            elif value.ndim == 4:
+                patch_prefix = "patch_embed"
+            else:
+                raise ValueError(
+                    f"Expected 4D or 5D patch_embed.proj.weight, got shape {tuple(value.shape)}."
+                )
+        stripped_items.append((str(raw_key), key, value))
+
+    top_map = {
+        "patch_embed.proj.weight": f"{patch_prefix}.weight",
+        "patch_embed.proj.bias": f"{patch_prefix}.bias",
+        "pos_embed": "pos_embed",
+        "norm.weight": "norm.weight",
+        "norm.bias": "norm.bias",
+    }
+
+    converted: dict[str, torch.Tensor] = {}
+    for raw_key, key, value in stripped_items:
+        if key in top_map:
+            dst_key = top_map[key]
+        else:
+            match = _BLOCK_KEY_RE.match(key)
+            if match is None:
+                raise ValueError(f"Unrecognized official V-JEPA key: {raw_key!r}")
+            block_idx, suffix = match.group(1), match.group(2)
+            mapped_suffix = _IJEPA_BLOCK_KEY_MAP.get(suffix)
+            if mapped_suffix is None:
+                raise ValueError(f"Unrecognized official V-JEPA block key: {raw_key!r}")
+            dst_key = f"blocks.{block_idx}.{mapped_suffix}"
+        if dst_key in converted:
+            raise ValueError(f"Duplicate target key {dst_key!r} while converting {raw_key!r}.")
+        converted[dst_key] = value
+    return converted
+
+
+def _resolve_vjepa_video_grid(
+    num_tokens: int | None,
+    tubelet_size: int,
+    patch_size: int,
+    num_frames: int | None,
+    img_size: int | None,
+) -> tuple[int, int]:
+    """Resolve and validate `(num_frames, img_size)` for a 3D V-JEPA checkpoint."""
+    if num_tokens is None:
+        if num_frames is None or img_size is None:
+            raise ValueError(
+                "V-JEPA checkpoint has no 'pos_embed'; pass num_frames= and img_size= explicitly."
+            )
+        return int(num_frames), int(img_size)
+
+    if num_frames is not None and img_size is not None:
+        nf, isz = int(num_frames), int(img_size)
+        if nf % tubelet_size != 0 or isz % patch_size != 0:
+            raise ValueError(
+                f"num_frames={nf} must be divisible by tubelet_size={tubelet_size} and "
+                f"img_size={isz} must be divisible by patch_size={patch_size}."
+            )
+        expected = (nf // tubelet_size) * (isz // patch_size) ** 2
+        if expected != num_tokens:
+            raise ValueError(
+                f"(num_frames={nf}, img_size={isz}) implies {expected} tokens, "
+                f"but pos_embed has {num_tokens}."
+            )
+        return nf, isz
+
+    if num_frames is not None:
+        nf = int(num_frames)
+        if nf % tubelet_size != 0:
+            raise ValueError(f"num_frames={nf} must be divisible by tubelet_size={tubelet_size}.")
+        t_grid = nf // tubelet_size
+        if t_grid <= 0 or num_tokens % t_grid != 0:
+            raise ValueError(
+                f"pos_embed token count {num_tokens} is not divisible by temporal grid {t_grid}."
+            )
+        n_spatial = num_tokens // t_grid
+        g = math.isqrt(n_spatial)
+        if g * g != n_spatial:
+            raise ValueError(
+                f"Spatial token count {n_spatial} (from num_tokens={num_tokens}, num_frames={nf}) "
+                "is not a perfect square."
+            )
+        return nf, g * patch_size
+
+    if img_size is not None:
+        isz = int(img_size)
+        if isz % patch_size != 0:
+            raise ValueError(f"img_size={isz} must be divisible by patch_size={patch_size}.")
+        g = isz // patch_size
+        n_spatial = g * g
+        if n_spatial <= 0 or num_tokens % n_spatial != 0:
+            raise ValueError(
+                f"pos_embed token count {num_tokens} is not divisible by spatial grid {g}x{g}."
+            )
+        t_grid = num_tokens // n_spatial
+        return t_grid * tubelet_size, isz
+
+    # Neither num_frames nor img_size provided: infer using the standard 224x224 crop when exact.
+    if 224 % patch_size == 0:
+        g = 224 // patch_size
+        n_spatial = g * g
+        if num_tokens >= n_spatial and num_tokens % n_spatial == 0:
+            return (num_tokens // n_spatial) * tubelet_size, 224
+    raise ValueError(
+        f"Cannot uniquely infer (num_frames, img_size) from pos_embed token count {num_tokens} "
+        f"(tubelet_size={tubelet_size}, patch_size={patch_size}); pass num_frames=/img_size=."
+    )
+
+
+def load_official_vjepa_encoder(
+    checkpoint_path_or_dict: str | Path | Mapping[str, Any],
+    *,
+    which: str = "target_encoder",
+    num_frames: int | None = None,
+    img_size: int | None = None,
+    heads: int | None = None,
+    device: torch.device | str = "cpu",
+    strict: bool = True,
+    norm_eps: float = 1e-6,
+    pos_embed_type: str = "sincos",
+    uniform_power: bool = False,
+) -> VideoViTEncoder | ViTEncoder:
+    """Load an official ``facebookresearch/jepa`` (V-JEPA) or ``facebookresearch/vjepa2`` encoder.
+
+    Supports both 3D video checkpoints (loading into `VideoViTEncoder` with 3D sin-cos `pos_embed`
+    and `norm_eps=1e-6`) and 2D image ViT checkpoints (loading into `ViTEncoder` with
+    `use_cls_token=False`, 2D sin-cos `pos_embed`, and `norm_eps=1e-6`). Handles `module.`,
+    `_orig_mod.`, and `backbone.` key prefixes automatically.
+
+    Args:
+        checkpoint_path_or_dict: Local path to an official `.pth.tar` / `.pt` checkpoint, or an
+            already-loaded checkpoint dict / encoder state_dict.
+        which: Checkpoint sub-dict to load (`"target_encoder"` or `"encoder"`).
+        num_frames: Input clip length `T` for 3D video encoders. Inferred from `pos_embed` when
+            `img_size` is given or when the standard 224x224 spatial grid divides `num_tokens`.
+        img_size: Square spatial resolution `H == W`. Inferred from `pos_embed` when `num_frames`
+            is given, for standard 224x224 video checkpoints, or always for 2D image checkpoints.
+        heads: Attention head count. Inferred automatically for standard ViT widths (192, 384,
+            768, 1024, 1280, 1408, 1664); pass explicitly for custom widths.
+        device: Target device for the returned encoder.
+        strict: Forwarded to `nn.Module.load_state_dict`.
+        norm_eps: LayerNorm epsilon (official Meta V-JEPA / V-JEPA 2 uses `1e-6`).
+        pos_embed_type: Position embedding mode (official Meta V-JEPA uses `"sincos"`).
+        uniform_power: Forwarded to `VideoViTEncoder` for 3D sin-cos power allocation.
+
+    Returns:
+        `VideoViTEncoder` (for 3D video checkpoints) or `ViTEncoder` (for 2D image checkpoints)
+        in `eval()` mode on `device` with loaded weights.
+
+    Raises:
+        TypeError: `checkpoint_path_or_dict` is not a path or mapping.
+        ValueError: Required weights are missing, shapes are inconsistent, or `heads` /
+            `(num_frames, img_size)` cannot be inferred.
+    """
+    if isinstance(checkpoint_path_or_dict, (str, Path)):
+        payload: Mapping[str, Any] = torch.load(checkpoint_path_or_dict, map_location="cpu")
+    elif isinstance(checkpoint_path_or_dict, Mapping):
+        payload = checkpoint_path_or_dict
+    else:
+        raise TypeError(
+            "checkpoint_path_or_dict must be a path or mapping, "
+            f"got {type(checkpoint_path_or_dict).__name__}."
+        )
+
+    converted = convert_official_vjepa_state_dict(payload, which=which)
+    if "patch_embed.weight" in converted and "tubelet_embed.weight" not in converted:
+        return _build_and_load_vit_from_official(
+            converted,
+            label="V-JEPA",
+            heads=heads,
+            img_size=img_size,
+            device=device,
+            strict=strict,
+            norm_eps=norm_eps,
+            pos_embed_type=pos_embed_type,
+        )
+
+    if "tubelet_embed.weight" not in converted:
+        raise ValueError(
+            "Converted V-JEPA state_dict is missing 'tubelet_embed.weight' / 'patch_embed.weight'."
+        )
+    tube_w = converted["tubelet_embed.weight"]  # (D, C, T_tube, P, P)
+    if tube_w.ndim != 5 or tube_w.shape[3] != tube_w.shape[4]:
+        raise ValueError(
+            f"Expected 5D square-spatial tubelet_embed.weight, got shape {tuple(tube_w.shape)}."
+        )
+    embed_dim = int(tube_w.shape[0])
+    in_chans = int(tube_w.shape[1])
+    tubelet_size = int(tube_w.shape[2])
+    patch_size = int(tube_w.shape[3])
+
+    num_tokens: int | None = None
+    if "pos_embed" in converted:
+        pos_embed = converted["pos_embed"]  # (1, N, D)
+        if pos_embed.ndim != 3 or pos_embed.shape[0] != 1 or pos_embed.shape[2] != embed_dim:
+            raise ValueError(
+                f"Unexpected pos_embed shape {tuple(pos_embed.shape)} for embed_dim={embed_dim}."
+            )
+        num_tokens = int(pos_embed.shape[1])
+
+    resolved_frames, resolved_img_size = _resolve_vjepa_video_grid(
+        num_tokens=num_tokens,
+        tubelet_size=tubelet_size,
+        patch_size=patch_size,
+        num_frames=num_frames,
+        img_size=img_size,
+    )
+    depth, mlp_ratio = _infer_transformer_depth_and_mlp(converted, embed_dim, "V-JEPA")
+
+    resolved_heads = heads if heads is not None else _STANDARD_VIT_HEADS.get(embed_dim)
+    if resolved_heads is None:
+        raise ValueError(
+            f"Cannot infer attention head count for embed_dim={embed_dim}; pass heads= explicitly."
+        )
+
+    vid_params = inspect.signature(VideoViTEncoder.__init__).parameters
+    kwargs: dict[str, Any] = {
+        "num_frames": resolved_frames,
+        "img_size": resolved_img_size,
+        "patch_size": patch_size,
+        "tubelet_size": tubelet_size,
+        "in_chans": in_chans,
+        "embed_dim": embed_dim,
+        "depth": depth,
+        "heads": int(resolved_heads),
+        "mlp_ratio": mlp_ratio,
+        "dropout": 0.0,
+    }
+    if "pos_embed_type" in vid_params:
+        kwargs["pos_embed_type"] = pos_embed_type
+    if "norm_eps" in vid_params:
+        kwargs["norm_eps"] = norm_eps
+    if "uniform_power" in vid_params:
+        kwargs["uniform_power"] = uniform_power
+
+    encoder = VideoViTEncoder(**kwargs)
+    if "norm_eps" not in vid_params:
+        _set_layernorm_eps(encoder, norm_eps)
+    if "pos_embed_type" not in vid_params and pos_embed_type == "sincos":
         encoder.pos_embed.requires_grad_(False)
 
     encoder.load_state_dict(converted, strict=strict)

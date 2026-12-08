@@ -1,0 +1,77 @@
+# V-JEPA ViT-S/16 preset with Muon + Warmup-Stable-Decay (WSD) schedule
+# Stage 1 (plateau): --set objective.extra.wsd_decay_frac=0.0
+# Stage 2 (cooldown): --resume runs/vjepa_vit_s_wsd/epoch_XX.pt --epochs YY --set objective.extra.wsd_cooldown=true
+encoder:
+  name: video_vit
+  num_frames: 16
+  tubelet_size: 2
+  img_size: 224
+  patch_size: 16
+  embed_dim: 384
+  depth: 12
+  heads: 6
+  extra:
+    pos_embed_type: sincos
+    norm_eps: 1.0e-6
+
+predictor:
+  name: masked
+  embed_dim: 384
+  pred_dim: 192
+  depth: 6
+  heads: 6
+  num_tokens: 1568
+  num_mask_tokens: 1
+  zero_init_mask_tokens: true
+  extra:
+    norm_eps: 1.0e-6
+
+masking:
+  name: multiblock_3d
+  num_targets: 8
+  target_scale: [0.15, 0.2]
+  context_scale: [0.85, 1.0]
+  aspect_ratio: [0.75, 1.5]
+  min_keep: 10
+  extra:
+    temporal_scale: [1.0, 1.0]
+    random_crop: true
+
+objective:
+  name: ema
+  weight: 1.0
+  ema_start: 0.998
+  ema_end: 1.0
+  extra:
+    wsd_decay_frac: 0.2
+    wsd_decay_type: cosine
+
+optim:
+  optimizer: muon
+  lr: 6.25e-4
+  min_lr: 1.0e-6
+  weight_decay: 0.04
+  weight_decay_end: 0.4
+  warmup_epochs: 10
+  betas: [0.9, 0.95]
+  grad_clip: 1.0
+  schedule: wsd
+
+data:
+  source: video_folder
+  batch_size: 32
+  num_workers: 8
+  frameskip: 1
+  split: train
+
+system:
+  amp: bf16
+  compile: false
+  seed: 0
+  device: auto
+
+epochs: 100
+save_dir: runs/vjepa_vit_s_wsd
+log_every: 50
+eval_every: 1
+keep_last: 0

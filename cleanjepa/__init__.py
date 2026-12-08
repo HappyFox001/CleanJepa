@@ -42,7 +42,16 @@ from cleanjepa.configs import (
 )
 
 # Data
-from cleanjepa.data import HDF5TrajectoryDataset, resolve_data, split_episodes
+from cleanjepa.data import (
+    HDF5TrajectoryDataset,
+    HDF5VideoClipDataset,
+    SyntheticVideoDataset,
+    VideoClipDataset,
+    build_video_dataset,
+    gpu_video_random_resized_crop,
+    resolve_data,
+    split_episodes,
+)
 
 # Disentanglement
 from cleanjepa.disentangle import (
@@ -70,8 +79,10 @@ from cleanjepa.evaluation import (
 from cleanjepa.hub import (
     HUB_FORMAT,
     convert_official_ijepa_state_dict,
+    convert_official_vjepa_state_dict,
     from_pretrained,
     load_official_ijepa_encoder,
+    load_official_vjepa_encoder,
     save_pretrained,
 )
 
@@ -109,6 +120,19 @@ from cleanjepa.models import (
     register_predictor,
 )
 
+# Optimizers & schedules
+from cleanjepa.optim import (
+    Muon,
+    MuonWithAuxAdam,
+    apply_lr_wd,
+    build_lr_schedule,
+    build_optimizer,
+    cosine_lr,
+    cosine_weight_decay,
+    linear_ema_momentum,
+    wsd_lr,
+)
+
 # Planners
 from cleanjepa.planners import (
     CEMSolver,
@@ -122,7 +146,10 @@ from cleanjepa.planners import (
 
 # Probes
 from cleanjepa.probes import (
+    AttentiveProbe,
+    attentive_probe_evaluate,
     extract_features,
+    extract_token_features,
     knn_evaluate,
     linear_probe_evaluate,
 )
@@ -187,6 +214,11 @@ __all__ = [
     "to_dict",
     # Data
     "HDF5TrajectoryDataset",
+    "HDF5VideoClipDataset",
+    "SyntheticVideoDataset",
+    "VideoClipDataset",
+    "build_video_dataset",
+    "gpu_video_random_resized_crop",
     "resolve_data",
     "split_episodes",
     # Disentanglement
@@ -209,8 +241,10 @@ __all__ = [
     # Hub & pretrained weights
     "HUB_FORMAT",
     "convert_official_ijepa_state_dict",
+    "convert_official_vjepa_state_dict",
     "from_pretrained",
     "load_official_ijepa_encoder",
+    "load_official_vjepa_encoder",
     "save_pretrained",
     # Masking
     "MultiBlock2DMasker",
@@ -240,6 +274,16 @@ __all__ = [
     "list_predictors",
     "register_encoder",
     "register_predictor",
+    # Optimizers & schedules
+    "Muon",
+    "MuonWithAuxAdam",
+    "apply_lr_wd",
+    "build_lr_schedule",
+    "build_optimizer",
+    "cosine_lr",
+    "cosine_weight_decay",
+    "linear_ema_momentum",
+    "wsd_lr",
     # Planners
     "CEMSolver",
     "DirectPlanner",
@@ -249,7 +293,10 @@ __all__ = [
     "MPPISolver",
     "build_planner",
     # Probes
+    "AttentiveProbe",
+    "attentive_probe_evaluate",
     "extract_features",
+    "extract_token_features",
     "knn_evaluate",
     "linear_probe_evaluate",
     # Provenance

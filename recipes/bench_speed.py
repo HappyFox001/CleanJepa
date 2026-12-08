@@ -15,6 +15,11 @@ Image JEPA pretraining mode (`--mode image_pretrain`): benchmark one full pretra
 (multi-view GPU crops + `MLPProjector` + `SIGReg`), or `--method rdmreg` (multi-view GPU crops +
 non-negative `MLPProjector` + `RDMReg`), reporting step ms, `images_per_s`, and peak GPU memory.
 
+Video JEPA pretraining mode (`--mode video_pretrain`): benchmark one full V-JEPA 3D tubelet
+pretraining step (`VideoViTEncoder` + `MaskedPredictor` + `EMAEncoder` + `MultiBlock3DMasker`
+with static compile-safe mask lengths), reporting step ms, `clips_per_s`, `frames_per_s`, and
+peak GPU memory.
+
 All modes report the median and the 10th and 90th percentiles in milliseconds and peak GPU memory,
 together with the run provenance. Results are only comparable on the same GPU with the same
 software versions.
@@ -27,6 +32,10 @@ Examples:
   python recipes/bench_speed.py --mode image_pretrain --method ijepa --amp bf16 --compile default \\
       --img-size 224 --patch-size 16 --embed-dim 768 --enc-depth 12 --enc-heads 12 \\
       --pred-dim 384 --pred-depth 6 --pred-heads 12 --batch-size 64 --out bench_ijepa.json
+  python recipes/bench_speed.py --mode video_pretrain --amp bf16 --compile default \\
+      --num-frames 16 --tubelet-size 2 --img-size 224 --patch-size 16 --embed-dim 384 \\
+      --enc-depth 12 --enc-heads 6 --pred-dim 192 --pred-depth 6 --pred-heads 6 \\
+      --batch-size 16 --out bench_vjepa.json
 """
 
 from __future__ import annotations
@@ -45,6 +54,7 @@ from cleanjepa import (
     MLPProjector,
     RDMReg,
     SIGReg,
+    VideoViTEncoder,
     ViTEncoder,
     build_planner,
     enable_fast_math,
@@ -62,7 +72,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument(
         "--mode",
-        choices=["train", "plan", "image_pretrain"],
+        choices=["train", "plan", "image_pretrain", "video_pretrain"],
         default="train",
         help="What to time (default: train).",
     )
@@ -144,6 +154,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=int,
         default=1024,
         help="image_pretrain lejepa/rdmreg: random projections for SIGReg/RDMReg.",
+    )
+    p.add_argument(
+        "--num-frames",
+        type=int,
+        default=16,
+        help="video_pretrain mode: frames per video clip.",
+    )
+    p.add_argument(
+        "--tubelet-size",
+        type=int,
+        default=2,
+        help="video_pretrain mode: temporal tubelet size.",
     )
     p.add_argument("--out", type=str, default=None)
     return p.parse_args(argv)
@@ -315,6 +337,114 @@ def _benchmark_image_pretrain(
     }
 
 
+def _benchmark_video_pretrain(
+    args: argparse.Namespace,
+    device: torch.device,
+    dtype: torch.dtype,
+    measure,
+) -> dict[str, object]:
+    """Build and time one V-JEPA 3D tubelet pretraining step."""
+    from cleanjepa.masking import MultiBlock3DMasker
+
+    cuda = device.type == "cuda"
+    use_amp = args.amp != "none"
+    scaler = torch.amp.GradScaler("cuda", enabled=args.amp == "fp16") if cuda else None
+    mask_gen = torch.Generator().manual_seed(0)
+
+    encoder = VideoViTEncoder(
+        num_frames=args.num_frames,
+        img_size=args.img_size,
+        patch_size=args.patch_size,
+        tubelet_size=args.tubelet_size,
+        embed_dim=args.embed_dim,
+        depth=args.enc_depth,
+        heads=args.enc_heads,
+    ).to(device)
+    ema = EMAEncoder(encoder).to(device)
+    pred_dim = args.pred_dim if args.pred_dim is not None else args.embed_dim
+    pred_heads = args.pred_heads if pred_dim % args.pred_heads == 0 else args.enc_heads
+    predictor = MaskedPredictor(
+        encoder.num_tokens,
+        args.embed_dim,
+        pred_dim=pred_dim,
+        depth=args.pred_depth,
+        heads=pred_heads,
+        num_mask_tokens=1,
+        zero_init_mask_tokens=True,
+    ).to(device)
+
+    grid_3d = (encoder.t_grid, encoder.h_grid, encoder.w_grid)
+    num_tokens = encoder.num_tokens
+    k_targets = max(1, args.num_targets)
+    p_mask = 1.0 - (1.0 - 0.15) ** k_targets
+    default_mc = max(1, min(num_tokens - 1, int(round(num_tokens * (1.0 - p_mask) * 0.55))))
+    fixed_context_len = (
+        args.fixed_context_len if args.fixed_context_len is not None else default_mc
+    )
+    default_mt = max(
+        1,
+        min(num_tokens - fixed_context_len, int(round(num_tokens * p_mask * 0.65))),
+    )
+    fixed_target_len = args.fixed_target_len if args.fixed_target_len is not None else default_mt
+    min_keep = min(10, fixed_context_len)
+    masker = MultiBlock3DMasker(
+        grid_size=grid_3d,
+        num_targets=k_targets,
+        min_keep=min_keep,
+        fixed_context_len=fixed_context_len,
+        fixed_target_len=fixed_target_len,
+    )
+
+    enc_run = maybe_compile(encoder, args.compile)
+    pred_run = maybe_compile(predictor, args.compile)
+    params = list(encoder.parameters()) + list(predictor.parameters())
+    optimizer = make_adamw(params, lr=6.25e-4, weight_decay=0.04, device=device)
+    # VideoViTEncoder expects (B, C, T, H, W).
+    video = torch.randn(
+        args.batch_size, 3, args.num_frames, args.img_size, args.img_size, device=device
+    )
+
+    def step_fn() -> None:
+        ctx_idx, tgt_idx = masker(args.batch_size, generator=mask_gen, device=device)
+        with (
+            torch.no_grad(),
+            torch.autocast(device_type=device.type, dtype=dtype, enabled=use_amp),
+        ):
+            h = ema(video)
+            h = F.layer_norm(h.float(), (h.size(-1),))
+            tgt = torch.gather(h, 1, tgt_idx.unsqueeze(-1).expand(-1, -1, h.size(-1)))
+        with torch.autocast(device_type=device.type, dtype=dtype, enabled=use_amp):
+            ctx = enc_run(video, mask_indices=ctx_idx)
+            pred = pred_run(ctx, ctx_idx, tgt_idx)
+            loss = F.l1_loss(pred.float(), tgt)
+        optimizer.zero_grad(set_to_none=True)
+        if scaler is not None and scaler.is_enabled():
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            loss.backward()
+            optimizer.step()
+        ema.update(encoder, momentum=0.998)
+
+    times_t = torch.tensor(measure(step_fn), dtype=torch.float64)
+    median_ms = times_t.quantile(0.5).item()
+    clips_per_s = args.batch_size / max(median_ms / 1000.0, 1e-9)
+    return {
+        "mode": "video_pretrain",
+        "method": "vjepa",
+        "config": vars(args),
+        "median_ms": round(median_ms, 2),
+        "p10_ms": round(times_t.quantile(0.1).item(), 2),
+        "p90_ms": round(times_t.quantile(0.9).item(), 2),
+        "clips_per_s": round(clips_per_s, 1),
+        "frames_per_s": round(clips_per_s * args.num_frames, 1),
+        "peak_memory_mb": round(torch.cuda.max_memory_allocated() / 2**20, 1) if cuda else None,
+        "params_m": round(sum(p.numel() for p in params) / 1e6, 2),
+        "provenance": run_metadata(device),
+    }
+
+
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     if args.steps < 1:
@@ -351,6 +481,12 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.mode == "image_pretrain":
         result = _benchmark_image_pretrain(args, device, dtype, measure)
+        print(json.dumps(result, indent=2))
+        if args.out:
+            Path(args.out).write_text(json.dumps(result, indent=2) + "\n")
+        return
+    if args.mode == "video_pretrain":
+        result = _benchmark_video_pretrain(args, device, dtype, measure)
         print(json.dumps(result, indent=2))
         if args.out:
             Path(args.out).write_text(json.dumps(result, indent=2) + "\n")

@@ -1,4 +1,4 @@
-"""Dataset loading: HDF5 trajectories/frames, standard image datasets, episode splits, and Hub downloads."""
+"""Dataset loading: HDF5 episodes/frames, image and video datasets, splits, and Hub downloads."""
 
 from __future__ import annotations
 
@@ -8,6 +8,13 @@ from cleanjepa.data.pairs import HDF5PairDataset, PairEpochSampler
 from cleanjepa.data.trajectory import (
     HDF5TrajectoryDataset,
     split_episodes,
+)
+from cleanjepa.data.video import (
+    HDF5VideoClipDataset,
+    SyntheticVideoDataset,
+    VideoClipDataset,
+    build_video_dataset,
+    gpu_video_random_resized_crop,
 )
 from cleanjepa.data.vision import (
     HFImageDataset,
@@ -26,17 +33,22 @@ __all__ = [
     "HDF5FrameDataset",
     "HDF5PairDataset",
     "HDF5TrajectoryDataset",
+    "HDF5VideoClipDataset",
     "HFImageDataset",
     "HFStreamingImageDataset",
     "ImageFolderDataset",
     "PairEpochSampler",
     "SyntheticImageDataset",
+    "SyntheticVideoDataset",
+    "VideoClipDataset",
     "WebDatasetImageDataset",
     "WebDatasetImageLoader",
     "build_image_dataset",
+    "build_video_dataset",
     "gpu_color_jitter",
     "gpu_multiview_crop",
     "gpu_random_resized_crop",
+    "gpu_video_random_resized_crop",
     "resolve_data",
     "split_episodes",
 ]
