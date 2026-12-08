@@ -483,19 +483,22 @@ def main(argv: Sequence[str] | None = None) -> None:
     if cfg.encoder.modules:
         import_encoder_modules(cfg.encoder.modules)
 
-    rank, world_size, local_rank = init_distributed()
+    rank, world_size, dist_device = init_distributed()
     distributed = world_size > 1
     is_main = rank == 0
-    dist_strategy = str(cfg.encoder.extra.get("dist_strategy", "ddp"))
+    dist_strategy = str(cfg.encoder.extra.get("dist_strategy", "ddp")).lower()
 
     try:
+        if cfg.data.batch_size % world_size != 0:
+            raise SystemExit(
+                f"data.batch_size={cfg.data.batch_size} must be divisible by "
+                f"world_size={world_size}."
+            )
+        rank_batch = cfg.data.batch_size // world_size
+
         torch.manual_seed(cfg.system.seed)
         enable_fast_math()
-        device = (
-            torch.device(f"cuda:{local_rank}")
-            if distributed and torch.cuda.is_available()
-            else pick_device(cfg.system.device)
-        )
+        device = dist_device if distributed else pick_device(cfg.system.device)
         use_amp, amp_dtype, use_scaler = resolve_amp(cfg.system.amp, device)
 
         p_extra = cfg.predictor.extra
@@ -519,7 +522,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         if is_iterable:
             train_loader: DataLoader[Any] = DataLoader(
                 train_ds,
-                batch_size=cfg.data.batch_size,
+                batch_size=rank_batch,
                 drop_last=True,
                 num_workers=cfg.data.num_workers,
                 pin_memory=pin_memory,
@@ -540,7 +543,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 sampler = RandomSampler(train_ds, generator=shuffle_rng)
             train_loader = DataLoader(
                 train_ds,
-                batch_size=cfg.data.batch_size,
+                batch_size=rank_batch,
                 sampler=sampler,
                 drop_last=True,
                 num_workers=cfg.data.num_workers,
@@ -558,7 +561,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         if val_ds is not None:
             val_loader = DataLoader(
                 val_ds,
-                batch_size=min(cfg.data.batch_size, len(val_ds)),
+                batch_size=min(rank_batch, len(val_ds)),
                 shuffle=False,
                 drop_last=False,
                 num_workers=cfg.data.num_workers,
@@ -666,9 +669,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         }
 
         for epoch in range(start_epoch, cfg.epochs + 1):
-            seed_epoch(cfg.system.seed, epoch, shuffle_rng)
+            epoch_seed = seed_epoch(cfg.system.seed, epoch, shuffle_rng)
             if train_sampler is not None:
-                train_sampler.set_epoch(epoch)
+                train_sampler.set_epoch(epoch_seed)
             model.train()
 
             step_in_epoch = 0
@@ -789,11 +792,13 @@ def main(argv: Sequence[str] | None = None) -> None:
                     samples_window = 0
 
             if val_loader is not None and cfg.eval_every > 0 and epoch % cfg.eval_every == 0:
-                if is_main or (distributed and dist_strategy == "fsdp2"):
+                use_fsdp2 = distributed and dist_strategy == "fsdp2"
+                if is_main or use_fsdp2:
+                    val_model = model if use_fsdp2 else unwrap_model(model)
                     val_metrics = validate(
                         cfg=cfg,
                         val_loader=val_loader,
-                        model=model,
+                        model=val_model,
                         ema=ema,
                         objective=objective,
                         device=device,
