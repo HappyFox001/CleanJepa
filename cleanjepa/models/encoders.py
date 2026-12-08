@@ -160,6 +160,7 @@ def _build_video_vit(cfg: Mapping[str, object]) -> nn.Module:
         uniform_power=bool(cfg.get("uniform_power", False)),
         rope_theta=float(cfg.get("rope_theta", 10000.0)),
         num_register_tokens=int(cfg.get("num_register_tokens", 0)),
+        use_triton_rope=bool(cfg.get("use_triton_rope", False)),
     )
 
 

@@ -179,6 +179,9 @@ class VideoViTEncoder(nn.Module):
             prepended to the tubelet tokens, without position embeddings or RoPE and never masked.
             They only take part in attention and are dropped from the output. `0` (default) adds
             no parameters or computation.
+        use_triton_rope: When True and `pos_embed_type="rope"`, fuse Q/K 3D RoPE via
+            `cleanjepa.systems.kernels.fused_apply_rope_qk` on CUDA (automatic pure-PyTorch
+            fallback on CPU or when Triton is unavailable).
     """
 
     def __init__(
@@ -198,6 +201,7 @@ class VideoViTEncoder(nn.Module):
         uniform_power: bool = False,
         rope_theta: float = 10000.0,
         num_register_tokens: int = 0,
+        use_triton_rope: bool = False,
     ):
         super().__init__()
         if num_register_tokens < 0:
@@ -236,6 +240,7 @@ class VideoViTEncoder(nn.Module):
         self.uniform_power = uniform_power
         self.rope_theta = float(rope_theta)
         self.num_register_tokens = num_register_tokens
+        self.use_triton_rope = bool(use_triton_rope)
 
         self.tubelet_embed = nn.Conv3d(
             in_chans,
@@ -262,7 +267,14 @@ class VideoViTEncoder(nn.Module):
 
         self.blocks = nn.ModuleList(
             [
-                TransformerBlock(embed_dim, heads, mlp_ratio, dropout, norm_eps=norm_eps)
+                TransformerBlock(
+                    embed_dim,
+                    heads,
+                    mlp_ratio,
+                    dropout,
+                    norm_eps=norm_eps,
+                    use_triton_rope=self.use_triton_rope,
+                )
                 for _ in range(depth)
             ]
         )
