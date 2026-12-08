@@ -1,4 +1,4 @@
-"""Hub-native `cleanjepa/v2` checkpoints, `from_pretrained`, and official I-JEPA weight loading.
+"""Hub-native `cleanjepa/v2` checkpoints, `from_pretrained`, `push_to_hub`, and official loaders.
 
 A `cleanjepa/v2` bundle is a directory containing two files:
 
@@ -10,7 +10,9 @@ A `cleanjepa/v2` bundle is a directory containing two files:
 
 `from_pretrained` loads `cleanjepa/v2` bundles from a local directory or a Hugging Face Hub
 repository ID, and falls back transparently to legacy `cleanjepa.wm/v1` `.pt` checkpoints (via
-`cleanjepa.checkpoint.load_world_model`) or `cleanjepa.wm/v1` safetensors exports.
+`cleanjepa.checkpoint.load_world_model`) or `cleanjepa.wm/v1` safetensors exports. `push_to_hub`
+exports a `cleanjepa/v2` bundle with a concise `README.md` model card and uploads it via
+`huggingface_hub.HfApi`.
 
 Official weight loaders implement 1-to-1 key conversion from:
 
@@ -21,6 +23,8 @@ Official weight loaders implement 1-to-1 key conversion from:
   Self-Supervised Video Models Enable Understanding, Prediction and Planning", Assran et al.,
   2025) into CleanJepa's `VideoViTEncoder` (3D tubelet checkpoints) or `ViTEncoder` (2D image
   checkpoints).
+- ``facebookresearch/vjepa2`` action-conditioned predictor (`VisionTransformerPredictorAC`,
+  V-JEPA 2-AC) into CleanJepa's `ACPredictor` with `rope_layout="block"`.
 """
 
 from __future__ import annotations
@@ -31,6 +35,7 @@ import json
 import math
 import os
 import re
+import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -184,6 +189,14 @@ PRETRAINED_MODELS: dict[str, dict[str, Any]] = {
         "norm_eps": 1e-6,
         "pos_embed_type": "rope",
     },
+    # Official Meta V-JEPA 2-AC predictor (facebookresearch/vjepa2)
+    "vjepa2-ac-vitg": {
+        "loader": "vjepa2_ac",
+        "url": "https://dl.fbaipublicfiles.com/vjepa2/vjepa2-ac-vitg.pt",
+        "grid_size": (16, 16),
+        "heads": 16,
+        "rope_layout": "block",
+    },
 }
 
 
@@ -263,13 +276,54 @@ _IJEPA_BLOCK_KEY_MAP: dict[str, str] = {
 
 _BLOCK_KEY_RE = re.compile(r"^blocks\.(\d+)\.(.+)$")
 
+_VJEPA2_AC_TOP_KEY_MAP: dict[str, str] = {
+    "predictor_embed.weight": "predictor_embed.weight",
+    "predictor_embed.bias": "predictor_embed.bias",
+    "action_encoder.weight": "action_encoder.weight",
+    "action_encoder.bias": "action_encoder.bias",
+    "state_encoder.weight": "state_encoder.weight",
+    "state_encoder.bias": "state_encoder.bias",
+    "predictor_norm.weight": "norm.weight",
+    "predictor_norm.bias": "norm.bias",
+    "predictor_proj.weight": "proj.weight",
+    "predictor_proj.bias": "proj.bias",
+}
 
-def _strip_wrapper_prefixes(key: str, *, strip_backbone: bool = False) -> str:
-    """Remove DDP (`module.`), `torch.compile` (`_orig_mod.`), and optional `backbone.` prefixes."""
+# Official VisionTransformerPredictorAC always allocates `extrinsics_encoder`, even when
+# `use_extrinsics=False` (the released `vjepa2-ac-vitg.pt` configuration).
+_VJEPA2_AC_IGNORED_KEYS: frozenset[str] = frozenset(
+    {"extrinsics_encoder.weight", "extrinsics_encoder.bias"}
+)
+
+_VJEPA2_AC_BLOCK_KEY_MAP: dict[str, str] = {
+    "norm1.weight": "norm1.weight",
+    "norm1.bias": "norm1.bias",
+    "attn.qkv.weight": "qkv.weight",
+    "attn.qkv.bias": "qkv.bias",
+    "attn.proj.weight": "proj.weight",
+    "attn.proj.bias": "proj.bias",
+    "norm2.weight": "norm2.weight",
+    "norm2.bias": "norm2.bias",
+    "mlp.fc1.weight": "fc1.weight",
+    "mlp.fc1.bias": "fc1.bias",
+    "mlp.fc2.weight": "fc2.weight",
+    "mlp.fc2.bias": "fc2.bias",
+}
+
+_VJEPA2_AC_BLOCK_KEY_RE = re.compile(r"^predictor_blocks\.(\d+)\.(.+)$")
+
+
+def _strip_wrapper_prefixes(
+    key: str, *, strip_backbone: bool = False, strip_predictor: bool = False
+) -> str:
+    """Remove DDP (`module.`), `torch.compile` (`_orig_mod.`), and optional module prefixes."""
     cleaned = key.replace("._orig_mod.", ".")
-    prefixes = (
-        ("module.", "_orig_mod.", "backbone.") if strip_backbone else ("module.", "_orig_mod.")
-    )
+    prefix_list = ["module.", "_orig_mod."]
+    if strip_backbone:
+        prefix_list.append("backbone.")
+    if strip_predictor:
+        prefix_list.append("predictor.")
+    prefixes = tuple(prefix_list)
     changed = True
     while changed:
         changed = False
@@ -418,6 +472,139 @@ def _record_nondefault_model_attrs(model: nn.Module, cfg: dict[str, Any]) -> Non
         indep = getattr(model, "independent_targets", None)
         if indep and "independent_targets" not in flat:
             cfg["independent_targets"] = bool(indep)
+    elif isinstance(model, ACPredictor):
+        rope_layout = getattr(model, "rope_layout", "interleaved")
+        if rope_layout != "interleaved" and "rope_layout" not in flat:
+            cfg["rope_layout"] = str(rope_layout)
+
+
+def _unwrap_model(model: nn.Module) -> nn.Module:
+    """Unwrap `torch.compile` (`_orig_mod`) and DDP (`module`) wrappers for config inspection."""
+    cur: Any = model
+    seen: set[int] = set()
+    while id(cur) not in seen:
+        seen.add(id(cur))
+        if hasattr(cur, "_orig_mod") and isinstance(cur._orig_mod, nn.Module):
+            cur = cur._orig_mod
+        elif hasattr(cur, "module") and isinstance(cur.module, nn.Module):
+            cur = cur.module
+        else:
+            break
+    return cur
+
+
+def _infer_model_config(model: nn.Module) -> dict[str, Any]:
+    """Infer a `cleanjepa/v2` config dict directly from a built-in CleanJepa module."""
+    inner = _unwrap_model(model)
+    if isinstance(inner, ViTEncoder):
+        heads = int(inner.blocks[0].heads) if inner.blocks else 1
+        mlp_ratio = (
+            float(inner.blocks[0].mlp[0].out_features) / float(inner.embed_dim)
+            if inner.blocks
+            else 4.0
+        )
+        cfg: dict[str, Any] = {
+            "name": "vit",
+            "img_size": int(inner.img_size),
+            "patch_size": int(inner.patch_size),
+            "in_chans": int(inner.patch_embed.in_channels),
+            "embed_dim": int(inner.embed_dim),
+            "depth": len(inner.blocks),
+            "heads": heads,
+            "mlp_ratio": mlp_ratio,
+        }
+        _record_nondefault_model_attrs(inner, cfg)
+        return cfg
+    if isinstance(inner, VideoViTEncoder):
+        mlp_ratio = (
+            float(inner.blocks[0].mlp[0].out_features) / float(inner.embed_dim)
+            if inner.blocks
+            else 4.0
+        )
+        cfg = {
+            "name": "video_vit",
+            "num_frames": int(inner.t_grid * inner.tubelet_size),
+            "img_size": int(inner.h_grid * inner.patch_size),
+            "patch_size": int(inner.patch_size),
+            "tubelet_size": int(inner.tubelet_size),
+            "in_chans": int(inner.tubelet_embed.in_channels),
+            "embed_dim": int(inner.embed_dim),
+            "depth": len(inner.blocks),
+            "heads": int(inner.heads),
+            "mlp_ratio": mlp_ratio,
+        }
+        _record_nondefault_model_attrs(inner, cfg)
+        return cfg
+    if isinstance(inner, MaskedPredictor):
+        heads = int(inner.blocks[0].heads) if inner.blocks else 1
+        cfg = {
+            "name": "masked",
+            "num_tokens": int(inner.num_tokens),
+            "enc_dim": int(inner.enc_dim),
+            "pred_dim": int(inner.pred_dim),
+            "depth": len(inner.blocks),
+            "heads": heads,
+            "num_mask_tokens": int(inner.mask_token.shape[0]),
+        }
+        _record_nondefault_model_attrs(inner, cfg)
+        return cfg
+    if isinstance(inner, ACPredictor):
+        pred_dim = int(inner.predictor_embed.out_features)
+        heads = int(inner.blocks[0].heads) if inner.blocks else 1
+        mlp_ratio = (
+            float(inner.blocks[0].fc1.out_features) / float(pred_dim)
+            if inner.blocks
+            else 4.0
+        )
+        cfg = {
+            "name": "ac",
+            "embed_dim": int(inner.predictor_embed.in_features),
+            "action_dim": int(inner.action_encoder.in_features),
+            "grid_size": list(inner.grid),
+            "state_dim": int(inner.state_dim),
+            "pred_dim": pred_dim,
+            "depth": len(inner.blocks),
+            "heads": heads,
+            "mlp_ratio": mlp_ratio,
+        }
+        _record_nondefault_model_attrs(inner, cfg)
+        return cfg
+    if isinstance(inner, ARPredictor):
+        first = inner.layers[0] if inner.layers else None
+        return {
+            "name": "ar",
+            "num_frames": int(inner.frame_pos.shape[1]),
+            "embed_dim": int(inner.frame_pos.shape[2]),
+            "depth": len(inner.layers),
+            "heads": int(first.heads) if first is not None else 16,
+            "dim_head": int(first.dim_head) if first is not None else 64,
+            "mlp_dim": int(first.mlp[1].out_features) if first is not None else 2048,
+            "dropout": float(first.dropout) if first is not None else 0.1,
+        }
+    if isinstance(inner, TokenPredictor):
+        first = inner.layers[0] if inner.layers else None
+        return {
+            "name": "token",
+            "num_frames": int(inner.frame_pos.shape[1]),
+            "num_tokens": int(inner.token_pos.shape[2]),
+            "embed_dim": int(inner.frame_pos.shape[3]),
+            "depth": len(inner.layers),
+            "heads": int(first.heads) if first is not None else 16,
+            "dim_head": int(first.dim_head) if first is not None else 64,
+            "mlp_dim": int(first.mlp[1].out_features) if first is not None else 2048,
+            "dropout": float(first.dropout) if first is not None else 0.1,
+            "factorized": bool(inner.factorized),
+        }
+    if isinstance(inner, nn.ModuleDict) and "encoder" in inner:
+        out: dict[str, Any] = {"encoder": _infer_model_config(inner["encoder"])}
+        if "target_encoder" in inner:
+            out["target_encoder"] = _infer_model_config(inner["target_encoder"])
+        if "predictor" in inner:
+            out["predictor"] = _infer_model_config(inner["predictor"])
+        return out
+    raise ValueError(
+        f"Cannot infer config for {type(inner).__name__}; pass config= explicitly."
+    )
 
 
 def _resolve_config_for_save(model: nn.Module, config: Any, kind: str) -> dict[str, Any]:
@@ -608,13 +795,38 @@ def _build_predictor_from_config(cfg: Mapping[str, Any]) -> nn.Module:
                 _set_layernorm_eps(model, desired_eps)
             if "pos_embed_type" not in pred_params and desired_pos == "sincos":
                 model.pos_embed.requires_grad_(False)
+    elif name == "ac" and isinstance(model, ACPredictor):
+        ac_params = inspect.signature(ACPredictor.__init__).parameters
+        desired_layout = (
+            str(flat["rope_layout"])
+            if "rope_layout" in flat
+            else getattr(model, "rope_layout", "interleaved")
+        )
+        if desired_layout != getattr(model, "rope_layout", "interleaved"):
+            grid = flat["grid_size"]
+            grid_size: int | tuple[int, int] = (
+                tuple(int(v) for v in grid) if isinstance(grid, (list, tuple)) else int(grid)
+            )
+            ac_kwargs: dict[str, Any] = {
+                "embed_dim": int(flat["embed_dim"]),
+                "action_dim": int(flat["action_dim"]),
+                "grid_size": grid_size,
+                "state_dim": int(flat.get("state_dim", 0)),
+                "pred_dim": int(flat.get("pred_dim", 1024)),
+                "depth": int(flat.get("depth", 24)),
+                "heads": int(flat.get("heads", 16)),
+                "mlp_ratio": float(flat.get("mlp_ratio", 4.0)),
+            }
+            if "rope_layout" in ac_params:
+                ac_kwargs["rope_layout"] = desired_layout
+            model = ACPredictor(**ac_kwargs)
     return model
 
 
 def save_pretrained(
     model: nn.Module,
     save_dir: str | Path,
-    config: Mapping[str, Any] | Any,
+    config: Mapping[str, Any] | Any | None = None,
     metadata: Mapping[str, Any] | None = None,
     *,
     kind: str | None = None,
@@ -626,7 +838,8 @@ def save_pretrained(
             or world model).
         save_dir: Target directory. Created if it does not exist.
         config: Model configuration (typed dataclass such as `EncoderConfig`, `PredictorConfig`,
-            `TrainConfig`, or a plain mapping).
+            `TrainConfig`, or a plain mapping). Inferred automatically for built-in CleanJepa
+            encoders and predictors when `None`.
         metadata: Optional extra JSON-serializable metadata to store alongside provenance.
         kind: Explicit bundle kind (`"encoder"`, `"predictor"`, `"jepa"`, or `"world_model"`).
             Inferred automatically from `model` and `config` when omitted.
@@ -635,13 +848,14 @@ def save_pretrained(
         Path to `save_dir`.
 
     Raises:
-        ValueError: `kind` is invalid or cannot be inferred.
-        TypeError: `config` is not a mapping or dataclass instance.
+        ValueError: `kind` or `config` is invalid or cannot be inferred.
+        TypeError: `config` is not `None`, a mapping, or a dataclass instance.
     """
     from safetensors.torch import save_file
 
-    resolved_kind = _infer_kind(model, config, kind)
-    resolved_cfg = _resolve_config_for_save(model, config, resolved_kind)
+    resolved_input_cfg = _infer_model_config(model) if config is None else config
+    resolved_kind = _infer_kind(_unwrap_model(model), resolved_input_cfg, kind)
+    resolved_cfg = _resolve_config_for_save(_unwrap_model(model), resolved_input_cfg, resolved_kind)
     state = _prepare_safetensors_state(model)
 
     directory = Path(save_dir)
@@ -672,6 +886,99 @@ def save_pretrained(
         json.dumps(bundle, indent=2, sort_keys=True) + "\n",
     )
     return directory
+
+
+def _render_model_card(repo_id: str, bundle: Mapping[str, Any]) -> str:
+    """Generate a concise Hugging Face Hub `README.md` model card for a `cleanjepa/v2` bundle."""
+    kind = str(bundle.get("kind", "model"))
+    fmt = str(bundle.get("format", HUB_FORMAT))
+    return (
+        "---\n"
+        "library_name: cleanjepa\n"
+        "tags: [cleanjepa, jepa, pytorch]\n"
+        "---\n\n"
+        f"# {repo_id}\n\n"
+        f"CleanJepa `{kind}` checkpoint saved in the `{fmt}` format "
+        f"(`{WEIGHTS_FILENAME}` + `{CONFIG_FILENAME}`).\n\n"
+        "## Usage\n\n"
+        "```python\n"
+        "from cleanjepa import from_pretrained\n\n"
+        f'model = from_pretrained("{repo_id}")\n'
+        "```\n"
+    )
+
+
+def push_to_hub(
+    model: nn.Module,
+    repo_id: str,
+    *,
+    config: Mapping[str, Any] | Any | None = None,
+    kind: str | None = None,
+    metadata: Mapping[str, Any] | None = None,
+    commit_message: str = "Upload CleanJepa model",
+    private: bool = False,
+    token: str | None = None,
+    exist_ok: bool = True,
+) -> str:
+    """Save a `cleanjepa/v2` bundle with a model card and upload it to Hugging Face Hub.
+
+    Writes `model.safetensors`, `config.json`, and a concise `README.md` model card into a
+    temporary directory, creates the model repository on Hugging Face Hub if needed, and uploads
+    the directory via `huggingface_hub.HfApi.upload_folder`.
+
+    Args:
+        model: PyTorch module to publish (encoder, predictor, composite JEPA module, or world
+            model).
+        repo_id: Target Hugging Face Hub repository ID (`"<owner>/<repo>"` or `"<repo>"`).
+        config: Optional model config (dataclass or mapping). Inferred automatically for built-in
+            CleanJepa encoders and predictors when omitted.
+        kind: Explicit bundle kind (`"encoder"`, `"predictor"`, `"jepa"`, or `"world_model"`).
+            Inferred automatically when omitted.
+        metadata: Optional extra JSON-serializable metadata stored in `config.json`.
+        commit_message: Git commit message for the Hub upload.
+        private: Whether to create a private repository when creating a new repo.
+        token: Optional Hugging Face authentication token (defaults to cached login / env var).
+        exist_ok: If `False`, raise when `repo_id` already exists on the Hub.
+
+    Returns:
+        URL of the Hugging Face Hub model repository.
+
+    Raises:
+        ValueError: `repo_id` is empty, or `kind`/`config` cannot be inferred or validated.
+    """
+    if not isinstance(repo_id, str) or not repo_id.strip():
+        raise ValueError(f"repo_id must be a non-empty string, got {repo_id!r}.")
+    clean_repo_id = repo_id.strip()
+
+    from huggingface_hub import HfApi
+
+    with tempfile.TemporaryDirectory(prefix="cleanjepa_hub_") as tmp_dir:
+        bundle_dir = save_pretrained(
+            model,
+            tmp_dir,
+            config,
+            metadata=metadata,
+            kind=kind,
+        )
+        bundle = json.loads((bundle_dir / CONFIG_FILENAME).read_text(encoding="utf-8"))
+        _atomic_write_text(
+            bundle_dir / "README.md",
+            _render_model_card(clean_repo_id, bundle),
+        )
+        api = HfApi(token=token)
+        repo_url = api.create_repo(
+            repo_id=clean_repo_id,
+            repo_type="model",
+            private=private,
+            exist_ok=exist_ok,
+        )
+        api.upload_folder(
+            folder_path=str(bundle_dir),
+            repo_id=clean_repo_id,
+            repo_type="model",
+            commit_message=commit_message,
+        )
+    return str(repo_url) if repo_url else f"https://huggingface.co/{clean_repo_id}"
 
 
 def _resolve_source(source: str | Path, *, revision: str | None = None) -> Path:
@@ -751,13 +1058,14 @@ def from_pretrained(
     strict: bool = True,
     return_config: bool = False,
     cache_dir: str | Path | None = None,
-    which: str = "target_encoder",
+    which: str | None = None,
 ) -> nn.Module | tuple[nn.Module, dict[str, Any]]:
     """Load a pretrained CleanJepa model from an official alias, local path, or Hub repo ID.
 
     Supports:
     - Built-in official Meta aliases in `PRETRAINED_MODELS` (see `list_pretrained_models()`, e.g.
-      `"ijepa-vith14-in1k"`, `"vjepa-vitl16"`, `"vjepa2-vitl16"`), downloaded and cached locally.
+      `"ijepa-vith14-in1k"`, `"vjepa-vitl16"`, `"vjepa2-vitl16"`, `"vjepa2-ac-vitg"`), downloaded
+      and cached locally.
     - `cleanjepa/v2` directories (local or Hugging Face Hub `<owner>/<repo>`) containing
       `config.json` and `model.safetensors`.
     - Legacy `cleanjepa.wm/v1` `.pt` world-model checkpoints (local or Hub
@@ -774,7 +1082,8 @@ def from_pretrained(
         return_config: When True, return `(model, bundle_config)` instead of just `model`.
         cache_dir: Optional local cache directory for official alias downloads (defaults to
             `$CLEANJEPA_CACHE_DIR` or `<torch.hub.get_dir()>/cleanjepa`).
-        which: Checkpoint sub-dict for official Meta aliases (`"target_encoder"` or `"encoder"`).
+        which: Checkpoint sub-dict for official Meta aliases (defaults to `"target_encoder"` for
+            encoder aliases and `"predictor"` for V-JEPA 2-AC predictor aliases).
 
     Returns:
         Loaded `nn.Module` in `eval()` mode on `device`, or `(model, bundle_config)` when
@@ -793,9 +1102,10 @@ def from_pretrained(
         ckpt_path = _download_pretrained_url(source, str(spec["url"]), cache_dir=cache_dir)
         loader = spec["loader"]
         if loader == "ijepa":
+            bundle_kind = "encoder"
             model: nn.Module = load_official_ijepa_encoder(
                 ckpt_path,
-                which=which,
+                which="target_encoder" if which is None else which,
                 heads=spec.get("heads"),
                 device=device,
                 strict=strict,
@@ -803,9 +1113,10 @@ def from_pretrained(
                 pos_embed_type=str(spec.get("pos_embed_type", "sincos")),
             )
         elif loader == "vjepa":
+            bundle_kind = "encoder"
             model = load_official_vjepa_encoder(
                 ckpt_path,
-                which=which,
+                which="target_encoder" if which is None else which,
                 num_frames=spec.get("num_frames"),
                 img_size=spec.get("img_size"),
                 heads=spec.get("heads"),
@@ -816,12 +1127,23 @@ def from_pretrained(
                 uniform_power=bool(spec.get("uniform_power", False)),
                 rope_theta=float(spec.get("rope_theta", 10000.0)),
             )
+        elif loader == "vjepa2_ac":
+            bundle_kind = "predictor"
+            model = load_official_vjepa2_ac_predictor(
+                ckpt_path,
+                which="predictor" if which is None else which,
+                grid_size=spec.get("grid_size", (16, 16)),
+                heads=spec.get("heads"),
+                device=device,
+                strict=strict,
+                rope_layout=str(spec.get("rope_layout", "block")),
+            )
         else:
             raise ValueError(f"Unknown pretrained loader {loader!r} for alias {source!r}.")
         if return_config:
             bundle = {
                 "format": "official",
-                "kind": "encoder",
+                "kind": bundle_kind,
                 "alias": source,
                 "config": dict(spec),
                 "checkpoint_path": str(ckpt_path),
@@ -917,7 +1239,11 @@ def _extract_official_subdict(
 
 
 def _infer_transformer_depth_and_mlp(
-    converted: Mapping[str, torch.Tensor], embed_dim: int, label: str
+    converted: Mapping[str, torch.Tensor],
+    embed_dim: int,
+    label: str,
+    *,
+    fc1_key: str = "blocks.0.mlp.0.weight",
 ) -> tuple[int, float]:
     """Infer Transformer depth and MLP expansion ratio from converted CleanJepa block weights."""
     block_indices = {
@@ -928,10 +1254,13 @@ def _infer_transformer_depth_and_mlp(
     if not block_indices:
         raise ValueError(f"Converted {label} state_dict contains no transformer blocks.")
     depth = max(block_indices) + 1
-    fc1_key = "blocks.0.mlp.0.weight"
-    mlp_ratio = (
-        float(converted[fc1_key].shape[0]) / float(embed_dim) if fc1_key in converted else 4.0
-    )
+    if fc1_key in converted:
+        hidden = int(converted[fc1_key].shape[0])
+        mlp_ratio = float(hidden) / float(embed_dim)
+        if int(embed_dim * mlp_ratio) < hidden:
+            mlp_ratio = math.nextafter(mlp_ratio, math.inf)
+    else:
+        mlp_ratio = 4.0
     return depth, mlp_ratio
 
 
@@ -1462,3 +1791,195 @@ def load_official_vjepa_encoder(
     encoder = encoder.to(device)
     encoder.eval()
     return encoder
+
+
+def convert_official_vjepa2_ac_state_dict(
+    state_dict: Mapping[str, Any],
+    *,
+    which: str = "predictor",
+) -> dict[str, torch.Tensor]:
+    """Convert an official ``facebookresearch/vjepa2`` `VisionTransformerPredictorAC` checkpoint.
+
+    Strips DDP (`module.`), `torch.compile` (`_orig_mod.`), `backbone.`, and `predictor.`
+    prefixes and maps official V-JEPA 2-AC predictor keys 1-to-1 into CleanJepa's `ACPredictor`:
+
+    - ``predictor_embed.{weight,bias}`` -> ``predictor_embed.{weight,bias}``
+    - ``action_encoder.{weight,bias}`` -> ``action_encoder.{weight,bias}``
+    - ``state_encoder.{weight,bias}`` -> ``state_encoder.{weight,bias}`` (when present)
+    - ``predictor_blocks.{i}.norm1.{weight,bias}`` -> ``blocks.{i}.norm1.{weight,bias}``
+    - ``predictor_blocks.{i}.attn.qkv.{weight,bias}`` -> ``blocks.{i}.qkv.{weight,bias}``
+    - ``predictor_blocks.{i}.attn.proj.{weight,bias}`` -> ``blocks.{i}.proj.{weight,bias}``
+    - ``predictor_blocks.{i}.norm2.{weight,bias}`` -> ``blocks.{i}.norm2.{weight,bias}``
+    - ``predictor_blocks.{i}.mlp.fc1.{weight,bias}`` -> ``blocks.{i}.fc1.{weight,bias}``
+    - ``predictor_blocks.{i}.mlp.fc2.{weight,bias}`` -> ``blocks.{i}.fc2.{weight,bias}``
+    - ``predictor_norm.{weight,bias}`` -> ``norm.{weight,bias}``
+    - ``predictor_proj.{weight,bias}`` -> ``proj.{weight,bias}``
+
+    Unused ``extrinsics_encoder.{weight,bias}`` tensors (always allocated by official
+    `VisionTransformerPredictorAC` even when `use_extrinsics=False`) are ignored.
+
+    Args:
+        state_dict: Either a full official V-JEPA 2-AC checkpoint dict (containing `"predictor"`
+            and `"encoder"`) or a flat `VisionTransformerPredictorAC` state_dict.
+        which: Sub-dict to extract when `state_dict` is a full checkpoint (default `"predictor"`).
+            Ignored when `state_dict` is already a flat parameter mapping.
+
+    Returns:
+        Converted state_dict matching CleanJepa `ACPredictor` keys 1-to-1.
+
+    Raises:
+        KeyError: `state_dict` is a multi-component checkpoint that lacks `which`.
+        ValueError: `state_dict` is empty, has non-tensor values, or contains unrecognized keys.
+    """
+    raw = _extract_official_subdict(state_dict, which=which, label="V-JEPA 2-AC")
+
+    converted: dict[str, torch.Tensor] = {}
+    for raw_key, value in raw.items():
+        if not isinstance(value, torch.Tensor):
+            raise ValueError(
+                f"Expected Tensor for key {raw_key!r}, got {type(value).__name__}."
+            )
+        key = _strip_wrapper_prefixes(
+            str(raw_key), strip_backbone=True, strip_predictor=True
+        )
+        if key in _VJEPA2_AC_IGNORED_KEYS:
+            continue
+        if key in _VJEPA2_AC_TOP_KEY_MAP:
+            dst_key = _VJEPA2_AC_TOP_KEY_MAP[key]
+        else:
+            match = _VJEPA2_AC_BLOCK_KEY_RE.match(key)
+            if match is None:
+                raise ValueError(f"Unrecognized official V-JEPA 2-AC key: {raw_key!r}")
+            block_idx, suffix = match.group(1), match.group(2)
+            mapped_suffix = _VJEPA2_AC_BLOCK_KEY_MAP.get(suffix)
+            if mapped_suffix is None:
+                raise ValueError(
+                    f"Unrecognized official V-JEPA 2-AC block key: {raw_key!r}"
+                )
+            dst_key = f"blocks.{block_idx}.{mapped_suffix}"
+        if dst_key in converted:
+            raise ValueError(
+                f"Duplicate target key {dst_key!r} while converting {raw_key!r}."
+            )
+        converted[dst_key] = value
+    if not converted:
+        raise ValueError("Official V-JEPA 2-AC state_dict contains no predictor weights.")
+    return converted
+
+
+def load_official_vjepa2_ac_predictor(
+    checkpoint_path_or_dict: str | Path | Mapping[str, Any],
+    *,
+    which: str = "predictor",
+    grid_size: int | tuple[int, int] = (16, 16),
+    heads: int | None = None,
+    device: torch.device | str = "cpu",
+    strict: bool = True,
+    rope_layout: str = "block",
+) -> ACPredictor:
+    """Load an official ``facebookresearch/vjepa2`` V-JEPA 2-AC checkpoint into `ACPredictor`.
+
+    Infers `embed_dim`, `pred_dim`, `action_dim`, `state_dim` (0 if `state_encoder` is absent),
+    `depth`, `mlp_ratio`, and standard `heads` directly from checkpoint tensor shapes, and sets
+    `rope_layout="block"` by default to match Meta's released V-JEPA 2-AC weights.
+
+    Args:
+        checkpoint_path_or_dict: Local path to an official `.pt` / `.pth.tar` checkpoint, or an
+            already-loaded checkpoint dict / predictor state_dict.
+        which: Checkpoint sub-dict to load (default `"predictor"`).
+        grid_size: Spatial patch grid `(rows, cols)` or square int `G` per frame (default
+            `(16, 16)` for official 256x256 patch-16 V-JEPA 2-AC).
+        heads: Attention head count. Inferred automatically for standard widths (e.g. `16` for
+            official `pred_dim=1024`); pass explicitly for custom widths.
+        device: Target device for the returned predictor.
+        strict: Forwarded to `ACPredictor.load_state_dict`.
+        rope_layout: 3D RoPE frequency layout (`"block"` for released official Meta weights, or
+            `"interleaved"`).
+
+    Returns:
+        `ACPredictor` in `eval()` mode on `device` with loaded weights.
+
+    Raises:
+        TypeError: `checkpoint_path_or_dict` is not a path or mapping.
+        ValueError: Required weights are missing, shapes are inconsistent, `rope_layout` is
+            invalid, or `heads` cannot be inferred for a non-standard `pred_dim`.
+    """
+    if rope_layout not in ("interleaved", "block"):
+        raise ValueError(
+            f"Unknown rope_layout={rope_layout!r}; expected 'interleaved' or 'block'."
+        )
+    if isinstance(checkpoint_path_or_dict, (str, Path)):
+        payload: Mapping[str, Any] = _load_official_checkpoint_file(checkpoint_path_or_dict)
+    elif isinstance(checkpoint_path_or_dict, Mapping):
+        payload = checkpoint_path_or_dict
+    else:
+        raise TypeError(
+            "checkpoint_path_or_dict must be a path or mapping, "
+            f"got {type(checkpoint_path_or_dict).__name__}."
+        )
+
+    converted = convert_official_vjepa2_ac_state_dict(payload, which=which)
+
+    if "predictor_embed.weight" not in converted:
+        raise ValueError(
+            "Converted V-JEPA 2-AC state_dict is missing required tensor 'predictor_embed.weight'."
+        )
+    pe_w = converted["predictor_embed.weight"]  # (pred_dim, embed_dim)
+    if pe_w.ndim != 2:
+        raise ValueError(
+            f"Expected 2D predictor_embed.weight, got shape {tuple(pe_w.shape)}."
+        )
+    pred_dim, embed_dim = int(pe_w.shape[0]), int(pe_w.shape[1])
+
+    if "action_encoder.weight" not in converted:
+        raise ValueError(
+            "Converted V-JEPA 2-AC state_dict is missing required tensor 'action_encoder.weight'."
+        )
+    act_w = converted["action_encoder.weight"]  # (pred_dim, action_dim)
+    if act_w.ndim != 2 or int(act_w.shape[0]) != pred_dim:
+        raise ValueError(
+            f"Expected action_encoder.weight of shape ({pred_dim}, action_dim), "
+            f"got {tuple(act_w.shape)}."
+        )
+    action_dim = int(act_w.shape[1])
+
+    if "state_encoder.weight" in converted:
+        state_w = converted["state_encoder.weight"]  # (pred_dim, state_dim)
+        if state_w.ndim != 2 or int(state_w.shape[0]) != pred_dim:
+            raise ValueError(
+                f"Expected state_encoder.weight of shape ({pred_dim}, state_dim), "
+                f"got {tuple(state_w.shape)}."
+            )
+        state_dim = int(state_w.shape[1])
+    else:
+        state_dim = 0
+
+    depth, mlp_ratio = _infer_transformer_depth_and_mlp(
+        converted, pred_dim, "V-JEPA 2-AC", fc1_key="blocks.0.fc1.weight"
+    )
+
+    resolved_heads = heads if heads is not None else _STANDARD_VIT_HEADS.get(pred_dim)
+    if resolved_heads is None:
+        raise ValueError(
+            f"Cannot infer attention head count for pred_dim={pred_dim}; pass heads= explicitly."
+        )
+
+    ac_params = inspect.signature(ACPredictor.__init__).parameters
+    kwargs: dict[str, Any] = {
+        "embed_dim": embed_dim,
+        "action_dim": action_dim,
+        "grid_size": grid_size,
+        "state_dim": state_dim,
+        "pred_dim": pred_dim,
+        "depth": depth,
+        "heads": int(resolved_heads),
+        "mlp_ratio": mlp_ratio,
+    }
+    if "rope_layout" in ac_params:
+        kwargs["rope_layout"] = rope_layout
+
+    predictor = ACPredictor(**kwargs)
+    predictor.load_state_dict(converted, strict=strict)
+    predictor = predictor.to(device)
+    predictor.eval()
+    return predictor
