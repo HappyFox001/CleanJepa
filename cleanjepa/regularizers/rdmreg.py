@@ -27,17 +27,41 @@ class RDMReg(nn.Module):
         mu: Mean shift before rectification; more negative values give sparser codes.
         sigma: Scale of GN_p. None selects unit variance before rectification.
         num_proj: Number of random unit projections per step. Patch tokens need memory proportional
-            to B * T * N * num_proj, so lower it for large token grids.
+            to B * T * N * num_proj, so lower it or set `proj_chunk_size` for large token grids.
+        proj_chunk_size: Optional chunk size along `num_proj` for memory-efficient execution via
+            `cleanjepa.systems.rdmreg_kernel.fused_rdmreg_loss`. None keeps the eager pure-PyTorch
+            path unless `use_triton=True` (which defaults to 512).
+        use_triton: When True, delegate `_match` to `fused_rdmreg_loss(..., use_triton=True)`,
+            which fuses chunked quantile-loss reduction and gradient scatter in Triton on CUDA when
+            Triton is installed and falls back automatically to FP32 pure PyTorch.
     """
 
-    def __init__(self, p: float = 1.0, mu: float = 0.0, sigma: float | None = None, num_proj: int = 8192):
+    def __init__(
+        self,
+        p: float = 1.0,
+        mu: float = 0.0,
+        sigma: float | None = None,
+        num_proj: int = 8192,
+        proj_chunk_size: int | None = None,
+        use_triton: bool = False,
+    ):
         super().__init__()
         if p <= 0 or (sigma is not None and sigma <= 0):
             raise ValueError(f"p and sigma must be positive, got p={p}, sigma={sigma}")
+        if proj_chunk_size is not None and proj_chunk_size < 1:
+            raise ValueError(f"proj_chunk_size must be positive, got {proj_chunk_size}")
         self.p = p
         self.mu = mu
         self.sigma = sigma if sigma is not None else math.sqrt(math.gamma(1 / p) / math.gamma(3 / p)) / p ** (1 / p)
         self.num_proj = num_proj
+        self.proj_chunk_size = proj_chunk_size
+        self.use_triton = bool(use_triton)
+        if self.proj_chunk_size is not None or self.use_triton:
+            from cleanjepa.systems.rdmreg_kernel import fused_rdmreg_loss
+
+            self._fused_rdmreg_loss = fused_rdmreg_loss
+        else:
+            self._fused_rdmreg_loss = None
 
     @torch.no_grad()
     def sample_target(self, shape: tuple[int, ...], device: torch.device) -> torch.Tensor:
@@ -52,6 +76,15 @@ class RDMReg(nn.Module):
         """z: (G, B, D) -> scalar. Each of the G groups is matched on its own across the batch B."""
         proj = torch.randn(z.size(-1), self.num_proj, device=z.device)
         proj = proj / proj.norm(p=2, dim=0, keepdim=True).clamp_min(1e-12)
+        if self._fused_rdmreg_loss is not None:
+            target = self.sample_target(tuple(z.shape), z.device)
+            return self._fused_rdmreg_loss(
+                z,
+                target,
+                proj,
+                proj_chunk_size=self.proj_chunk_size,
+                use_triton=self.use_triton,
+            )
         # (G, B, num_proj), sorted along B to pair empirical quantiles.
         z_sorted = (z @ proj).sort(dim=1).values
         target_sorted = (self.sample_target(tuple(z.shape), z.device) @ proj).sort(dim=1).values

@@ -204,6 +204,7 @@ from cleanjepa.systems import (
     HAS_TRITON,
     apply_activation_checkpointing,
     apply_fsdp2,
+    fused_rdmreg_loss,
     fused_sigreg_epps_pulley,
 )
 
@@ -374,6 +375,7 @@ __all__ = [
     "HAS_TRITON",
     "apply_activation_checkpointing",
     "apply_fsdp2",
+    "fused_rdmreg_loss",
     "fused_sigreg_epps_pulley",
     # Utilities
     "eval_mode",
