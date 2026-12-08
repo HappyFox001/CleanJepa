@@ -417,34 +417,38 @@ def test_fused_rope_cpu_fallback_and_ac_rope_layouts(layout: str, head_dim: int)
 
 def test_video_vit_and_ac_predictor_use_triton_rope_parity():
     torch.manual_seed(42)
-    ref_vid = VideoViTEncoder(
-        num_frames=4,
-        img_size=16,
-        patch_size=8,
-        tubelet_size=2,
-        embed_dim=32,
-        depth=2,
-        heads=2,
-        pos_embed_type="rope",
-        use_triton_rope=False,
-    )
-    tri_vid = VideoViTEncoder(
-        num_frames=4,
-        img_size=16,
-        patch_size=8,
-        tubelet_size=2,
-        embed_dim=32,
-        depth=2,
-        heads=2,
-        pos_embed_type="rope",
-        use_triton_rope=True,
-    )
-    tri_vid.load_state_dict(ref_vid.state_dict())
-
     video = torch.randn(2, 3, 4, 16, 16)
     mask_idx = torch.tensor([[0, 2, 5, 7], [1, 3, 4, 6]])
-    _assert_forward_and_grad_parity(ref_vid, tri_vid, lambda m: m(video))
-    _assert_forward_and_grad_parity(ref_vid, tri_vid, lambda m: m(video, mask_indices=mask_idx))
+    for num_registers in (0, 4):
+        ref_vid = VideoViTEncoder(
+            num_frames=4,
+            img_size=16,
+            patch_size=8,
+            tubelet_size=2,
+            embed_dim=32,
+            depth=2,
+            heads=2,
+            pos_embed_type="rope",
+            num_register_tokens=num_registers,
+            use_triton_rope=False,
+        )
+        tri_vid = VideoViTEncoder(
+            num_frames=4,
+            img_size=16,
+            patch_size=8,
+            tubelet_size=2,
+            embed_dim=32,
+            depth=2,
+            heads=2,
+            pos_embed_type="rope",
+            num_register_tokens=num_registers,
+            use_triton_rope=True,
+        )
+        tri_vid.load_state_dict(ref_vid.state_dict())
+        _assert_forward_and_grad_parity(ref_vid, tri_vid, lambda m: m(video))
+        _assert_forward_and_grad_parity(
+            ref_vid, tri_vid, lambda m: m(video, mask_indices=mask_idx)
+        )
 
     for layout in ("interleaved", "block"):
         ref_ac = ACPredictor(
