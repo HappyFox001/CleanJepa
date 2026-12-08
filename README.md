@@ -46,6 +46,14 @@ python recipes/pretrain_image.py --config configs/lejepa_muon_wsd.yaml \
 python recipes/eval_probe.py --ckpt runs/lejepa/pretrained --data /path/to/imagenet --probe all
 ```
 
+World models use the same config layer (`configs/wm_lewm.yaml`, `wm_lpwm`, `wm_dinowm`,
+`wm_vicreg`, `wm_splitjepa`) and also keep the legacy `--preset` commands:
+
+```bash
+python recipes/train_wm.py --config configs/wm_lewm.yaml \
+    --data /path/to/pusht_c1.h5 --system.amp bf16 --save-dir runs/lewm
+```
+
 Optional extras: `[vision]`, `[video]`, `[multimodal]`, `[wm]`, `[kernels]`. Multi-GPU runs use `torchrun`.
 
 ## Methods
@@ -138,7 +146,7 @@ opt.step()
 
 ```text
 cleanjepa/   models, masking, optim, regularizers, systems, planners, data, hub, probes, retrieval
-configs/     YAML presets for Image, Video, and Multimodal JEPA
+configs/     YAML presets for Image, Video, Multimodal, and World-Model JEPA
 recipes/     Explicit training, probing, retrieval, world-model, planning, and benchmark scripts
 tests/       Fast CPU tests, one file per area
 ```

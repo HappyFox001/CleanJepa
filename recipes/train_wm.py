@@ -20,8 +20,17 @@ Multi-GPU example (4 GPUs, global batch 128):
 Presets name paper settings and compose left to right; explicit flags override them:
   python recipes/train_wm.py --data CleanJepa/toy-square/toy.h5 --preset toy,lpwm --epochs 30 --save-dir runs/toy_lpwm
 
+`--config` loads a typed `WorldModelConfig` YAML (`configs/wm_*.yaml`). Dotted overrides apply to
+that config, and explicit legacy flags still win, wherever they appear. Precedence: legacy flag >
+dotted override > `--config` > `--preset` > parser default. For example:
+  python recipes/train_wm.py --config configs/wm_lewm.yaml --data /path/to/pusht_c1.h5 \
+      --encoder.embed_dim 384 --system.amp bf16 --no-dsreg.enabled
+
+Each epoch writes the usual `cleanjepa.wm/v1` checkpoint and, next to it, a `cleanjepa/v2` bundle in
+`<save-dir>/pretrained/` that `cleanjepa.from_pretrained` and `push_to_hub` read.
+
 --data is a local HDF5 file or <owner>/<repo>/<file> of a Hugging Face dataset, downloaded on first use
-(`cleanjepa.data.resolve_data`).
+(`cleanjepa.data.resolve_data`). It may also be set as `data.path` in the config.
 
 Examples:
   # Quick run on the toy square world (a 26 MB download)
@@ -172,7 +181,11 @@ train_wm.py's warmup-cosine (official: constant 5e-4).
 from __future__ import annotations
 
 import argparse
+import copy
+import sys
 import time
+from collections.abc import Mapping, Sequence
+from operator import attrgetter
 from pathlib import Path
 
 import torch
@@ -207,6 +220,14 @@ from cleanjepa import (
     run_metadata,
 )
 from cleanjepa.checkpoint import check_format, save_world_model
+from cleanjepa.configs import (
+    WorldModelConfig,
+    apply_overrides,
+    from_dict,
+    load_config_mapping,
+    set_values,
+    to_dict,
+)
 from cleanjepa.data import (
     HDF5PairDataset,
     HDF5TrajectoryDataset,
@@ -217,6 +238,7 @@ from cleanjepa.data import (
 from cleanjepa.models import intent_action_loss
 from cleanjepa.training import (
     append_jsonl,
+    export_pretrained_bundle,
     prepare_save_dir,
     prune_epoch_checkpoints,
     resolve_amp,
@@ -229,7 +251,7 @@ from cleanjepa.training import (
 # may move; its action statistics and number of steps per epoch are compared instead.
 RESUME_FREE_ARGS = {
     "data", "num_workers", "compile", "save_dir", "resume", "log_every", "wandb", "wandb_project", "run_name",
-    "deterministic", "val_batches", "preset", "keep_last",
+    "deterministic", "val_batches", "preset", "config", "keep_last",
 }  # fmt: skip
 # Values that checkpoints saved before these flags existed were trained with.
 LEGACY_ARGS = {
@@ -269,6 +291,96 @@ PRESETS: dict[str, dict[str, object]] = {
 }  # fmt: skip
 
 
+# Choice fields are validated after parsing too: YAML and dotted overrides produce defaults, which
+# argparse does not check against `choices`, and an unknown regularizer would silently disable it.
+WM_CHOICES: dict[str, tuple[object, ...]] = {
+    "rep": ("cls", "patches"),
+    "head": ("direct", "residual"),
+    "projector_act": ("gelu", "silu"),
+    "reg": ("sigreg", "rdmreg", "vicreg", "none"),
+    "sigreg_token_mode": ("framemean", "per_position"),
+    "sigreg_quadrature": ("trapezoid", "hermite"),
+    "vicreg_std_correction": (0, 1),
+    "amp": ("none", "bf16", "fp16"),
+    "compile": ("none", "default", "reduce-overhead"),
+    "intact_mode": ("goal_displacement", "waypoint"),
+}
+
+# Dotted `WorldModelConfig` paths for the legacy flat flags. The flat names stay because
+# `cleanjepa.wm/v1` checkpoints, every eval recipe, and the documented commands read them.
+WM_LEGACY_FIELDS: dict[str, str] = {
+    "encoder.name": "encoder",
+    "encoder.img_size": "img_size",
+    "encoder.patch_size": "patch_size",
+    "encoder.embed_dim": "embed_dim",
+    "encoder.depth": "enc_depth",
+    "encoder.heads": "enc_heads",
+    "encoder.dinov2_model": "dinov2_model",
+    "encoder.modules": "encoder_module",
+    "predictor.depth": "pred_depth",
+    "predictor.heads": "pred_heads",
+    "predictor.factorized": "factorized",
+    "model.rep": "rep",
+    "model.pool": "pool",
+    "model.head": "head",
+    "model.projector_act": "projector_act",
+    "model.no_projector": "no_projector",
+    "objective.name": "reg",
+    "objective.weight": "reg_weight",
+    "objective.sigreg_token_mode": "sigreg_token_mode",
+    "objective.sigreg_quadrature": "sigreg_quadrature",
+    "objective.rdm_p": "rdm_p",
+    "objective.rdm_mu": "rdm_mu",
+    "objective.vicreg_std_correction": "vicreg_std_correction",
+    "optim.lr": "lr",
+    "optim.weight_decay": "weight_decay",
+    "optim.grad_clip": "grad_clip",
+    "data.path": "data",
+    "data.batch_size": "batch_size",
+    "data.num_workers": "num_workers",
+    "data.frameskip": "frameskip",
+    "data.history_size": "history_size",
+    "data.val_fraction": "val_fraction",
+    "data.val_split_seed": "val_split_seed",
+    "data.val_batches": "val_batches",
+    "system.amp": "amp",
+    "system.compile": "compile",
+    "system.seed": "seed",
+    "system.deterministic": "deterministic",
+    "intact.enabled": "intact",
+    "intact.local_weight": "intact_local_weight",
+    "intact.goal_weight": "intact_goal_weight",
+    "intact.mode": "intact_mode",
+    "intact.hidden": "intact_hidden",
+    "intact.depth": "intact_depth",
+    "dsreg.enabled": "dsreg",
+    "dsreg.lr": "dsreg_lr",
+    "dsreg.k": "dsreg_k",
+    "dsreg.ridge": "dsreg_ridge",
+    "dsreg.anchors": "dsreg_anchors",
+    "dsreg.obs_size": "dsreg_obs_size",
+    "dsreg.momentum": "dsreg_momentum",
+    "dsreg.refit": "dsreg_refit",
+    "dsreg.refit_steps": "dsreg_refit_steps",
+    "dsreg.refit_restarts": "dsreg_refit_restarts",
+    "splitjepa.enabled": "splitjepa",
+    "splitjepa.invariant": "split_invariant",
+    "splitjepa.inv_weight": "split_inv_weight",
+    "splitjepa.pair_key": "split_pair_key",
+    "splitjepa.pair_axis": "split_pair_axis",
+    "splitjepa.pair_bins": "split_pair_bins",
+    "sadl_weight": "sadl_weight",
+    "epochs": "epochs",
+    "save_dir": "save_dir",
+    "resume": "resume",
+    "log_every": "log_every",
+    "keep_last": "keep_last",
+    "wandb": "wandb",
+    "wandb_project": "wandb_project",
+    "run_name": "run_name",
+}
+
+
 def resolve_presets(names: str) -> dict[str, object]:
     """Merge the comma-separated presets in `names`, later presets overriding earlier ones."""
     merged: dict[str, object] = {}
@@ -279,11 +391,122 @@ def resolve_presets(names: str) -> dict[str, object]:
     return merged
 
 
-def parse_args() -> argparse.Namespace:
+def legacy_args(cfg: WorldModelConfig) -> dict[str, object]:
+    """Flat train_wm flag dict of a typed config (the command line and v1 checkpoint shape)."""
+    return {flag: copy.deepcopy(attrgetter(path)(cfg)) for path, flag in WM_LEGACY_FIELDS.items()}
+
+
+def apply_legacy_args(cfg: WorldModelConfig, flat: Mapping[str, object]) -> WorldModelConfig:
+    """Set the legacy flat flags present in `flat` on a copy of `cfg`, rejecting unknown names."""
+    unknown = sorted(set(flat) - set(WM_LEGACY_FIELDS.values()))
+    if unknown:
+        raise ValueError(
+            f"Unknown world-model setting(s): {', '.join(unknown)}. "
+            f"Valid settings: {', '.join(sorted(WM_LEGACY_FIELDS.values()))}."
+        )
+    values = {path: flat[flag] for path, flag in WM_LEGACY_FIELDS.items() if flag in flat}
+    return set_values(cfg, values)
+
+
+def _merge_mapping(base: Mapping[str, object], override: Mapping[str, object]) -> dict[str, object]:
+    """Deep-merge a YAML mapping over a config dict, keeping unmentioned keys from `base`."""
+    merged = dict(base)
+    for key, value in override.items():
+        current = merged.get(key)
+        if isinstance(current, Mapping) and isinstance(value, Mapping):
+            merged[key] = _merge_mapping(current, value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def _split_config_args(tokens: Sequence[str]) -> tuple[str | None, str | None, list[str], list[str]]:
+    """Separate `--config`, `--preset`, and dotted overrides from the legacy flags.
+
+    Dotted overrides are `--objective.name rdmreg`, `--objective.name=rdmreg`, `--set
+    objective.name=rdmreg`, or `--no-dsreg.enabled`; they go to the typed config, while every
+    non-dotted flag stays for argparse so existing commands keep working.
+    """
+    config_path = preset = None
+    overrides: list[str] = []
+    rest: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--config" or tok.startswith("--config="):
+            if tok == "--config":
+                if i + 1 >= len(tokens):
+                    raise ValueError("--config requires a file path")
+                config_path = tokens[i + 1]
+                rest.extend(tokens[i : i + 2])
+                i += 2
+            else:
+                config_path = tok.split("=", 1)[1]
+                rest.append(tok)
+                i += 1
+            continue
+        if tok == "--preset" or tok.startswith("--preset="):
+            if tok == "--preset":
+                if i + 1 < len(tokens):
+                    preset = tokens[i + 1]
+                rest.extend(tokens[i : i + 2])
+                i += 2
+            else:
+                preset = tok.split("=", 1)[1]
+                rest.append(tok)
+                i += 1
+            continue
+        if tok == "--set" or tok.startswith("--set="):
+            if tok == "--set":
+                if i + 1 >= len(tokens):
+                    raise ValueError("--set requires a key=value argument")
+                overrides.append(tokens[i + 1])
+                i += 2
+            else:
+                overrides.append(tok.split("=", 1)[1])
+                i += 1
+            continue
+        if tok.startswith("--no-") and "." in tok[5:]:
+            overrides.append(f"{tok[5:].replace('-', '_')}=false")
+            i += 1
+            continue
+        if tok.startswith("--") and "." in tok[2:].split("=", 1)[0]:
+            body = tok[2:]
+            if "=" in body:
+                key, value = body.split("=", 1)
+                overrides.append(f"{key.replace('-', '_')}={value}")
+                i += 1
+            elif i + 1 >= len(tokens) or tokens[i + 1].startswith("--"):
+                overrides.append(f"{body.replace('-', '_')}=true")
+                i += 1
+            else:
+                overrides.append(f"{body.replace('-', '_')}={tokens[i + 1]}")
+                i += 2
+            continue
+        rest.append(tok)
+        i += 1
+    return config_path, preset, overrides, rest
+
+
+def _typed_config(config_path: str | None, preset: str | None, overrides: Sequence[str]) -> WorldModelConfig:
+    """Build the typed config: defaults, then presets, then YAML, then dotted overrides."""
+    flat = legacy_args(WorldModelConfig())
+    if preset:
+        flat.update(resolve_presets(preset))
+    cfg = apply_legacy_args(WorldModelConfig(), flat)
+    if config_path:
+        cfg = from_dict(WorldModelConfig, _merge_mapping(to_dict(cfg), load_config_mapping(config_path)))
+    return apply_overrides(cfg, overrides) if overrides else cfg
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    tokens = list(sys.argv[1:] if argv is None else argv)
     p = argparse.ArgumentParser(description="Train a composable JEPA World Model.")
+    p.add_argument("--config", type=str, default=None,
+                   help="YAML/JSON WorldModelConfig preset; dotted flags override it and --preset.")  # fmt: skip
     p.add_argument("--preset", type=str, default=None, help=f"Comma-separated flag presets: {', '.join(PRESETS)}.")
     # Data
-    p.add_argument("--data", type=str, required=True,
+    p.add_argument("--data", type=str,
                    help="HDF5 trajectory file: a local path or <owner>/<repo>/<file> of a Hugging Face dataset.")
     p.add_argument("--img-size", type=int, default=224)
     p.add_argument("--patch-size", type=int, default=14)
@@ -303,11 +526,11 @@ def parse_args() -> argparse.Namespace:
         help="Import MODULE before building the model, for an encoder it registers with register_encoder (repeatable).",
     )  # fmt: skip
     p.add_argument("--dinov2-model", type=str, default="dinov2_vits14")
-    p.add_argument("--rep", choices=["cls", "patches"], default="cls")
+    p.add_argument("--rep", choices=WM_CHOICES["rep"], default="cls")
     p.add_argument("--pool", type=int, default=2, help="Spatial avg-pool factor when --rep patches.")
-    p.add_argument("--head", choices=["direct", "residual"], default="direct")
+    p.add_argument("--head", choices=WM_CHOICES["head"], default="direct")
     p.add_argument("--embed-dim", type=int, default=192)
-    p.add_argument("--projector-act", choices=["gelu", "silu"], default="gelu", help="Projector MLP activation (LeWM: gelu).")
+    p.add_argument("--projector-act", choices=WM_CHOICES["projector_act"], default="gelu", help="Projector MLP activation (LeWM: gelu).")
     p.add_argument("--no-projector", action="store_true", help="Predict raw encoder features (needs --embed-dim to match the encoder).")
     p.add_argument("--enc-depth", type=int, default=12)
     p.add_argument("--enc-heads", type=int, default=3)
@@ -315,20 +538,20 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--pred-heads", type=int, default=16)
     p.add_argument("--factorized", action="store_true", help="Use factorized space-time attention in TokenPredictor.")
     # Regularizers
-    p.add_argument("--reg", choices=["sigreg", "rdmreg", "vicreg", "none"], default="sigreg")
+    p.add_argument("--reg", choices=WM_CHOICES["reg"], default="sigreg")
     p.add_argument("--reg-weight", type=float, default=None, help=f"Default per regularizer: {DEFAULT_REG_WEIGHT}.")
-    p.add_argument("--sigreg-token-mode", choices=["framemean", "per_position"], default="framemean")
-    p.add_argument("--sigreg-quadrature", choices=["trapezoid", "hermite"], default="trapezoid")
+    p.add_argument("--sigreg-token-mode", choices=WM_CHOICES["sigreg_token_mode"], default="framemean")
+    p.add_argument("--sigreg-quadrature", choices=WM_CHOICES["sigreg_quadrature"], default="trapezoid")
     p.add_argument("--rdm-p", type=float, default=1.0, help="RDMReg target shape: 1 = rectified Laplace (LpWM), 2 = Gaussian.")
     p.add_argument("--rdm-mu", type=float, default=0.0, help="RDMReg target mean before rectification.")
-    p.add_argument("--vicreg-std-correction", type=int, choices=[0, 1], default=1, help="VICReg std: 1 = unbiased (official), 0 = biased.")
+    p.add_argument("--vicreg-std-correction", type=int, choices=WM_CHOICES["vicreg_std_correction"], default=1, help="VICReg std: 1 = unbiased (official), 0 = biased.")
     p.add_argument("--sadl-weight", type=float, default=0.0,
                    help="Weight of the SADL bridge on the encoder features (0 = off; official 0.01). Needs --reg sigreg, --rep cls, and a projector.")
     # INTACT actor
     p.add_argument("--intact", action="store_true", help="Train INTACT's intent-to-action actor with the world model.")
     p.add_argument("--intact-local-weight", type=float, default=0.1, help="Weight of the local (observed) intent NLL.")
     p.add_argument("--intact-goal-weight", type=float, default=0.05, help="Weight of the goal intent NLL.")
-    p.add_argument("--intact-mode", choices=["goal_displacement", "waypoint"], default="goal_displacement")
+    p.add_argument("--intact-mode", choices=WM_CHOICES["intact_mode"], default="goal_displacement")
     p.add_argument("--intact-hidden", type=int, default=1024, help="Actor MLP width.")
     p.add_argument("--intact-depth", type=int, default=3, help="Actor hidden layers.")
     # DSReg rotation head
@@ -356,8 +579,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lr", type=float, default=5e-5)
     p.add_argument("--weight-decay", type=float, default=1e-3)
     p.add_argument("--grad-clip", type=float, default=1.0)
-    p.add_argument("--amp", choices=["none", "bf16", "fp16"], default="none", help="Mixed-precision mode.")
-    p.add_argument("--compile", choices=["none", "default", "reduce-overhead"], default="none", help="Optional torch.compile mode.")
+    p.add_argument("--amp", choices=WM_CHOICES["amp"], default="none", help="Mixed-precision mode.")
+    p.add_argument("--compile", choices=WM_CHOICES["compile"], default="none", help="Optional torch.compile mode.")
     p.add_argument("--seed", type=int, default=3072)
     p.add_argument("--deterministic", action="store_true", help="Bit-reproducible GPU runs where possible (slower).")
     p.add_argument("--num-workers", type=int, default=4)
@@ -374,14 +597,21 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--wandb", action="store_true", help="Log metrics to Weights & Biases (requires `wandb`).")
     p.add_argument("--wandb-project", type=str, default="cleanjepa")
     p.add_argument("--run-name", type=str, default=None)
-    args = p.parse_args()
-    if args.preset:
-        # Presets replace the parser defaults, so a flag given explicitly still wins on the re-parse.
-        try:
-            p.set_defaults(**resolve_presets(args.preset))
-        except ValueError as e:
-            p.error(str(e))
-        args = p.parse_args()
+    try:
+        config_path, preset, overrides, tokens = _split_config_args(tokens)
+        # Presets and the YAML config replace the parser defaults, so a flag given explicitly still
+        # wins when argparse parses the remaining legacy flags.
+        cfg = _typed_config(config_path, preset, overrides)
+    except (ValueError, OSError) as exc:
+        p.error(str(exc))
+    p.set_defaults(**legacy_args(cfg))
+    args = p.parse_args(tokens)
+    if not args.data:
+        p.error("--data is required: pass an HDF5 trajectory file or set data.path in --config.")
+    for name, choices in WM_CHOICES.items():
+        value = getattr(args, name)
+        if value not in choices:
+            p.error(f"--{name.replace('_', '-')} must be one of {list(choices)}, got {value!r}.")
 
     # Resolve defaults here so that checkpoints record the values that were actually used.
     if args.reg_weight is None:
@@ -963,6 +1193,18 @@ def main() -> None:
             save_world_model(
                 out / f"epoch_{epoch:02d}.pt", model, vars(args), action_stats, optimizer=optimizer, epoch=epoch,
                 global_step=global_step, provenance=provenance, data_fingerprint=data_fingerprint, extra=extra,
+            )  # fmt: skip
+            # The same weights in the Hub format, so from_pretrained() and push_to_hub() work without
+            # the optimizer state. The flat args are what build_world_model() reads.
+            export_pretrained_bundle(
+                model, out, vars(args), kind="world_model", rank=rank, subdir="pretrained",
+                metadata={
+                    "epoch": epoch,
+                    "global_step": global_step,
+                    "checkpoint_format": "cleanjepa.wm/v1",
+                    # Planners undo action normalization with these (A_raw,) statistics.
+                    "action_stats": action_stats,
+                },
             )  # fmt: skip
             prune_epoch_checkpoints(out, args.keep_last)
         if world_size > 1:

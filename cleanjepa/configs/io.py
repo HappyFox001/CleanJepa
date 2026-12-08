@@ -246,8 +246,24 @@ def apply_overrides(cfg: T, overrides: Iterable[str]) -> T:
     return updated
 
 
-def load_config(cls: type[T], path: str | Path, overrides: Iterable[str] = ()) -> T:
-    """Load a YAML (`.yaml`/`.yml`) or JSON (`.json`) config file into dataclass `cls`."""
+def set_values(cfg: T, values: Mapping[str, Any]) -> T:
+    """Return a copy of `cfg` with dotted keys set to already-typed values.
+
+    Unlike `apply_overrides`, values are not parsed from strings, so `{"system.compile": True}`
+    keeps its boolean type.
+    """
+    updated = copy.deepcopy(cfg)
+    for key, value in values.items():
+        _set_dotted(updated, key, value)
+    return updated
+
+
+def load_config_mapping(path: str | Path) -> dict[str, Any]:
+    """Load a YAML (`.yaml`/`.yml`) or JSON (`.json`) config file as a plain mapping.
+
+    A mapping is the right shape for composing presets before validating the merged result with
+    `from_dict`: an empty file loads as `{}`, and unknown keys are checked by `from_dict`.
+    """
     file_path = Path(path)
     text = file_path.read_text(encoding="utf-8")
     suffix = file_path.suffix.lower()
@@ -259,8 +275,15 @@ def load_config(cls: type[T], path: str | Path, overrides: Iterable[str] = ()) -
     else:
         raise ValueError(f"Unsupported config extension {suffix!r}; use .yaml, .yml, or .json")
     if raw is None:
-        raw = {}
-    cfg = from_dict(cls, raw)
+        return {}
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"Config root must be a mapping, got {type(raw).__name__}")
+    return dict(raw)
+
+
+def load_config(cls: type[T], path: str | Path, overrides: Iterable[str] = ()) -> T:
+    """Load a YAML (`.yaml`/`.yml`) or JSON (`.json`) config file into dataclass `cls`."""
+    cfg = from_dict(cls, load_config_mapping(path))
     return apply_overrides(cfg, overrides) if overrides else cfg
 
 

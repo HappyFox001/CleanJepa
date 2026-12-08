@@ -23,7 +23,15 @@ from helpers import (
     _write_square_h5,
 )
 
-from cleanjepa import SIGReg, VICReg, file_fingerprint, gpu_normalize_pixels, make_adamw
+from cleanjepa import (
+    JEPAWorldModel,
+    SIGReg,
+    VICReg,
+    file_fingerprint,
+    from_pretrained,
+    gpu_normalize_pixels,
+    make_adamw,
+)
 from cleanjepa.checkpoint import (
     CHECKPOINT_FORMAT,
     build_world_model,
@@ -31,6 +39,7 @@ from cleanjepa.checkpoint import (
     export_world_model_safetensors,
     load_world_model,
 )
+from cleanjepa.configs import WorldModelConfig, load_config, save_config, to_dict
 
 
 def test_train_resume_compiled_and_save_action_stats(monkeypatch, tmp_path):
@@ -885,3 +894,203 @@ def test_splitjepa_matched_frames_share_the_window_batchnorm():
     _, emb, _, _, pair_emb = step(pixels, actions, None, pixels[:, 0])
     assert emb.shape == (6, 4, 32) and pair_emb.shape == (6, 1, 32)
     assert train_wm.splitjepa_invariance(emb, pair_emb, 16).item() < 1e-10
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+WM_CONFIGS = REPO_ROOT / "configs"
+TINY_WM_OVERRIDES = [
+    "--encoder.img_size", "28", "--encoder.patch_size", "7", "--encoder.embed_dim", "32",
+    "--encoder.depth", "1", "--encoder.heads", "4", "--predictor.depth", "2", "--predictor.heads", "2",
+    "--data.batch_size", "8", "--data.num_workers", "0", "--data.frameskip", "1",
+]  # fmt: skip
+
+
+def _flatten_config(mapping, prefix=""):
+    flat = {}
+    for key, value in mapping.items():
+        path = f"{prefix}.{key}" if prefix else key
+        if isinstance(value, dict):
+            flat.update(_flatten_config(value, path))
+        else:
+            flat[path] = value
+    return flat
+
+
+def test_legacy_flags_cover_every_world_model_config_field():
+    train_wm = _load_recipe("train_wm")
+    fields = set(_flatten_config(to_dict(WorldModelConfig())))
+    assert fields == set(train_wm.WM_LEGACY_FIELDS)
+    assert len(set(train_wm.WM_LEGACY_FIELDS.values())) == len(train_wm.WM_LEGACY_FIELDS)
+
+
+@pytest.mark.parametrize(
+    "name", ["wm_lewm.yaml", "wm_lpwm.yaml", "wm_dinowm.yaml", "wm_vicreg.yaml", "wm_splitjepa.yaml"]
+)
+def test_config_yaml_parses_to_the_equivalent_legacy_flags(monkeypatch, name):
+    train_wm = _load_recipe("train_wm")
+    path = WM_CONFIGS / name
+    cfg = load_config(WorldModelConfig, path)
+    expected = train_wm.legacy_args(cfg)
+    expected["data"] = "x.h5"
+    expected["split_invariant"] = cfg.encoder.embed_dim // 2 if cfg.splitjepa.enabled else 0
+    monkeypatch.setattr(sys, "argv", ["train_wm.py", "--config", str(path), "--data", "x.h5"])
+    args = vars(train_wm.parse_args())
+    assert {key: args[key] for key in expected} == expected
+
+
+def test_config_preset_and_explicit_flags_precedence(monkeypatch):
+    train_wm = _load_recipe("train_wm")
+    lewm = str(WM_CONFIGS / "wm_lewm.yaml")
+    dinowm = str(WM_CONFIGS / "wm_dinowm.yaml")
+
+    def parse(*argv):
+        monkeypatch.setattr(sys, "argv", ["train_wm.py", "--data", "x.h5", *argv])
+        return train_wm.parse_args()
+
+    # The YAML config replaces a named preset's defaults, wherever the two flags appear.
+    args = parse("--preset", "toy", "--config", lewm)
+    assert (args.img_size, args.patch_size, args.epochs) == (224, 14, 10)
+    args = parse("--config", lewm, "--preset", "toy")
+    assert (args.img_size, args.patch_size) == (224, 14)
+    args = parse(f"--config={lewm}", "--preset=toy")
+    assert (args.img_size, args.patch_size) == (224, 14)
+    # Dotted overrides replace the YAML value in all documented spellings.
+    args = parse("--config", lewm, "--encoder.embed_dim", "64", "--set", "objective.weight=0.25")
+    assert (args.embed_dim, args.reg_weight) == (64, 0.25)
+    args = parse("--config", lewm, "--encoder.embed_dim=64", "--set=objective.weight=0.25")
+    assert (args.embed_dim, args.reg_weight) == (64, 0.25)
+    args = parse("--config", lewm, "--encoder.modules", "a,b")
+    assert args.encoder_module == ["a", "b"]
+    # A legacy flag replaces a dotted override, wherever each one appears.
+    args = parse("--model.rep", "patches", "--config", lewm, "--rep", "cls")
+    assert args.rep == "cls"
+    # Dotted booleans work standalone and with --no-.
+    args = parse("--splitjepa.enabled")
+    assert args.splitjepa is True
+    args = parse("--config", dinowm, "--no-model.no_projector")
+    assert args.no_projector is False
+
+
+def test_config_errors_are_parser_errors(monkeypatch, tmp_path):
+    train_wm = _load_recipe("train_wm")
+    bad = tmp_path / "bad.yaml"
+    bad.write_text("model:\n  bogus: 1\n", encoding="utf-8")
+    bad_choice = tmp_path / "bad_choice.yaml"
+    bad_choice.write_text("objective:\n  name: rdm\n", encoding="utf-8")
+    for extra in (
+        ["--config", str(bad)],
+        ["--config", str(tmp_path / "missing.yaml")],
+        ["--config", str(bad_choice)],
+        ["--objective.bogus", "1"],
+        ["--objective.name", "rdm"],
+    ):
+        monkeypatch.setattr(sys, "argv", ["train_wm.py", "--data", "x.h5", *extra])
+        with pytest.raises(SystemExit):
+            train_wm.parse_args()
+
+
+@pytest.mark.parametrize(
+    "name, reg", [("wm_lewm.yaml", "sigreg"), ("wm_lpwm.yaml", "rdmreg"), ("wm_vicreg.yaml", "vicreg")]
+)
+def test_config_supplies_the_dataset_and_trains(monkeypatch, tmp_path, name, reg):
+    train_wm = _load_recipe("train_wm")
+    monkeypatch.setattr(train_wm, "HDF5TrajectoryDataset", _NormalizedDataset)
+    cfg = load_config(WorldModelConfig, WM_CONFIGS / name)
+    cfg.data.path = _placeholder_data(tmp_path)
+    cfg.data.batch_size = 8
+    cfg.data.num_workers = 0
+    cfg.data.frameskip = 1
+    cfg.data.val_fraction = 0.0
+    cfg.encoder.img_size = 28
+    cfg.encoder.patch_size = 7
+    cfg.encoder.embed_dim = 32
+    cfg.encoder.depth = 1
+    cfg.encoder.heads = 4
+    cfg.predictor.depth = 2
+    cfg.predictor.heads = 2
+    cfg.epochs = 1
+    cfg.save_dir = str(tmp_path / "run")
+    path = save_config(cfg, tmp_path / "wm.yaml")
+
+    monkeypatch.setattr(sys, "argv", ["train_wm.py", "--config", str(path)])
+    train_wm.main()
+
+    ckpt = torch.load(tmp_path / "run" / "epoch_01.pt", map_location="cpu")
+    assert ckpt["args"]["data"] == cfg.data.path
+    assert ckpt["args"]["config"] == str(path)
+    assert ckpt["args"]["reg"] == reg and ckpt["args"]["reg_weight"] == cfg.objective.weight
+    assert ckpt["args"]["embed_dim"] == 32
+
+
+def test_config_resume_matches_uninterrupted_run(monkeypatch, tmp_path):
+    train_wm = _load_recipe("train_wm")
+    monkeypatch.setattr(train_wm, "HDF5TrajectoryDataset", _NormalizedDataset)
+    config = str(WM_CONFIGS / "wm_lewm.yaml")
+    data = _placeholder_data(tmp_path)
+    common = ["--config", config, *TINY_WM_OVERRIDES, "--data", data, "--epochs", "3"]
+    _train(monkeypatch, train_wm, *common, "--save-dir", str(tmp_path / "full"))
+
+    # Same values under another config path: the file path is not part of the experiment.
+    other = tmp_path / "wm_copy.yaml"
+    other.write_text((WM_CONFIGS / "wm_lewm.yaml").read_text(encoding="utf-8"), encoding="utf-8")
+    resumed = [
+        "--config", str(other), *TINY_WM_OVERRIDES, "--data", data, "--epochs", "3",
+        "--resume", str(tmp_path / "full" / "epoch_02.pt"), "--save-dir", str(tmp_path / "resumed"),
+    ]  # fmt: skip
+    _train(monkeypatch, train_wm, *resumed)
+
+    full, again = (
+        torch.load(tmp_path / name / "epoch_03.pt", map_location="cpu")["model"]
+        for name in ("full", "resumed")
+    )
+    assert all(torch.equal(full[key], again[key]) for key in full)
+
+
+@pytest.mark.parametrize("rep", ["cls", "patches"])
+def test_v2_bundle_exports_and_loads_with_from_pretrained(monkeypatch, tmp_path, rep):
+    train_wm = _load_recipe("train_wm")
+    monkeypatch.setattr(train_wm, "HDF5TrajectoryDataset", _NormalizedDataset)
+    run = tmp_path / "run"
+    _train(
+        monkeypatch, train_wm, "--data", _placeholder_data(tmp_path), "--frameskip", "1", "--rep", rep,
+        "--epochs", "1", "--save-dir", str(run),
+    )  # fmt: skip
+
+    bundle = run / "pretrained"
+    config = json.loads((bundle / "config.json").read_text(encoding="utf-8"))
+    assert config["format"] == "cleanjepa/v2" and config["kind"] == "world_model"
+    assert config["action_dim"] == 2 and config["metadata"]["epoch"] == 1
+    assert config["metadata"]["action_stats"] == {"mean": [1.0, 2.0], "std": [3.0, 4.0]}
+    exported, bundle_cfg = from_pretrained(bundle, return_config=True)
+    assert isinstance(exported, JEPAWorldModel) and not exported.training
+    assert bundle_cfg["kind"] == "world_model"
+    trained, _, _ = load_world_model(run / "epoch_01.pt")
+    assert all(torch.equal(value, trained.state_dict()[key]) for key, value in exported.state_dict().items())
+
+
+def test_v2_bundle_keeps_the_no_projector_architecture(monkeypatch, tmp_path):
+    train_wm = _load_recipe("train_wm")
+    monkeypatch.setattr(train_wm, "HDF5TrajectoryDataset", _NormalizedDataset)
+    run = tmp_path / "run"
+    _train(
+        monkeypatch, train_wm, "--data", _placeholder_data(tmp_path), "--frameskip", "1", "--rep", "patches",
+        "--no-projector", "--reg", "none", "--epochs", "1", "--save-dir", str(run),
+    )  # fmt: skip
+    exported, config = from_pretrained(run / "pretrained", return_config=True)
+    assert isinstance(exported.projector, torch.nn.Identity)
+    assert config["config"]["no_projector"] is True and config["config"]["reg"] == "none"
+
+
+def test_v2_bundle_strips_compile_prefixes(monkeypatch, tmp_path):
+    train_wm = _load_recipe("train_wm")
+    monkeypatch.setattr(train_wm, "HDF5TrajectoryDataset", _NormalizedDataset)
+    monkeypatch.setattr(train_wm, "maybe_compile", lambda module, mode: _FakeCompiled(module))
+    run = tmp_path / "run"
+    _train(
+        monkeypatch, train_wm, "--data", _placeholder_data(tmp_path), "--frameskip", "1", "--epochs", "1",
+        "--compile", "default", "--save-dir", str(run),
+    )  # fmt: skip
+    exported, _ = from_pretrained(run / "pretrained", return_config=True)
+    assert not any("_orig_mod" in key for key in exported.state_dict())
+    ckpt = torch.load(run / "epoch_01.pt", map_location="cpu")
+    assert not any("_orig_mod" in key for key in ckpt["model"])
