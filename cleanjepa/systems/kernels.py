@@ -369,6 +369,10 @@ def _apply_rope_pytorch(
     sin: torch.Tensor,
 ) -> torch.Tensor:
     """Exact pure-PyTorch RoPE matching `cleanjepa.models.vit.apply_rope`."""
+    if cos.ndim == 3:
+        # Insert head broadcast dim so `(B, L, R)` never aligns onto the head axis.
+        cos = cos.unsqueeze(1)
+        sin = sin.unsqueeze(1)
     rot_dim = cos.size(-1)
     cos_t = cos.to(dtype=x.dtype)
     sin_t = sin.to(dtype=x.dtype)
@@ -557,40 +561,41 @@ if HAS_TRITON:
         tail_pad = triton.next_power_of_2(tail_dim) if has_tail else 1
 
         grid = (B * L, triton.cdiv(H, block_h))
-        _rope_qk_triton[grid](
-            q,
-            k_arg,
-            cos_3d,
-            sin_3d,
-            q_out,
-            k_out_arg,
-            L,
-            H,
-            half_rot,
-            rot_dim,
-            tail_dim,
-            q.stride(0),
-            q.stride(1),
-            q.stride(2),
-            skb,
-            skh,
-            skl,
-            q_out.stride(0),
-            q_out.stride(1),
-            q_out.stride(2),
-            skob,
-            skoh,
-            skol,
-            cos_3d.stride(0),
-            cos_3d.stride(1),
-            BLOCK_H=block_h,
-            HALF_ROT_PAD=half_rot_pad,
-            TAIL_PAD=tail_pad,
-            HAS_TAIL=has_tail,
-            HAS_K=has_k,
-            COS_BROADCAST_B=cos_broadcast_b,
-            IS_BACKWARD=is_backward,
-        )
+        with torch.cuda.device(q.device):
+            _rope_qk_triton[grid](
+                q,
+                k_arg,
+                cos_3d,
+                sin_3d,
+                q_out,
+                k_out_arg,
+                L,
+                H,
+                half_rot,
+                rot_dim,
+                tail_dim,
+                q.stride(0),
+                q.stride(1),
+                q.stride(2),
+                skb,
+                skh,
+                skl,
+                q_out.stride(0),
+                q_out.stride(1),
+                q_out.stride(2),
+                skob,
+                skoh,
+                skol,
+                cos_3d.stride(0),
+                cos_3d.stride(1),
+                BLOCK_H=block_h,
+                HALF_ROT_PAD=half_rot_pad,
+                TAIL_PAD=tail_pad,
+                HAS_TAIL=has_tail,
+                HAS_K=has_k,
+                COS_BROADCAST_B=cos_broadcast_b,
+                IS_BACKWARD=is_backward,
+            )
         return q_out, k_out
 
     class _FusedRoPEFn(torch.autograd.Function):

@@ -388,6 +388,24 @@ def test_fused_rope_cpu_fallback_and_ac_rope_layouts(layout: str, head_dim: int)
     assert torch.allclose(q_pair, q_expected, atol=1e-6, rtol=1e-6)
     assert torch.allclose(k_pair, k_expected, atol=1e-6, rtol=1e-6)
 
+    # 3D per-batch `(B, L, rot_dim)` tables must broadcast along heads (not batch) for both
+    # `B != H` and `B == H`, and agree with explicit 4D `(B, 1, L, rot_dim)` tables.
+    for batch_sz, heads_sz in ((2, 3), (3, 3)):
+        angles_b = torch.randn(batch_sz, L, cos.size(-1))
+        cos_3d, sin_3d = angles_b.cos(), angles_b.sin()
+        cos_4d, sin_4d = cos_3d.unsqueeze(1), sin_3d.unsqueeze(1)
+        qb = torch.randn(batch_sz, heads_sz, L, head_dim)
+        kb = torch.randn(batch_sz, heads_sz, L, head_dim)
+        assert torch.allclose(
+            fused_apply_rope(qb, cos_3d, sin_3d, use_triton=False),
+            apply_rope(qb, cos_4d, sin_4d),
+            atol=1e-6,
+            rtol=1e-6,
+        )
+        q3, k3 = fused_apply_rope_qk(qb, kb, cos_3d, sin_3d, use_triton=False)
+        assert torch.allclose(q3, apply_rope(qb, cos_4d, sin_4d), atol=1e-6, rtol=1e-6)
+        assert torch.allclose(k3, apply_rope(kb, cos_4d, sin_4d), atol=1e-6, rtol=1e-6)
+
     # Validation checks.
     with pytest.raises(ValueError, match="Expected 4D"):
         fused_apply_rope(torch.randn(2, 4, 8), cos, sin)
