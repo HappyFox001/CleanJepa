@@ -96,6 +96,7 @@ from cleanjepa.training import (
     call_regularizer,
     dataset_fingerprint,
     export_pretrained_bundle,
+    full_optimizer_state_dict,
     full_state_dict,
     make_lr_schedule,
     prepare_save_dir,
@@ -822,13 +823,14 @@ def main(argv: Sequence[str] | None = None) -> None:
 
             if save_dir is not None:
                 model_state = full_state_dict(model)
+                opt_state = full_optimizer_state_dict(optimizer)
                 if is_main:
                     payload: dict[str, object] = {
                         "format": CHECKPOINT_FORMAT,
                         "config": to_dict(cfg),
                         "model": model_state,
                         "tokenizer": tokenizer_meta,
-                        "optimizer": optimizer.state_dict(),
+                        "optimizer": opt_state,
                         "epoch": epoch,
                         "global_step": global_step,
                         "provenance": provenance,

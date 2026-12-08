@@ -121,6 +121,7 @@ from cleanjepa.training import (
     call_regularizer,
     dataset_fingerprint,
     export_pretrained_bundle,
+    full_optimizer_state_dict,
     full_state_dict,
     make_lr_schedule,
     prepare_save_dir,
@@ -1031,12 +1032,13 @@ def main(argv: Sequence[str] | None = None) -> None:
                 enc_state = full_state_dict(encoder)
                 pred_state = full_state_dict(predictor) if predictor is not None else None
                 proj_state = full_state_dict(projector) if projector is not None else None
+                opt_state = full_optimizer_state_dict(optimizer)
                 if is_main:
                     payload: dict[str, object] = {
                         "format": CHECKPOINT_FORMAT,
                         "config": to_dict(cfg),
                         "encoder": enc_state,
-                        "optimizer": optimizer.state_dict(),
+                        "optimizer": opt_state,
                         "epoch": epoch,
                         "global_step": global_step,
                         "mask_rng": mask_gen.get_state(),
