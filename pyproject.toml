@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cleanjepa"
-version = "0.4.0"
+version = "0.5.0"
 description = "Clean, minimal, composable PyTorch implementations of JEPA & latent world models."
 readme = "README.md"
 license = { file = "LICENSE" }
