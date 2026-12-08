@@ -80,6 +80,9 @@ from cleanjepa.distributed import all_gather_with_grad, cleanup_distributed, ini
 from cleanjepa.evaluation import (
     effective_rank,
     latent_diagnostics,
+    latent_geometry,
+    noise_invariance,
+    rollout_drift,
     rollout_mse,
 )
 
@@ -278,6 +281,9 @@ __all__ = [
     # Evaluation
     "effective_rank",
     "latent_diagnostics",
+    "latent_geometry",
+    "noise_invariance",
+    "rollout_drift",
     "rollout_mse",
     # Hub & pretrained weights
     "HUB_FORMAT",

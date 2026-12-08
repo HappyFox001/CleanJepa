@@ -1,0 +1,82 @@
+"""Known-answer latent geometry/drift and end-to-end tests for recipes/eval_health.py."""
+
+from __future__ import annotations
+
+import json
+
+import torch
+from helpers import _load_recipe, _tiny_encoder
+
+from cleanjepa import JEPAWorldModel, ViTEncoder, latent_geometry, noise_invariance, rollout_drift
+from cleanjepa.checkpoint import save_world_model
+from cleanjepa.hub import save_pretrained
+
+
+def test_latent_geometry_known_answers():
+    collapsed = torch.randn(128, 1) @ torch.ones(1, 8)
+    ranked = latent_geometry(collapsed)
+    assert ranked["effective_rank"].item() == 1.0
+    assert ranked["top1_energy"].item() == 1.0
+    assert ranked["top10_energy"].item() == 1.0
+    assert ranked["isotropy"].item() < 0.1
+
+    torch.manual_seed(0)
+    isotropic = latent_geometry(torch.randn(2048, 8))
+    assert isotropic["effective_rank"].item() > 5.0
+    assert isotropic["top1_energy"].item() < 0.3
+    assert isotropic["isotropy"].item() > 0.5
+
+
+def test_noise_invariance_known_answers():
+    x = torch.randn(16, 4)
+    same = noise_invariance(x, x.clone())
+    assert same["cosine"].item() == 1.0 and same["mse"].item() == 0.0
+    different = noise_invariance(x, x + 1.0)
+    assert different["cosine"].item() < 1.0 and different["mse"].item() > 0.0
+
+
+def test_rollout_drift_known_answers():
+    gt = torch.zeros(1, 4, 2)
+    gt[0, :, 0] = torch.arange(4.0)
+    same = rollout_drift(gt.clone(), gt, init_steps=1)
+    assert same["mse_mean"].item() == 0.0
+    assert same["cosine_step_1"].item() == 1.0
+    assert same["identity_mse_mean"].item() > 0.0
+    assert "identity_mse_step_3" in same
+
+
+def _recipe_run(tmp_path, ckpt, *extra):
+    out = tmp_path / "health.json"
+    _load_recipe("eval_health").main(["--ckpt", str(ckpt), "--out", str(out), *extra])
+    return json.loads(out.read_text())
+
+
+def test_eval_health_encoder_bundle_end_to_end(tmp_path):
+    encoder = ViTEncoder(img_size=32, patch_size=8, embed_dim=16, depth=1, heads=2)
+    cfg = {"encoder": "vit", "img_size": 32, "patch_size": 8, "embed_dim": 16, "depth": 1, "heads": 2}
+    bundle = save_pretrained(encoder, tmp_path / "encoder", cfg, kind="encoder")
+    result = _recipe_run(
+        tmp_path, bundle, "--synthetic", "--num-samples", "8", "--img-size", "32", "--batch-size", "4"
+    )
+    assert result["schema"] == "cleanjepa.result/v1" and result["kind"] == "health_encoder"
+    assert "geometry/effective_rank" in result["metrics"]
+    assert "noise/cosine" in result["metrics"]
+    assert "random/geometry/effective_rank" in result["metrics"]
+
+
+def test_eval_health_world_model_end_to_end(tmp_path):
+    # build_world_model (used by load_world_model) keeps the architecture's default MLP widths.
+    model = JEPAWorldModel(_tiny_encoder(), action_dim=2, embed_dim=32, history_size=2,
+                           predictor_depth=1, predictor_heads=4).eval()  # fmt: skip
+    args = {"arch": "jepa", "embed_dim": 32, "history_size": 2, "rep": "cls", "head": "direct",
+            "pred_depth": 1, "pred_heads": 4, "img_size": 28, "patch_size": 7, "enc_depth": 2,
+            "enc_heads": 4, "frameskip": 1}  # fmt: skip
+    path = tmp_path / "wm.pt"
+    save_world_model(path, model, args, {"mean": torch.zeros(2), "std": torch.ones(2)})
+    result = _recipe_run(
+        tmp_path, path, "--synthetic-video", "--num-samples", "4", "--frames", "4", "--img-size", "28", "--batch-size", "2"
+    )
+    assert result["kind"] == "health_world_model"
+    assert "rollout/mse_step_1" in result["metrics"]
+    assert "rollout/identity_mse_step_1" in result["metrics"]
+    assert "random/rollout/mse_step_1" in result["metrics"]
