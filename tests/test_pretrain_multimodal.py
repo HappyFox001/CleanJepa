@@ -10,6 +10,7 @@ import pytest
 import torch
 from helpers import _load_recipe
 
+from cleanjepa import from_pretrained
 from cleanjepa.configs import TrainConfig, load_config
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -148,6 +149,13 @@ def test_pretrain_multimodal_sigreg_muon_wsd_and_keep_last(tmp_path: Path) -> No
     assert ckpt["tokenizer"]["type"] == "simple_hash"
     assert ckpt["tokenizer"]["vocab_size"] == 256
 
+    # Final-epoch cleanjepa/v2 export saves the vision encoder bit-identically.
+    loaded = from_pretrained(save_dir / "pretrained")
+    for k, v in loaded.state_dict().items():
+        assert torch.equal(v, ckpt["model"][f"vision_encoder.{k}"]), (
+            f"Exported vision weight mismatch in {k}"
+        )
+
     rows = _read_jsonl(save_dir / "metrics.jsonl")
     train_rows = [r for r in rows if "loss" in r]
     val_rows = [r for r in rows if "val_loss" in r]
@@ -189,6 +197,11 @@ def test_pretrain_multimodal_ema_adamw_end_to_end(tmp_path: Path) -> None:
         for k in ckpt["model"]
         if ckpt["model"][k].is_floating_point()
     )
+    loaded = from_pretrained(save_dir / "pretrained")
+    for k, v in loaded.state_dict().items():
+        assert torch.equal(v, ckpt["target"][f"vision_encoder.{k}"]), (
+            f"Exported EMA vision weight mismatch in {k}"
+        )
     rows = [r for r in _read_jsonl(save_dir / "metrics.jsonl") if "loss" in r]
     assert rows and all(0.99 <= float(r["momentum"]) <= 1.0 for r in rows)
 

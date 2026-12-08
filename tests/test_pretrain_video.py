@@ -10,6 +10,7 @@ import pytest
 import torch
 from helpers import _load_recipe
 
+from cleanjepa import from_pretrained
 from cleanjepa.configs import TrainConfig, load_config
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -148,6 +149,11 @@ def test_pretrain_video_vjepa_ema_muon_wsd_end_to_end(tmp_path: Path) -> None:
     assert {"encoder", "predictor", "target", "optimizer", "config", "provenance"} <= set(ckpt)
     assert "projector" not in ckpt
 
+    # Final-epoch cleanjepa/v2 export loads bit-identically to the EMA target VideoViTEncoder.
+    loaded = from_pretrained(save_dir / "pretrained")
+    for k, v in loaded.state_dict().items():
+        assert torch.equal(v, ckpt["target"][k]), f"Exported weight mismatch in {k}"
+
     rows = _read_jsonl(save_dir / "metrics.jsonl")
     train_rows = [r for r in rows if "loss" in r]
     val_rows = [r for r in rows if "val_loss" in r]
@@ -188,6 +194,10 @@ def test_pretrain_video_anti_collapse_no_ema(tmp_path: Path, objective_name: str
     assert ckpt["config"]["objective"]["name"] == objective_name
     assert "encoder" in ckpt and "predictor" in ckpt and "projector" in ckpt
     assert "target" not in ckpt
+
+    loaded = from_pretrained(save_dir / "pretrained")
+    for k, v in loaded.state_dict().items():
+        assert torch.equal(v, ckpt["encoder"][k]), f"Exported weight mismatch in {k}"
 
     rows = _read_jsonl(save_dir / "metrics.jsonl")
     train_rows = [r for r in rows if "loss" in r]
@@ -420,3 +430,28 @@ def test_bench_speed_video_pretrain_smoke(tmp_path: Path, amp: str) -> None:
     assert result["clips_per_s"] > 0.0 and result["frames_per_s"] > 0.0
     assert result["params_m"] >= 0.0
     assert "peak_memory_mb" in result and "provenance" in result
+
+
+def test_pretrain_video_grad_checkpointing_parity(tmp_path: Path) -> None:
+    mod = _load_recipe("pretrain_video")
+    plain_dir = tmp_path / "plain"
+    ckpt_dir = tmp_path / "grad_ckpt"
+
+    mod.main(_tiny_video_args("vjepa_vit_l.yaml", plain_dir, epochs=1))
+    mod.main(
+        _tiny_video_args(
+            "vjepa_vit_l.yaml",
+            ckpt_dir,
+            "--set",
+            "encoder.extra.grad_checkpointing=true",
+            epochs=1,
+        )
+    )
+
+    plain_state = torch.load(plain_dir / "epoch_01.pt", map_location="cpu")["encoder"]
+    ckpt_state = torch.load(ckpt_dir / "epoch_01.pt", map_location="cpu")["encoder"]
+    assert plain_state.keys() == ckpt_state.keys()
+    for key in plain_state:
+        assert torch.allclose(plain_state[key], ckpt_state[key], atol=1e-5, rtol=0.0), (
+            f"Activation checkpointing mismatch in {key}"
+        )

@@ -10,6 +10,7 @@ import pytest
 import torch
 from helpers import _load_recipe
 
+from cleanjepa import from_pretrained
 from cleanjepa.configs import OptimConfig, TrainConfig, load_config
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -301,6 +302,14 @@ def test_pretrain_image_ijepa_end_to_end_and_keep_last(tmp_path: Path) -> None:
         if ckpt["encoder"][k].is_floating_point()
     )
 
+    # Final-epoch cleanjepa/v2 export loads bit-identically to the EMA target encoder.
+    pretrained_dir = save_dir / "pretrained"
+    assert (pretrained_dir / "config.json").exists()
+    assert (pretrained_dir / "model.safetensors").exists()
+    loaded = from_pretrained(pretrained_dir)
+    for k, v in loaded.state_dict().items():
+        assert torch.equal(v, ckpt["target"][k]), f"Exported weight mismatch in {k}"
+
     rows = _read_jsonl(save_dir / "metrics.jsonl")
     train_rows = [r for r in rows if "loss" in r]
     val_rows = [r for r in rows if "val_loss" in r]
@@ -362,6 +371,11 @@ def test_pretrain_image_lejepa_and_rdmreg_no_ema(
     assert "encoder" in ckpt and "projector" in ckpt
     # Multi-view anti-collapse modes use NO EMA teacher and NO masked predictor.
     assert "target" not in ckpt and "predictor" not in ckpt
+
+    # Final-epoch cleanjepa/v2 export loads bit-identically to the online encoder.
+    loaded = from_pretrained(save_dir / "pretrained")
+    for k, v in loaded.state_dict().items():
+        assert torch.equal(v, ckpt["encoder"][k]), f"Exported weight mismatch in {k}"
 
     rows = _read_jsonl(save_dir / "metrics.jsonl")
     train_rows = [r for r in rows if "loss" in r]
@@ -512,3 +526,69 @@ def test_bench_speed_image_pretrain_smoke(tmp_path: Path, method: str, amp: str)
     assert result["images_per_s"] > 0.0
     assert result["params_m"] >= 0.0
     assert "peak_memory_mb" in result and "provenance" in result
+
+
+def test_pretrain_image_grad_checkpointing_parity(tmp_path: Path) -> None:
+    mod = _load_recipe("pretrain_image")
+    plain_dir = tmp_path / "plain"
+    ckpt_dir = tmp_path / "grad_ckpt"
+
+    mod.main(_tiny_ijepa_args(plain_dir, epochs=1))
+    ckpt_args = _tiny_ijepa_args(ckpt_dir, epochs=1)
+    ckpt_args.extend(["--set", "encoder.extra.grad_checkpointing=true"])
+    mod.main(ckpt_args)
+
+    plain_state = torch.load(plain_dir / "epoch_01.pt", map_location="cpu")["encoder"]
+    ckpt_state = torch.load(ckpt_dir / "epoch_01.pt", map_location="cpu")["encoder"]
+    assert plain_state.keys() == ckpt_state.keys()
+    for key in plain_state:
+        assert torch.allclose(plain_state[key], ckpt_state[key], atol=1e-5, rtol=0.0), (
+            f"Activation checkpointing mismatch in {key}"
+        )
+
+
+def test_bench_speed_image_pretrain_lejepa_use_triton_smoke(tmp_path: Path) -> None:
+    out = tmp_path / "bench_lejepa_triton.json"
+    argv = [
+        "--mode",
+        "image_pretrain",
+        "--method",
+        "lejepa",
+        "--amp",
+        "none",
+        "--use-triton",
+        "--img-size",
+        "32",
+        "--patch-size",
+        "8",
+        "--embed-dim",
+        "32",
+        "--enc-depth",
+        "1",
+        "--enc-heads",
+        "4",
+        "--pred-dim",
+        "16",
+        "--projector-hidden-dim",
+        "64",
+        "--batch-size",
+        "4",
+        "--num-global-views",
+        "2",
+        "--num-local-views",
+        "2",
+        "--num-proj",
+        "32",
+        "--warmup",
+        "0",
+        "--steps",
+        "2",
+        "--out",
+        str(out),
+    ]
+    _load_recipe("bench_speed").main(argv)
+    result = json.loads(out.read_text(encoding="utf-8"))
+    assert result["mode"] == "image_pretrain"
+    assert result["method"] == "lejepa"
+    assert result["config"]["use_triton"] is True
+    assert result["images_per_s"] > 0.0

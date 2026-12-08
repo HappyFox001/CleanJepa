@@ -156,6 +156,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="image_pretrain lejepa/rdmreg: random projections for SIGReg/RDMReg.",
     )
     p.add_argument(
+        "--use-triton",
+        action="store_true",
+        help="image_pretrain lejepa: use fused Triton Epps-Pulley kernel in SIGReg.",
+    )
+    p.add_argument(
         "--num-frames",
         type=int,
         default=16,
@@ -277,7 +282,7 @@ def _benchmark_image_pretrain(
             local_size=args.img_size,
         )
         reg = (
-            SIGReg(num_proj=args.num_proj).to(device)
+            SIGReg(num_proj=args.num_proj, use_triton=args.use_triton).to(device)
             if args.method == "lejepa"
             else RDMReg(num_proj=args.num_proj).to(device)
         )

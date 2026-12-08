@@ -22,9 +22,11 @@ Differences from official VL-JEPA (Meta FAIR, 2025):
     `VideoViTEncoder`) end-to-end instead of relying on a frozen pretrained LLM/Gemma text target.
   - Supports bidirectional cross-modal latent prediction (`vision -> text` and `text -> vision`)
     and non-EMA anti-collapse objectives (`SIGReg`, `RDMReg`, `VICReg`) alongside `EMAEncoder`.
-  - Runs a single-device explicit PyTorch loop (CPU/CUDA/MPS) with optional activation
-    checkpointing (`encoder.extra.grad_checkpointing=true`), Muon + WSD, and in-batch held-out
-    retrieval (`val_i2t_r1`, `val_t2i_r1`) logging.
+  - Runs an explicit PyTorch loop (CPU/CUDA/MPS) with optional `torchrun` DDP / FSDP2
+    (`encoder.extra.dist_strategy=ddp|fsdp2`), activation checkpointing
+    (`encoder.extra.grad_checkpointing=true`), Muon + WSD, in-batch held-out retrieval
+    (`val_i2t_r1`, `val_t2i_r1`) logging, and final-epoch `cleanjepa/v2` `save_pretrained` export
+    of the trained vision encoder into `<save_dir>/pretrained`.
 
 Examples:
   # VL-JEPA Base (ViT-S/16 + TextTransformer + SIGReg + Muon/WSD) on a JSONL manifest
@@ -45,9 +47,8 @@ Examples:
 
 from __future__ import annotations
 
-import hashlib
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
@@ -56,6 +57,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from torch.utils.data import DataLoader, Dataset, IterableDataset, RandomSampler, Subset
+from torch.utils.data.distributed import DistributedSampler
 
 from cleanjepa import (
     EMAEncoder,
@@ -63,7 +65,6 @@ from cleanjepa import (
     build_objective,
     enable_fast_math,
     eval_mode,
-    file_fingerprint,
     gpu_normalize_pixels,
     import_encoder_modules,
     latent_diagnostics,
@@ -81,10 +82,10 @@ from cleanjepa.configs import (
     to_dict,
 )
 from cleanjepa.data.multimodal import SimpleHashTokenizer, build_multimodal_dataset
+from cleanjepa.distributed import all_gather_with_grad, cleanup_distributed, init_distributed
 from cleanjepa.models.multimodal import MultimodalJEPA, TextTransformerEncoder
 from cleanjepa.optim import (
     apply_lr_wd,
-    build_lr_schedule,
     build_optimizer,
     cosine_weight_decay,
     linear_ema_momentum,
@@ -92,10 +93,17 @@ from cleanjepa.optim import (
 from cleanjepa.systems import apply_activation_checkpointing
 from cleanjepa.training import (
     append_jsonl,
+    call_regularizer,
+    dataset_fingerprint,
+    export_pretrained_bundle,
+    full_state_dict,
+    make_lr_schedule,
     prepare_save_dir,
-    prune_epoch_checkpoints,
+    prune_checkpoints,
     resolve_amp,
     seed_epoch,
+    unwrap_model,
+    wrap_distributed,
 )
 
 CHECKPOINT_FORMAT = "cleanjepa.pretrain_multimodal/v1"
@@ -113,6 +121,7 @@ RESUME_FREE_KEYS = {
     "system.device",
     "encoder.extra.grad_checkpointing",
     "encoder.extra.grad_checkpointing_every_n",
+    "encoder.extra.dist_strategy",
 }
 
 # Additional config keys allowed to change on WSD stage-1 -> stage-2 cooldown resume.
@@ -164,6 +173,13 @@ def resolve_config(cfg: TrainConfig) -> TrainConfig:
 
     cfg.encoder.extra.setdefault("grad_checkpointing", False)
     cfg.encoder.extra.setdefault("grad_checkpointing_every_n", 1)
+    dist_strategy = str(cfg.encoder.extra.get("dist_strategy", "ddp")).lower()
+    if dist_strategy not in ("ddp", "fsdp2"):
+        raise ValueError(
+            f"Unsupported encoder.extra.dist_strategy {dist_strategy!r}; "
+            "expected 'ddp' or 'fsdp2'."
+        )
+    cfg.encoder.extra["dist_strategy"] = dist_strategy
     cfg.predictor.embed_dim = cfg.encoder.embed_dim
 
     p_extra = cfg.predictor.extra
@@ -221,65 +237,6 @@ def compute_wd(step: int, total_steps: int, optim: OptimConfig) -> float:
     return cosine_weight_decay(step, total_steps, optim.weight_decay, optim.weight_decay_end)
 
 
-def make_lr_schedule(
-    cfg: TrainConfig,
-    total_steps: int,
-    steps_per_epoch: int,
-    *,
-    cooldown_start_step: int | None = None,
-) -> Callable[[int], float]:
-    """Build the step-level LR schedule, including WSD stage-2 cooldown when active."""
-    if cfg.optim.schedule != "wsd":
-        return build_lr_schedule(cfg.optim, total_steps, steps_per_epoch=steps_per_epoch)
-    decay_type = str(cfg.objective.extra.get("wsd_decay_type", "cosine"))
-    if cooldown_start_step is not None:
-        warmup_steps = max(0, cfg.optim.warmup_epochs * steps_per_epoch)
-        stable_steps = max(0, cooldown_start_step - warmup_steps)
-        decay_steps = max(1, total_steps - cooldown_start_step)
-        return build_lr_schedule(
-            cfg.optim,
-            total_steps,
-            steps_per_epoch=steps_per_epoch,
-            warmup_steps=warmup_steps,
-            stable_steps=stable_steps,
-            decay_steps=decay_steps,
-            decay_type=decay_type,
-        )
-    decay_frac = float(cfg.objective.extra.get("wsd_decay_frac", 0.2))
-    return build_lr_schedule(
-        cfg.optim,
-        total_steps,
-        steps_per_epoch=steps_per_epoch,
-        decay_frac=decay_frac,
-        decay_type=decay_type,
-    )
-
-
-def compute_dataset_fingerprint(cfg: TrainConfig, dataset: Dataset[Any]) -> dict[str, object]:
-    """Build a lightweight, deterministic fingerprint for provenance tracking."""
-    num_samples = len(dataset) if not isinstance(dataset, IterableDataset) else None
-    if cfg.data.path:
-        path = Path(cfg.data.path)
-        if path.is_file():
-            return {**file_fingerprint(path), "num_samples": num_samples}
-        if path.is_dir():
-            entries = sorted(p for p in path.rglob("*") if p.is_file())
-            digest = hashlib.sha256(str(len(entries)).encode())
-            for entry in entries[:4096]:
-                rel = entry.relative_to(path).as_posix()
-                digest.update(f"{rel}:{entry.stat().st_size}\n".encode())
-            return {
-                "dir_files": len(entries),
-                "dir_sha256": digest.hexdigest(),
-                "num_samples": num_samples,
-            }
-    return {
-        "source": cfg.data.source,
-        "split": cfg.data.split,
-        "num_samples": num_samples,
-    }
-
-
 def make_datasets(
     cfg: TrainConfig,
     tokenizer: SimpleHashTokenizer,
@@ -306,14 +263,25 @@ def make_datasets(
     return train_ds, None
 
 
-def call_regularizer(reg_fn: nn.Module, emb: torch.Tensor) -> tuple[torch.Tensor, dict[str, float]]:
-    """Invoke a regularizer returning either a scalar Tensor or `(loss, stats_dict)`."""
-    out = reg_fn(emb)
-    if isinstance(out, tuple):
-        loss, raw_stats = out
-        stats = {k: float(v.detach().item()) for k, v in raw_stats.items()}
-        return loss, stats
-    return out, {}
+@torch.no_grad()
+def _update_ema(
+    ema: EMAEncoder,
+    online: nn.Module,
+    momentum: float,
+    strategy: str,
+) -> None:
+    """Update the EMA target from `online`, gathering FSDP2 shards when needed."""
+    if strategy == "fsdp2":
+        state = full_state_dict(online)
+        for name, tgt_p in ema.target.named_parameters():
+            if name in state:
+                src = state[name].to(device=tgt_p.device, dtype=tgt_p.dtype)
+                tgt_p.lerp_(src, 1.0 - momentum)
+        for name, tgt_b in ema.target.named_buffers():
+            if name in state:
+                tgt_b.copy_(state[name].to(device=tgt_b.device, dtype=tgt_b.dtype))
+    else:
+        ema.update(unwrap_model(online), momentum=momentum)
 
 
 @torch.no_grad()
@@ -352,6 +320,7 @@ def multimodal_forward_loss(
     amp_dtype: torch.dtype,
     use_amp: bool,
     reg_weight: float,
+    gather_reg: bool = False,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -409,6 +378,8 @@ def multimodal_forward_loss(
 
             # Regularize both vision and text latent distributions independently across batch B.
             joint_emb = torch.stack([z_vis, z_txt], dim=1)  # (B, 2, D)
+            if gather_reg:
+                joint_emb = all_gather_with_grad(joint_emb)
             reg_loss, extra_stats = call_regularizer(objective, joint_emb)
             loss = pred_loss + reg_weight * reg_loss
         vis_align = pred_txt.detach().float()
@@ -422,7 +393,7 @@ def multimodal_forward_loss(
 def validate(
     cfg: TrainConfig,
     val_loader: DataLoader[Any],
-    model: MultimodalJEPA,
+    model: nn.Module,
     ema: EMAEncoder | None,
     objective: nn.Module,
     device: torch.device,
@@ -512,298 +483,380 @@ def main(argv: Sequence[str] | None = None) -> None:
     if cfg.encoder.modules:
         import_encoder_modules(cfg.encoder.modules)
 
-    torch.manual_seed(cfg.system.seed)
-    enable_fast_math()
-    device = pick_device(cfg.system.device)
-    use_amp, amp_dtype, use_scaler = resolve_amp(cfg.system.amp, device)
+    rank, world_size, local_rank = init_distributed()
+    distributed = world_size > 1
+    is_main = rank == 0
+    dist_strategy = str(cfg.encoder.extra.get("dist_strategy", "ddp"))
 
-    p_extra = cfg.predictor.extra
-    tokenizer = SimpleHashTokenizer(
-        vocab_size=int(p_extra["text_vocab_size"]),
-        max_length=int(p_extra["text_max_seq_len"]),
-        pad_token_id=int(p_extra["text_pad_token_id"]),
-    )
-    tokenizer_meta = {
-        "type": "simple_hash",
-        "vocab_size": tokenizer.vocab_size,
-        "max_length": tokenizer.max_length,
-        "pad_token_id": tokenizer.pad_token_id,
-    }
-
-    train_ds, val_ds = make_datasets(cfg, tokenizer)
-    is_iterable = isinstance(train_ds, IterableDataset)
-    shuffle_rng = torch.Generator()
-    pin_memory = device.type == "cuda"
-    if is_iterable:
-        train_loader: DataLoader[Any] = DataLoader(
-            train_ds,
-            batch_size=cfg.data.batch_size,
-            drop_last=True,
-            num_workers=cfg.data.num_workers,
-            pin_memory=pin_memory,
+    try:
+        torch.manual_seed(cfg.system.seed)
+        enable_fast_math()
+        device = (
+            torch.device(f"cuda:{local_rank}")
+            if distributed and torch.cuda.is_available()
+            else pick_device(cfg.system.device)
         )
-        steps_per_epoch = int(cfg.objective.extra.get("steps_per_epoch", 1000))
-    else:
-        train_loader = DataLoader(
-            train_ds,
-            batch_size=cfg.data.batch_size,
-            sampler=RandomSampler(train_ds, generator=shuffle_rng),
-            drop_last=True,
-            num_workers=cfg.data.num_workers,
-            pin_memory=pin_memory,
-            generator=torch.Generator(),
+        use_amp, amp_dtype, use_scaler = resolve_amp(cfg.system.amp, device)
+
+        p_extra = cfg.predictor.extra
+        tokenizer = SimpleHashTokenizer(
+            vocab_size=int(p_extra["text_vocab_size"]),
+            max_length=int(p_extra["text_max_seq_len"]),
+            pad_token_id=int(p_extra["text_pad_token_id"]),
         )
-        steps_per_epoch = len(train_loader)
-        if steps_per_epoch == 0:
-            raise SystemExit(
-                f"data.batch_size={cfg.data.batch_size} is larger than the training dataset "
-                f"({len(train_ds)} samples)."
+        tokenizer_meta = {
+            "type": "simple_hash",
+            "vocab_size": tokenizer.vocab_size,
+            "max_length": tokenizer.max_length,
+            "pad_token_id": tokenizer.pad_token_id,
+        }
+
+        train_ds, val_ds = make_datasets(cfg, tokenizer)
+        is_iterable = isinstance(train_ds, IterableDataset)
+        shuffle_rng = torch.Generator()
+        train_sampler: DistributedSampler[Any] | None = None
+        pin_memory = device.type == "cuda"
+        if is_iterable:
+            train_loader: DataLoader[Any] = DataLoader(
+                train_ds,
+                batch_size=cfg.data.batch_size,
+                drop_last=True,
+                num_workers=cfg.data.num_workers,
+                pin_memory=pin_memory,
             )
-
-    val_loader: DataLoader[Any] | None = None
-    if val_ds is not None:
-        val_loader = DataLoader(
-            val_ds,
-            batch_size=min(cfg.data.batch_size, len(val_ds)),
-            shuffle=False,
-            drop_last=False,
-            num_workers=cfg.data.num_workers,
-            pin_memory=pin_memory,
-        )
-
-    model = build_multimodal_model(cfg).to(device)
-    objective = build_objective(cfg.objective, online_encoder=model).to(device)
-    ema: EMAEncoder | None = objective if isinstance(objective, EMAEncoder) else None
-
-    optimizer = build_optimizer(model, cfg.optim, device=device)
-    trainable_params = [p for group in optimizer.param_groups for p in group["params"]]
-    scaler = torch.amp.GradScaler("cuda") if use_scaler else None
-    total_steps = cfg.epochs * steps_per_epoch
-
-    start_epoch = 1
-    global_step = 0
-    wsd_cooldown_start_step: int | None = None
-    is_wsd_cooldown = bool(cfg.objective.extra.get("wsd_cooldown", False))
-    if cfg.resume is not None:
-        ckpt = torch.load(cfg.resume, map_location=device)
-        if ckpt.get("format") != CHECKPOINT_FORMAT:
-            raise SystemExit(
-                f"--resume checkpoint format mismatch ({ckpt.get('format')!r} vs "
-                f"{CHECKPOINT_FORMAT!r})."
-            )
-        ignore_keys = (
-            RESUME_FREE_KEYS | WSD_COOLDOWN_FREE_KEYS if is_wsd_cooldown else RESUME_FREE_KEYS
-        )
-        mismatches = config_mismatches(ckpt["config"], cfg, ignore=ignore_keys)
-        if mismatches:
-            details = ", ".join(f"{k}: {old!r} -> {new!r}" for k, (old, new) in mismatches.items())
-            raise SystemExit(
-                f"--resume config mismatch ({details}); start a new run to change settings."
-            )
-        if is_wsd_cooldown and int(ckpt["epoch"]) >= cfg.epochs:
-            raise SystemExit(
-                f"WSD cooldown requires epochs ({cfg.epochs}) > checkpoint epoch "
-                f"({ckpt['epoch']})."
-            )
-        model.load_state_dict(ckpt["model"])
-        if ema is not None and "target" in ckpt:
-            ema.target.load_state_dict(ckpt["target"])
-        optimizer.load_state_dict(ckpt["optimizer"])
-        if scaler is not None and "scaler" in ckpt:
-            scaler.load_state_dict(ckpt["scaler"])
-        start_epoch = int(ckpt["epoch"]) + 1
-        global_step = int(ckpt["global_step"])
-        if is_wsd_cooldown:
-            wsd_cooldown_start_step = int(ckpt.get("wsd_cooldown_start_step", global_step))
-
-    lr_schedule = make_lr_schedule(
-        cfg,
-        total_steps,
-        steps_per_epoch,
-        cooldown_start_step=wsd_cooldown_start_step,
-    )
-
-    save_dir = Path(cfg.save_dir) if cfg.save_dir else None
-    if save_dir is not None:
-        save_dir.mkdir(parents=True, exist_ok=True)
-        prepare_save_dir(save_dir, cfg.resume, global_step)
-        save_config(cfg, save_dir / "config.json")
-
-    if bool(cfg.encoder.extra.get("grad_checkpointing", False)):
-        every_n = int(cfg.encoder.extra.get("grad_checkpointing_every_n", 1))
-        apply_activation_checkpointing(model, every_n=every_n, use_reentrant=False)
-
-    # Compile AFTER loading resume state so checkpoints never store `_orig_mod.` keys.
-    compile_mode = "default" if cfg.system.compile else "none"
-    model_run = maybe_compile(model, compile_mode)
-
-    provenance: dict[str, object] = {
-        **run_metadata(device),
-        "data_source": cfg.data.source,
-        "data_path": cfg.data.path,
-        "dataset_fingerprint": compute_dataset_fingerprint(cfg, train_ds),
-    }
-    bidirectional = bool(p_extra["bidirectional"])
-
-    for epoch in range(start_epoch, cfg.epochs + 1):
-        seed_epoch(cfg.system.seed, epoch, shuffle_rng)
-        model.train()
-
-        step_in_epoch = 0
-        t_window = time.perf_counter()
-        samples_window = 0
-
-        for batch in train_loader:
-            if is_iterable and step_in_epoch >= steps_per_epoch:
-                break
-            images, input_ids, attention_mask, _ = batch
-            px = gpu_normalize_pixels(
-                images.to(device, non_blocking=pin_memory),
-                img_size=cfg.encoder.img_size,
-            )
-            input_ids = input_ids.to(device, non_blocking=pin_memory)
-            attention_mask = attention_mask.to(device, non_blocking=pin_memory)
-
-            lr = lr_schedule(global_step)
-            wd = compute_wd(global_step, total_steps, cfg.optim)
-            apply_lr_wd(optimizer, lr, wd)
-
-            loss, pred_loss, reg_loss, cos_sim, vis_align, txt_align, extra_stats = (
-                multimodal_forward_loss(
-                    pixels=px,
-                    input_ids=input_ids,
-                    attention_mask=attention_mask,
-                    model_run=model_run,
-                    ema=ema,
-                    objective=objective,
-                    bidirectional=bidirectional,
-                    device=device,
-                    amp_dtype=amp_dtype,
-                    use_amp=use_amp,
-                    reg_weight=cfg.objective.weight,
+            steps_per_epoch = int(cfg.objective.extra.get("steps_per_epoch", 1000))
+        else:
+            if distributed:
+                train_sampler = DistributedSampler(
+                    train_ds,
+                    num_replicas=world_size,
+                    rank=rank,
+                    shuffle=True,
+                    drop_last=True,
+                    seed=cfg.system.seed,
                 )
-            )
-
-            optimizer.zero_grad(set_to_none=True)
-            if scaler is not None and scaler.is_enabled():
-                scaler.scale(loss).backward()
-                scaler.unscale_(optimizer)
-                max_norm = cfg.optim.grad_clip if cfg.optim.grad_clip > 0 else float("inf")
-                grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable_params, max_norm).item())
-                scaler.step(optimizer)
-                scaler.update()
+                sampler: Any = train_sampler
             else:
-                loss.backward()
-                max_norm = cfg.optim.grad_clip if cfg.optim.grad_clip > 0 else float("inf")
-                grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable_params, max_norm).item())
-                optimizer.step()
-
-            momentum: float | None = None
-            if ema is not None:
-                momentum = linear_ema_momentum(
-                    global_step,
-                    total_steps,
-                    start=cfg.objective.ema_start,
-                    end=cfg.objective.ema_end,
-                )
-                ema.update(model, momentum=momentum)
-
-            global_step += 1
-            step_in_epoch += 1
-            samples_window += px.size(0)
-
-            should_log = (
-                (cfg.log_every > 0 and global_step % cfg.log_every == 0)
-                or step_in_epoch == steps_per_epoch
+                sampler = RandomSampler(train_ds, generator=shuffle_rng)
+            train_loader = DataLoader(
+                train_ds,
+                batch_size=cfg.data.batch_size,
+                sampler=sampler,
+                drop_last=True,
+                num_workers=cfg.data.num_workers,
+                pin_memory=pin_memory,
+                generator=torch.Generator(),
             )
-            if should_log:
-                synchronize(device)
-                elapsed = max(time.perf_counter() - t_window, 1e-6)
-                pairs_per_s = samples_window / elapsed
-                diag = latent_diagnostics(vis_align)
-                batch_i2t_r1, batch_t2i_r1 = compute_retrieval_r1(vis_align, txt_align)
-                record: dict[str, object] = {
-                    "epoch": epoch,
-                    "step": global_step,
-                    "loss": float(loss.item()),
-                    "pred_loss": float(pred_loss.item()),
-                    "reg_loss": float(reg_loss.item()),
-                    "cos_sim": float(cos_sim.item()),
-                    "grad_norm": grad_norm,
-                    "eff_rank": float(diag["eff_rank"].item()),
-                    "emb_std": float(diag["emb_std"].item()),
-                    "emb_min_std": float(diag["emb_min_std"].item()),
-                    "i2t_r1": batch_i2t_r1,
-                    "t2i_r1": batch_t2i_r1,
-                    "lr": lr,
-                    "wd": wd,
-                    "pairs_per_s": round(pairs_per_s, 1),
-                    **extra_stats,
-                }
-                if momentum is not None:
-                    record["momentum"] = momentum
-                extra_msg = (
-                    f"momentum={momentum:.5f}"
-                    if momentum is not None
-                    else f"reg={record['reg_loss']:.4f}"
+            steps_per_epoch = len(train_loader)
+            if steps_per_epoch == 0:
+                raise SystemExit(
+                    f"data.batch_size={cfg.data.batch_size} is larger than the training dataset "
+                    f"({len(train_ds)} samples)."
                 )
-                print(
-                    f"epoch {epoch:02d}/{cfg.epochs} step {global_step:05d} | "
-                    f"loss={record['loss']:.4f} pred={record['pred_loss']:.4f} {extra_msg} "
-                    f"cos={record['cos_sim']:.3f} i2t@1={batch_i2t_r1:.1f}% "
-                    f"t2i@1={batch_t2i_r1:.1f}% grad={grad_norm:.2f} "
-                    f"eff_rank={record['eff_rank']:.2f} lr={lr:.2e} {pairs_per_s:.1f} pairs/s"
-                )
-                if save_dir is not None:
-                    append_jsonl(save_dir / "metrics.jsonl", record)
-                t_window = time.perf_counter()
-                samples_window = 0
 
-        if val_loader is not None and cfg.eval_every > 0 and epoch % cfg.eval_every == 0:
-            val_metrics = validate(
-                cfg=cfg,
-                val_loader=val_loader,
-                model=model,
-                ema=ema,
-                objective=objective,
-                device=device,
-                amp_dtype=amp_dtype,
-                use_amp=use_amp,
+        val_loader: DataLoader[Any] | None = None
+        if val_ds is not None:
+            val_loader = DataLoader(
+                val_ds,
+                batch_size=min(cfg.data.batch_size, len(val_ds)),
+                shuffle=False,
+                drop_last=False,
+                num_workers=cfg.data.num_workers,
+                pin_memory=pin_memory,
             )
-            if val_metrics:
-                print(
-                    f"epoch {epoch:02d}/{cfg.epochs} val | "
-                    f"val_loss={val_metrics['val_loss']:.4f} "
-                    f"val_cos={val_metrics['val_cos_sim']:.3f} "
-                    f"val_i2t_r1={val_metrics['val_i2t_r1']:.1f}% "
-                    f"val_t2i_r1={val_metrics['val_t2i_r1']:.1f}% "
-                    f"val_eff_rank={val_metrics['val_eff_rank']:.2f}"
+
+        raw_model: nn.Module = build_multimodal_model(cfg).to(device)
+        objective = build_objective(cfg.objective, online_encoder=raw_model).to(device)
+        ema: EMAEncoder | None = objective if isinstance(objective, EMAEncoder) else None
+        bidirectional = bool(p_extra["bidirectional"])
+        total_steps = cfg.epochs * steps_per_epoch
+
+        start_epoch = 1
+        global_step = 0
+        wsd_cooldown_start_step: int | None = None
+        is_wsd_cooldown = bool(cfg.objective.extra.get("wsd_cooldown", False))
+        resume_ckpt: dict[str, Any] | None = None
+        if cfg.resume is not None:
+            ckpt = torch.load(cfg.resume, map_location=device)
+            if ckpt.get("format") != CHECKPOINT_FORMAT:
+                raise SystemExit(
+                    f"--resume checkpoint format mismatch ({ckpt.get('format')!r} vs "
+                    f"{CHECKPOINT_FORMAT!r})."
                 )
-                if save_dir is not None:
-                    append_jsonl(
-                        save_dir / "metrics.jsonl",
-                        {"epoch": epoch, "step": global_step, **val_metrics},
+            ignore_keys = (
+                RESUME_FREE_KEYS | WSD_COOLDOWN_FREE_KEYS if is_wsd_cooldown else RESUME_FREE_KEYS
+            )
+            mismatches = config_mismatches(ckpt["config"], cfg, ignore=ignore_keys)
+            if mismatches:
+                details = ", ".join(
+                    f"{k}: {old!r} -> {new!r}" for k, (old, new) in mismatches.items()
+                )
+                raise SystemExit(
+                    f"--resume config mismatch ({details}); start a new run to change settings."
+                )
+            if is_wsd_cooldown and int(ckpt["epoch"]) >= cfg.epochs:
+                raise SystemExit(
+                    f"WSD cooldown requires epochs ({cfg.epochs}) > checkpoint epoch "
+                    f"({ckpt['epoch']})."
+                )
+            raw_model.load_state_dict(ckpt["model"])
+            if ema is not None and "target" in ckpt:
+                ema.target.load_state_dict(ckpt["target"])
+            start_epoch = int(ckpt["epoch"]) + 1
+            global_step = int(ckpt["global_step"])
+            if is_wsd_cooldown:
+                wsd_cooldown_start_step = int(ckpt.get("wsd_cooldown_start_step", global_step))
+            resume_ckpt = ckpt
+
+        grad_ckpt = bool(cfg.encoder.extra.get("grad_checkpointing", False))
+        every_n = int(cfg.encoder.extra.get("grad_checkpointing_every_n", 1))
+        if grad_ckpt and every_n != 1:
+            apply_activation_checkpointing(raw_model, every_n=every_n, use_reentrant=False)
+        mp_dtype = amp_dtype if (use_amp and dist_strategy == "fsdp2") else None
+        model = wrap_distributed(
+            raw_model,
+            device=device,
+            distributed=distributed,
+            strategy=dist_strategy,
+            mp_dtype=mp_dtype,
+            grad_checkpointing=grad_ckpt and every_n == 1,
+            find_unused_parameters=(not bidirectional or ema is not None),
+        )
+
+        optimizer = build_optimizer(model, cfg.optim, device=device)
+        trainable_params = [p for group in optimizer.param_groups for p in group["params"]]
+        scaler = torch.amp.GradScaler("cuda") if use_scaler else None
+        if resume_ckpt is not None:
+            optimizer.load_state_dict(resume_ckpt["optimizer"])
+            if scaler is not None and "scaler" in resume_ckpt:
+                scaler.load_state_dict(resume_ckpt["scaler"])
+
+        lr_schedule = make_lr_schedule(
+            cfg.optim,
+            total_steps,
+            steps_per_epoch,
+            cooldown_start_step=wsd_cooldown_start_step,
+            decay_frac=float(cfg.objective.extra.get("wsd_decay_frac", 0.2)),
+            decay_type=str(cfg.objective.extra.get("wsd_decay_type", "cosine")),
+        )
+
+        save_dir = Path(cfg.save_dir) if cfg.save_dir else None
+        if save_dir is not None and is_main:
+            save_dir.mkdir(parents=True, exist_ok=True)
+            prepare_save_dir(save_dir, cfg.resume, global_step)
+            save_config(cfg, save_dir / "config.json")
+
+        # Compile AFTER loading resume state and wrapping so checkpoints never store `_orig_mod.`.
+        compile_mode = "default" if cfg.system.compile else "none"
+        model_run = maybe_compile(model, compile_mode)
+
+        num_samples = len(train_ds) if not is_iterable else None
+        provenance: dict[str, object] = {
+            **run_metadata(device),
+            "data_source": cfg.data.source,
+            "data_path": cfg.data.path,
+            "dataset_fingerprint": dataset_fingerprint(
+                cfg.data.path,
+                source=cfg.data.source,
+                split=cfg.data.split,
+                num_samples=num_samples,
+            ),
+            "world_size": world_size,
+            "dist_strategy": dist_strategy if distributed else "none",
+        }
+
+        for epoch in range(start_epoch, cfg.epochs + 1):
+            seed_epoch(cfg.system.seed, epoch, shuffle_rng)
+            if train_sampler is not None:
+                train_sampler.set_epoch(epoch)
+            model.train()
+
+            step_in_epoch = 0
+            t_window = time.perf_counter()
+            samples_window = 0
+
+            for batch in train_loader:
+                if is_iterable and step_in_epoch >= steps_per_epoch:
+                    break
+                images, input_ids, attention_mask, _ = batch
+                px = gpu_normalize_pixels(
+                    images.to(device, non_blocking=pin_memory),
+                    img_size=cfg.encoder.img_size,
+                )
+                input_ids = input_ids.to(device, non_blocking=pin_memory)
+                attention_mask = attention_mask.to(device, non_blocking=pin_memory)
+
+                lr = lr_schedule(global_step)
+                wd = compute_wd(global_step, total_steps, cfg.optim)
+                apply_lr_wd(optimizer, lr, wd)
+
+                loss, pred_loss, reg_loss, cos_sim, vis_align, txt_align, extra_stats = (
+                    multimodal_forward_loss(
+                        pixels=px,
+                        input_ids=input_ids,
+                        attention_mask=attention_mask,
+                        model_run=model_run,
+                        ema=ema,
+                        objective=objective,
+                        bidirectional=bidirectional,
+                        device=device,
+                        amp_dtype=amp_dtype,
+                        use_amp=use_amp,
+                        reg_weight=cfg.objective.weight,
+                        gather_reg=distributed,
                     )
+                )
+
+                optimizer.zero_grad(set_to_none=True)
+                if scaler is not None and scaler.is_enabled():
+                    scaler.scale(loss).backward()
+                    scaler.unscale_(optimizer)
+                    max_norm = cfg.optim.grad_clip if cfg.optim.grad_clip > 0 else float("inf")
+                    gn = torch.nn.utils.clip_grad_norm_(trainable_params, max_norm)
+                    grad_norm = float(
+                        (gn.full_tensor() if hasattr(gn, "full_tensor") else gn).item()
+                    )
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    loss.backward()
+                    max_norm = cfg.optim.grad_clip if cfg.optim.grad_clip > 0 else float("inf")
+                    gn = torch.nn.utils.clip_grad_norm_(trainable_params, max_norm)
+                    grad_norm = float(
+                        (gn.full_tensor() if hasattr(gn, "full_tensor") else gn).item()
+                    )
+                    optimizer.step()
+
+                momentum: float | None = None
+                if ema is not None:
+                    momentum = linear_ema_momentum(
+                        global_step,
+                        total_steps,
+                        start=cfg.objective.ema_start,
+                        end=cfg.objective.ema_end,
+                    )
+                    _update_ema(ema, model, momentum, dist_strategy if distributed else "none")
+
+                global_step += 1
+                step_in_epoch += 1
+                samples_window += px.size(0) * world_size
+
+                should_log = (
+                    (cfg.log_every > 0 and global_step % cfg.log_every == 0)
+                    or step_in_epoch == steps_per_epoch
+                )
+                if should_log and is_main:
+                    synchronize(device)
+                    elapsed = max(time.perf_counter() - t_window, 1e-6)
+                    pairs_per_s = samples_window / elapsed
+                    diag = latent_diagnostics(vis_align)
+                    batch_i2t_r1, batch_t2i_r1 = compute_retrieval_r1(vis_align, txt_align)
+                    record: dict[str, object] = {
+                        "epoch": epoch,
+                        "step": global_step,
+                        "loss": float(loss.item()),
+                        "pred_loss": float(pred_loss.item()),
+                        "reg_loss": float(reg_loss.item()),
+                        "cos_sim": float(cos_sim.item()),
+                        "grad_norm": grad_norm,
+                        "eff_rank": float(diag["eff_rank"].item()),
+                        "emb_std": float(diag["emb_std"].item()),
+                        "emb_min_std": float(diag["emb_min_std"].item()),
+                        "i2t_r1": batch_i2t_r1,
+                        "t2i_r1": batch_t2i_r1,
+                        "lr": lr,
+                        "wd": wd,
+                        "pairs_per_s": round(pairs_per_s, 1),
+                        **extra_stats,
+                    }
+                    if momentum is not None:
+                        record["momentum"] = momentum
+                    extra_msg = (
+                        f"momentum={momentum:.5f}"
+                        if momentum is not None
+                        else f"reg={record['reg_loss']:.4f}"
+                    )
+                    print(
+                        f"epoch {epoch:02d}/{cfg.epochs} step {global_step:05d} | "
+                        f"loss={record['loss']:.4f} pred={record['pred_loss']:.4f} {extra_msg} "
+                        f"cos={record['cos_sim']:.3f} i2t@1={batch_i2t_r1:.1f}% "
+                        f"t2i@1={batch_t2i_r1:.1f}% grad={grad_norm:.2f} "
+                        f"eff_rank={record['eff_rank']:.2f} lr={lr:.2e} {pairs_per_s:.1f} pairs/s"
+                    )
+                    if save_dir is not None:
+                        append_jsonl(save_dir / "metrics.jsonl", record)
+                    t_window = time.perf_counter()
+                    samples_window = 0
+
+            if val_loader is not None and cfg.eval_every > 0 and epoch % cfg.eval_every == 0:
+                if is_main or (distributed and dist_strategy == "fsdp2"):
+                    val_metrics = validate(
+                        cfg=cfg,
+                        val_loader=val_loader,
+                        model=model,
+                        ema=ema,
+                        objective=objective,
+                        device=device,
+                        amp_dtype=amp_dtype,
+                        use_amp=use_amp,
+                    )
+                    if val_metrics and is_main:
+                        print(
+                            f"epoch {epoch:02d}/{cfg.epochs} val | "
+                            f"val_loss={val_metrics['val_loss']:.4f} "
+                            f"val_cos={val_metrics['val_cos_sim']:.3f} "
+                            f"val_i2t_r1={val_metrics['val_i2t_r1']:.1f}% "
+                            f"val_t2i_r1={val_metrics['val_t2i_r1']:.1f}% "
+                            f"val_eff_rank={val_metrics['val_eff_rank']:.2f}"
+                        )
+                        if save_dir is not None:
+                            append_jsonl(
+                                save_dir / "metrics.jsonl",
+                                {"epoch": epoch, "step": global_step, **val_metrics},
+                            )
+
+            if save_dir is not None:
+                model_state = full_state_dict(model)
+                if is_main:
+                    payload: dict[str, object] = {
+                        "format": CHECKPOINT_FORMAT,
+                        "config": to_dict(cfg),
+                        "model": model_state,
+                        "tokenizer": tokenizer_meta,
+                        "optimizer": optimizer.state_dict(),
+                        "epoch": epoch,
+                        "global_step": global_step,
+                        "provenance": provenance,
+                    }
+                    if ema is not None:
+                        payload["target"] = ema.target.state_dict()
+                    if scaler is not None and scaler.is_enabled():
+                        payload["scaler"] = scaler.state_dict()
+                    if wsd_cooldown_start_step is not None:
+                        payload["wsd_cooldown_start_step"] = wsd_cooldown_start_step
+                    torch.save(payload, save_dir / f"epoch_{epoch:02d}.pt")
+                    prune_checkpoints(save_dir, keep_last=cfg.keep_last)
 
         if save_dir is not None:
-            payload: dict[str, object] = {
-                "format": CHECKPOINT_FORMAT,
-                "config": to_dict(cfg),
-                "model": model.state_dict(),
-                "tokenizer": tokenizer_meta,
-                "optimizer": optimizer.state_dict(),
-                "epoch": epoch,
-                "global_step": global_step,
-                "provenance": provenance,
-            }
-            if ema is not None:
-                payload["target"] = ema.target.state_dict()
-            if scaler is not None and scaler.is_enabled():
-                payload["scaler"] = scaler.state_dict()
-            if wsd_cooldown_start_step is not None:
-                payload["wsd_cooldown_start_step"] = wsd_cooldown_start_step
-            torch.save(payload, save_dir / f"epoch_{epoch:02d}.pt")
-            prune_epoch_checkpoints(save_dir, cfg.keep_last)
+            export_vision = (
+                ema.target.vision_encoder
+                if ema is not None
+                else unwrap_model(model).vision_encoder
+            )
+            export_pretrained_bundle(
+                export_vision,
+                save_dir,
+                cfg.encoder,
+                kind="encoder",
+                metadata={
+                    "recipe": "pretrain_multimodal",
+                    "objective": cfg.objective.name,
+                    "epochs": cfg.epochs,
+                },
+                rank=rank,
+            )
+    finally:
+        cleanup_distributed()
 
 
 if __name__ == "__main__":
