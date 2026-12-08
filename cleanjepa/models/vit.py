@@ -99,6 +99,33 @@ def pool_patch_tokens(tokens: torch.Tensor, pool: int) -> torch.Tensor:
     return F.avg_pool2d(grid, kernel_size=pool, stride=pool).flatten(2).transpose(1, 2)
 
 
+def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """Apply precomputed rotary `(cos, sin)` tables to the leading channels of `x`.
+
+    Rotates adjacent pairs `(2i, 2i + 1)` across `x[..., :rot_dim]` via
+    `(x_2i, x_{2i+1}) -> (x_2i * cos_2i - x_{2i+1} * sin_2i, x_{2i+1} * cos_{2i+1} + x_2i * sin_{2i+1})`,
+    leaving any trailing unrotated channels `x[..., rot_dim:]` unchanged.
+
+    Args:
+        x: `(B, heads, L, head_dim)` queries or keys.
+        cos: `(..., L, rot_dim)` cosine table (`rot_dim` even, `rot_dim <= head_dim`).
+        sin: `(..., L, rot_dim)` sine table, same shape as `cos`.
+
+    Returns:
+        `(B, heads, L, head_dim)` tensor with the same dtype as `x`.
+    """
+    rot_dim = cos.size(-1)
+    cos_t = cos.to(dtype=x.dtype)
+    sin_t = sin.to(dtype=x.dtype)
+    x_rot = x[..., :rot_dim]
+    x1, x2 = x_rot.unflatten(-1, (-1, 2)).unbind(-1)
+    y = torch.stack((-x2, x1), dim=-1).flatten(-2)
+    out = x_rot * cos_t + y * sin_t
+    if rot_dim < x.size(-1):
+        return torch.cat([out, x[..., rot_dim:]], dim=-1)
+    return out
+
+
 class TransformerBlock(nn.Module):
     """Pre-norm Transformer encoder block with multi-head self-attention and GELU MLP.
 
@@ -143,12 +170,17 @@ class TransformerBlock(nn.Module):
         self,
         x: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
+        rope: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Apply one Transformer block: `(B, N, D) -> (B, N, D)`."""
         B, N, D = x.shape
         h = self.norm1(x)
         qkv = self.qkv(h).reshape(B, N, 3, self.heads, self.dim_head).permute(2, 0, 3, 1, 4)
         q, k, v = qkv.unbind(0)
+        if rope is not None:
+            cos, sin = rope
+            q = apply_rope(q, cos, sin)
+            k = apply_rope(k, cos, sin)
         drop = self.drop if self.training else 0.0
         attn = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=drop)
         x = x + self.proj(attn.transpose(1, 2).reshape(B, N, D))

@@ -129,8 +129,9 @@ loss = sum(
 loss.backward()
 opt.step()
 
-# Load exported CleanJepa bundles or official Meta I-JEPA / V-JEPA checkpoints:
-# from cleanjepa import from_pretrained, load_official_ijepa_encoder, load_official_vjepa_encoder
+# Load exported CleanJepa bundles or official Meta I-JEPA / V-JEPA / V-JEPA 2 weights:
+# from cleanjepa import from_pretrained
+# enc = from_pretrained("vjepa2-vitl16")  # or "ijepa-vith14-in1k", "vjepa-vitl16"
 ```
 
 ## Layout

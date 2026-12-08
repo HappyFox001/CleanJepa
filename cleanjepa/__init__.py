@@ -86,9 +86,11 @@ from cleanjepa.evaluation import (
 # Hub & pretrained weights
 from cleanjepa.hub import (
     HUB_FORMAT,
+    PRETRAINED_MODELS,
     convert_official_ijepa_state_dict,
     convert_official_vjepa_state_dict,
     from_pretrained,
+    list_pretrained_models,
     load_official_ijepa_encoder,
     load_official_vjepa_encoder,
     save_pretrained,
@@ -274,9 +276,11 @@ __all__ = [
     "rollout_mse",
     # Hub & pretrained weights
     "HUB_FORMAT",
+    "PRETRAINED_MODELS",
     "convert_official_ijepa_state_dict",
     "convert_official_vjepa_state_dict",
     "from_pretrained",
+    "list_pretrained_models",
     "load_official_ijepa_encoder",
     "load_official_vjepa_encoder",
     "save_pretrained",

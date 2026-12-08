@@ -1106,3 +1106,96 @@ def test_masked_predictor_per_block_isolation_and_zero_cross_block_gradient():
         pred(ctx, ctx_idx, [])
     with pytest.raises(ValueError, match="num_target_blocks"):
         pred(ctx, ctx_idx, blk_a, num_target_blocks=2)
+
+
+def test_rope_3d_analytical_and_video_vit_variable_shape():
+    from cleanjepa.configs import EncoderConfig
+    from cleanjepa.models.video_vit import rope_cos_sin_3d
+    from cleanjepa.models.vit import apply_rope
+    from cleanjepa.systems import apply_activation_checkpointing
+
+    # Known-answer 3D RoPE check: head_dim=14 -> axis_dim=4 per axis (t, h, w), 2 trailing unrotated.
+    # For theta=10000.0 and axis_dim=4, omega = [1.0, 0.01], tiled with repeat(..., 2) per axis.
+    cos, sin = rope_cos_sin_3d(head_dim=14, grid_size=(2, 2, 3), theta=10000.0)
+    assert cos.shape == (1, 1, 12, 12) and sin.shape == (1, 1, 12, 12)
+
+    torch.manual_seed(0)
+    q = torch.randn(2, 3, 12, 14)
+    rot = apply_rope(q, cos, sin)
+    assert rot.shape == q.shape
+    # Position (0, 0, 0) (token 0) is the exact identity across all channels.
+    assert torch.allclose(rot[:, :, 0], q[:, :, 0], atol=1e-6)
+    # Trailing unrotated channels [12:14] are untouched everywhere.
+    assert torch.equal(rot[..., 12:], q[..., 12:])
+
+    # Analytical hand-computed check for token (t=1, h=1, w=2) -> flat id = 1*6 + 1*3 + 2 = 11.
+    tok_q = q[0, 0, 11]
+    expected = tok_q.clone()
+    for axis_idx, coord in enumerate((1.0, 1.0, 2.0)):
+        base = axis_idx * 4
+        c0, c1 = math.cos(coord * 1.0), math.cos(coord * 0.01)
+        s0, s1 = math.sin(coord * 1.0), math.sin(coord * 0.01)
+        x0, x1, x2, x3 = (tok_q[base + k].item() for k in range(4))
+        expected[base + 0] = x0 * c0 - x1 * s0
+        expected[base + 1] = x1 * c1 + x0 * s1
+        expected[base + 2] = x2 * c0 - x3 * s0
+        expected[base + 3] = x3 * c1 + x2 * s1
+    assert torch.allclose(rot[0, 0, 11], expected, atol=1e-6)
+
+    # Masked RoPE tables match indexing the full (cos, sin) table directly.
+    mask_idx = torch.tensor([[0, 5, 11], [2, 6, 9]])
+    cos_m, sin_m = rope_cos_sin_3d(head_dim=14, grid_size=(2, 2, 3), mask_indices=mask_idx)
+    assert cos_m.shape == (2, 1, 3, 12)
+    for b in range(2):
+        assert torch.allclose(cos_m[b, 0], cos[0, 0, mask_idx[b]], atol=1e-6)
+        assert torch.allclose(sin_m[b, 0], sin[0, 0, mask_idx[b]], atol=1e-6)
+
+    # VideoViTEncoder with pos_embed_type="rope" has pos_embed=None and handles variable (T, H, W).
+    enc = VideoViTEncoder(
+        num_frames=4,
+        img_size=16,
+        patch_size=8,
+        tubelet_size=2,
+        embed_dim=48,
+        depth=2,
+        heads=4,
+        pos_embed_type="rope",
+        norm_eps=1e-6,
+    )
+    assert enc.pos_embed is None
+    assert "pos_embed" not in enc.state_dict()
+    assert enc(torch.randn(2, 3, 4, 16, 16)).shape == (2, 2 * 2 * 2, 48)
+    assert enc(torch.randn(1, 3, 2, 16, 16)).shape == (1, 1 * 2 * 2, 48)
+    assert enc(torch.randn(1, 3, 6, 24, 16)).shape == (1, 3 * 3 * 2, 48)
+    assert enc(torch.randn(2, 3, 4, 16, 16), mask_indices=torch.tensor([[0, 3, 7], [1, 4, 6]])).shape == (2, 3, 48)
+
+    # Works cleanly under selective activation checkpointing (train forward + backward).
+    apply_activation_checkpointing(enc)
+    enc.train()
+    vid = torch.randn(2, 3, 4, 16, 16, requires_grad=True)
+    enc(vid).sum().backward()
+    assert vid.grad is not None and enc.tubelet_embed.weight.grad is not None
+
+    # Registry forwards pos_embed_type="rope" and rope_theta.
+    built = build_encoder(
+        EncoderConfig(
+            name="video_vit",
+            num_frames=4,
+            tubelet_size=2,
+            img_size=16,
+            patch_size=8,
+            embed_dim=48,
+            depth=1,
+            heads=4,
+            extra={"pos_embed_type": "rope", "rope_theta": 5000.0, "norm_eps": 1e-6},
+        )
+    )
+    assert isinstance(built, VideoViTEncoder)
+    assert built.pos_embed_type == "rope" and built.pos_embed is None
+    assert built.rope_theta == pytest.approx(5000.0)
+
+    with pytest.raises(ValueError, match="head_dim"):
+        VideoViTEncoder(
+            num_frames=4, img_size=16, patch_size=8, tubelet_size=2,
+            embed_dim=16, depth=1, heads=4, pos_embed_type="rope",
+        )

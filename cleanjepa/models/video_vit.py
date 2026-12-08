@@ -1,7 +1,10 @@
-"""Minimal 3D tubelet Vision Transformer encoder for Video-JEPA (V-JEPA).
+"""Minimal 3D tubelet Vision Transformer encoder for Video-JEPA (V-JEPA / V-JEPA 2).
 
-Paper: "Revisiting Feature Prediction for Learning Visual Representations from Video"
-(V-JEPA, Bardes et al., 2024).
+Papers:
+- "Revisiting Feature Prediction for Learning Visual Representations from Video"
+  (V-JEPA, Bardes et al., 2024).
+- "V-JEPA 2: Self-Supervised Video Models Enable Understanding, Prediction and Planning"
+  (V-JEPA 2, Assran et al., 2025).
 """
 
 from __future__ import annotations
@@ -75,12 +78,88 @@ def sincos_pos_embed_3d(
     return emb
 
 
-class VideoViTEncoder(nn.Module):
-    """Spatiotemporal ViT encoder using 3D tubelet patchification (V-JEPA style).
+def rope_cos_sin_3d(
+    head_dim: int,
+    grid_size: tuple[int, int, int],
+    *,
+    device: torch.device | None = None,
+    mask_indices: torch.Tensor | None = None,
+    theta: float = 10000.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute 3D RoPE `(cos, sin)` tables matching official Meta `facebookresearch/vjepa2`.
+
+    Splits `head_dim` into three equal even-width slices `(d_t, d_h, d_w)` of width
+    `2 * ((head_dim // 3) // 2)` along `(time, height, width)` in `(t, h, w)` token order
+    (`id = t * H * W + h * W + w`), leaving any remaining `head_dim - 3 * axis_dim` channels
+    unrotated. Angles are computed in FP32 and tiled per axis with `repeat(..., 2)` to match
+    released V-JEPA 2 weights.
 
     Args:
-        num_frames: Input video clip length T (must be divisible by tubelet_size).
-        img_size: Spatial height/width (square, divisible by patch_size).
+        head_dim: Attention head dimension `D // heads` (must be `>= 6`).
+        grid_size: `(T_p, H_p, W_p)` tubelet grid dimensions.
+        device: Target device for the tables (defaults to `mask_indices.device` when given).
+        mask_indices: Optional `(B, M)` flat token indices for visible tubelets.
+        theta: RoPE frequency base (default `10000.0`).
+
+    Returns:
+        `(cos, sin)` float32 tensors of shape `(1, 1, T_p * H_p * W_p, 3 * axis_dim)` when
+        `mask_indices is None`, or `(B, 1, M, 3 * axis_dim)` when `mask_indices` is provided.
+    """
+    if len(grid_size) != 3:
+        raise ValueError(f"3D grid_size must be a (T, H, W) triple, got {grid_size!r}")
+    t_grid, h_grid, w_grid = (int(grid_size[0]), int(grid_size[1]), int(grid_size[2]))
+    if t_grid <= 0 or h_grid <= 0 or w_grid <= 0:
+        raise ValueError(f"grid_size entries must be positive, got {(t_grid, h_grid, w_grid)}")
+    if theta <= 0.0:
+        raise ValueError(f"rope_theta must be positive, got {theta}")
+    axis_dim = 2 * ((head_dim // 3) // 2)
+    if axis_dim == 0:
+        raise ValueError(f"head_dim {head_dim} is too small for 3D RoPE (need at least 6)")
+
+    resolved_device = (
+        device
+        if device is not None
+        else (mask_indices.device if mask_indices is not None else None)
+    )
+    hw = h_grid * w_grid
+    if mask_indices is None:
+        ids = torch.arange(t_grid * hw, device=resolved_device, dtype=torch.long)  # (N,)
+        pos_t = (ids // hw).unsqueeze(0).unsqueeze(0)  # (1, 1, N)
+        pos_h = ((ids % hw) // w_grid).unsqueeze(0).unsqueeze(0)
+        pos_w = (ids % w_grid).unsqueeze(0).unsqueeze(0)
+    else:
+        if mask_indices.ndim != 2:
+            raise ValueError(
+                f"mask_indices must be 2D (B, M), got shape {tuple(mask_indices.shape)}"
+            )
+        ids = mask_indices.to(device=resolved_device, dtype=torch.long)  # (B, M)
+        pos_t = (ids // hw).unsqueeze(1)  # (B, 1, M)
+        pos_h = ((ids % hw) // w_grid).unsqueeze(1)
+        pos_w = (ids % w_grid).unsqueeze(1)
+
+    half = axis_dim // 2
+    omega = 1.0 / (
+        theta ** (torch.arange(half, device=resolved_device, dtype=torch.float32) / float(half))
+    )
+    angles = [pos.to(torch.float32).unsqueeze(-1) * omega for pos in (pos_t, pos_h, pos_w)]
+    # Official V-JEPA 2 tiles frequencies with repeat(..., 2) rather than repeat_interleave(2);
+    # keeping this tiling is required for exact compatibility with released Meta checkpoints.
+    cos = torch.cat(
+        [a.cos().repeat(1, 1, 1, 2) for a in angles], dim=-1
+    )  # (1|B, 1, L, 3 * axis_dim)
+    sin = torch.cat(
+        [a.sin().repeat(1, 1, 1, 2) for a in angles], dim=-1
+    )
+    return cos, sin
+
+
+class VideoViTEncoder(nn.Module):
+    """Spatiotemporal ViT encoder using 3D tubelet patchification (V-JEPA / V-JEPA 2 style).
+
+    Args:
+        num_frames: Nominal input video clip length T (must be divisible by tubelet_size). When
+            `pos_embed_type="rope"`, `forward` accepts arbitrary `(T, H, W)` inputs dynamically.
+        img_size: Nominal spatial height/width (square, divisible by patch_size).
         patch_size: Spatial patch size.
         tubelet_size: Temporal patch (tubelet) size.
         in_chans: Input channels (default 3).
@@ -89,10 +168,12 @@ class VideoViTEncoder(nn.Module):
         heads: Number of attention heads.
         mlp_ratio: FFN expansion ratio.
         dropout: Attention & MLP dropout.
-        pos_embed_type: `"learned"` (trainable parameter, default) or `"sincos"` (fixed 3D
-            sinusoidal non-trainable buffer matching official V-JEPA).
+        pos_embed_type: `"learned"` (trainable parameter, default), `"sincos"` (fixed 3D
+            sinusoidal non-trainable buffer matching official V-JEPA 1), or `"rope"` (3D rotary
+            position embeddings matching official V-JEPA 2 with `pos_embed=None`).
         norm_eps: Epsilon for all LayerNorm layers (`1e-5` default; `1e-6` in official V-JEPA).
         uniform_power: Passed to `sincos_pos_embed_3d` when `pos_embed_type="sincos"`.
+        rope_theta: RoPE frequency base when `pos_embed_type="rope"` (default `10000.0`).
     """
 
     def __init__(
@@ -110,6 +191,7 @@ class VideoViTEncoder(nn.Module):
         pos_embed_type: str = "learned",
         norm_eps: float = 1e-5,
         uniform_power: bool = False,
+        rope_theta: float = 10000.0,
     ):
         super().__init__()
         if num_frames % tubelet_size != 0:
@@ -118,19 +200,33 @@ class VideoViTEncoder(nn.Module):
             )
         if img_size % patch_size != 0:
             raise ValueError(f"img_size {img_size} must be divisible by patch_size {patch_size}")
-        if pos_embed_type not in ("learned", "sincos"):
+        if pos_embed_type not in ("learned", "sincos", "rope"):
             raise ValueError(
-                f"Unknown pos_embed_type={pos_embed_type!r}; expected 'learned' or 'sincos'"
+                f"Unknown pos_embed_type={pos_embed_type!r}; expected 'learned', 'sincos', or 'rope'"
             )
+        if embed_dim % heads != 0:
+            raise ValueError(f"embed_dim {embed_dim} must be divisible by heads {heads}")
+        if pos_embed_type == "rope":
+            head_dim = embed_dim // heads
+            if 2 * ((head_dim // 3) // 2) == 0:
+                raise ValueError(
+                    f"head_dim {head_dim} is too small for 3D RoPE (need at least 6)"
+                )
+            if rope_theta <= 0.0:
+                raise ValueError(f"rope_theta must be positive, got {rope_theta}")
 
         self.t_grid = num_frames // tubelet_size
         self.h_grid = img_size // patch_size
         self.w_grid = img_size // patch_size
         self.num_tokens = self.t_grid * self.h_grid * self.w_grid
         self.embed_dim = embed_dim
+        self.heads = heads
+        self.patch_size = patch_size
+        self.tubelet_size = tubelet_size
         self.pos_embed_type = pos_embed_type
         self.norm_eps = norm_eps
         self.uniform_power = uniform_power
+        self.rope_theta = float(rope_theta)
 
         self.tubelet_embed = nn.Conv3d(
             in_chans,
@@ -140,13 +236,15 @@ class VideoViTEncoder(nn.Module):
         )
         if pos_embed_type == "learned":
             self.pos_embed = nn.Parameter(torch.zeros(1, self.num_tokens, embed_dim))
-        else:
+        elif pos_embed_type == "sincos":
             pos = sincos_pos_embed_3d(
                 embed_dim,
                 (self.t_grid, self.h_grid, self.w_grid),
                 uniform_power=uniform_power,
             ).unsqueeze(0)  # (1, T * H * W, D)
             self.register_buffer("pos_embed", pos)
+        else:
+            self.pos_embed = None
 
         self.blocks = nn.ModuleList(
             [
@@ -170,13 +268,26 @@ class VideoViTEncoder(nn.Module):
             video: (B, C, T, H, W) tensor.
             mask_indices: Optional (B, M) indices of visible 3D tubelet tokens to keep.
         """
-        x = self.tubelet_embed(video).flatten(2).transpose(1, 2)  # (B, N, D)
-        x = x + self.pos_embed
+        tokens = self.tubelet_embed(video)  # (B, D, T_p, H_p, W_p)
+        _, _, t_grid, h_grid, w_grid = tokens.shape
+        x = tokens.flatten(2).transpose(1, 2)  # (B, N, D)
+        if self.pos_embed is not None:
+            x = x + self.pos_embed
 
         if mask_indices is not None:
             idx = mask_indices.unsqueeze(-1).expand(-1, -1, self.embed_dim)
             x = torch.gather(x, dim=1, index=idx)
 
+        rope = None
+        if self.pos_embed_type == "rope":
+            rope = rope_cos_sin_3d(
+                self.embed_dim // self.heads,
+                (t_grid, h_grid, w_grid),
+                device=x.device,
+                mask_indices=mask_indices,
+                theta=self.rope_theta,
+            )
+
         for blk in self.blocks:
-            x = blk(x)
+            x = blk(x) if rope is None else blk(x, rope=rope)
         return self.norm(x)

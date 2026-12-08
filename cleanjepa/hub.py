@@ -34,6 +34,7 @@ import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import torch
 from torch import nn
@@ -79,6 +80,163 @@ _STANDARD_VIT_HEADS: dict[int, int] = {
     1408: 16,
     1664: 16,
 }
+
+# Verified official Meta pretrained encoder checkpoints loadable via `from_pretrained(alias)`.
+PRETRAINED_MODELS: dict[str, dict[str, Any]] = {
+    # Official Meta I-JEPA (facebookresearch/ijepa)
+    "ijepa-vith14-in1k": {
+        "loader": "ijepa",
+        "url": "https://dl.fbaipublicfiles.com/ijepa/IN1K-vit.h.14-300e.pth.tar",
+        "heads": 16,
+        "img_size": 224,
+        "norm_eps": 1e-6,
+        "pos_embed_type": "sincos",
+    },
+    "ijepa-vith16-448-in1k": {
+        "loader": "ijepa",
+        "url": "https://dl.fbaipublicfiles.com/ijepa/IN1K-vit.h.16-448px-300e.pth.tar",
+        "heads": 16,
+        "img_size": 448,
+        "norm_eps": 1e-6,
+        "pos_embed_type": "sincos",
+    },
+    "ijepa-vith14-in22k": {
+        "loader": "ijepa",
+        "url": "https://dl.fbaipublicfiles.com/ijepa/IN22K-vit.h.14-900e.pth.tar",
+        "heads": 16,
+        "img_size": 224,
+        "norm_eps": 1e-6,
+        "pos_embed_type": "sincos",
+    },
+    "ijepa-vitg16-in22k": {
+        "loader": "ijepa",
+        "url": "https://dl.fbaipublicfiles.com/ijepa/IN22K-vit.g.16-600e.pth.tar",
+        "heads": 16,
+        "img_size": 224,
+        "norm_eps": 1e-6,
+        "pos_embed_type": "sincos",
+    },
+    # Official Meta V-JEPA 1 (facebookresearch/jepa)
+    "vjepa-vitl16": {
+        "loader": "vjepa",
+        "url": "https://dl.fbaipublicfiles.com/jepa/vitl16/vitl16.pth.tar",
+        "heads": 16,
+        "num_frames": 16,
+        "img_size": 224,
+        "norm_eps": 1e-6,
+        "pos_embed_type": "sincos",
+        "uniform_power": True,
+    },
+    "vjepa-vith16": {
+        "loader": "vjepa",
+        "url": "https://dl.fbaipublicfiles.com/jepa/vith16/vith16.pth.tar",
+        "heads": 16,
+        "num_frames": 16,
+        "img_size": 224,
+        "norm_eps": 1e-6,
+        "pos_embed_type": "sincos",
+        "uniform_power": True,
+    },
+    "vjepa-vith16-384": {
+        "loader": "vjepa",
+        "url": "https://dl.fbaipublicfiles.com/jepa/vith16-384/vith16-384.pth.tar",
+        "heads": 16,
+        "num_frames": 16,
+        "img_size": 384,
+        "norm_eps": 1e-6,
+        "pos_embed_type": "sincos",
+        "uniform_power": True,
+    },
+    # Official Meta V-JEPA 2 (facebookresearch/vjepa2)
+    "vjepa2-vitl16": {
+        "loader": "vjepa",
+        "url": "https://dl.fbaipublicfiles.com/vjepa2/vitl.pt",
+        "heads": 16,
+        "num_frames": 64,
+        "img_size": 256,
+        "norm_eps": 1e-6,
+        "pos_embed_type": "rope",
+    },
+    "vjepa2-vith16": {
+        "loader": "vjepa",
+        "url": "https://dl.fbaipublicfiles.com/vjepa2/vith.pt",
+        "heads": 16,
+        "num_frames": 64,
+        "img_size": 256,
+        "norm_eps": 1e-6,
+        "pos_embed_type": "rope",
+    },
+    "vjepa2-vitg16": {
+        "loader": "vjepa",
+        "url": "https://dl.fbaipublicfiles.com/vjepa2/vitg.pt",
+        "heads": 22,
+        "num_frames": 64,
+        "img_size": 256,
+        "norm_eps": 1e-6,
+        "pos_embed_type": "rope",
+    },
+    "vjepa2-vitg16-384": {
+        "loader": "vjepa",
+        "url": "https://dl.fbaipublicfiles.com/vjepa2/vitg-384.pt",
+        "heads": 22,
+        "num_frames": 64,
+        "img_size": 384,
+        "norm_eps": 1e-6,
+        "pos_embed_type": "rope",
+    },
+}
+
+
+def list_pretrained_models() -> list[str]:
+    """Return the sorted names of all built-in official pretrained model aliases."""
+    return sorted(PRETRAINED_MODELS)
+
+
+def _download_pretrained_url(
+    alias: str,
+    url: str,
+    *,
+    cache_dir: str | Path | None = None,
+) -> Path:
+    """Download an official pretrained checkpoint URL into a local cache directory atomically."""
+    if cache_dir is not None:
+        cache_root = Path(cache_dir).expanduser()
+    elif os.environ.get("CLEANJEPA_CACHE_DIR"):
+        cache_root = Path(os.environ["CLEANJEPA_CACHE_DIR"]).expanduser()
+    else:
+        cache_root = Path(torch.hub.get_dir()) / "cleanjepa"
+
+    url_name = Path(urlparse(url).path).name or f"{alias}.pt"
+    dst = cache_root / f"{alias}_{url_name}"
+    if dst.is_file() and dst.stat().st_size > 0:
+        return dst
+
+    cache_root.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f"{dst.name}.{os.getpid()}.tmp")
+    try:
+        torch.hub.download_url_to_file(url, str(tmp), progress=True)
+        os.replace(tmp, dst)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return dst
+
+
+def _load_official_checkpoint_file(path: str | Path) -> Mapping[str, Any]:
+    """Load an official Meta `.pt`/`.pth.tar` checkpoint across PyTorch 2.1–2.x."""
+    try:
+        payload = torch.load(path, map_location="cpu", weights_only=True)
+    except (FileNotFoundError, IsADirectoryError, PermissionError):
+        raise
+    except Exception:
+        # Official Meta checkpoints can contain non-tensor optimizer/scaler metadata rejected by
+        # PyTorch >= 2.6 under `weights_only=True`.
+        payload = torch.load(path, map_location="cpu", weights_only=False)
+    if not isinstance(payload, Mapping):
+        raise ValueError(
+            f"Expected a mapping in checkpoint {path!r}, got {type(payload).__name__}."
+        )
+    return payload
 
 _IJEPA_TOP_KEY_MAP: dict[str, str] = {
     "patch_embed.proj.weight": "patch_embed.weight",
@@ -237,6 +395,9 @@ def _record_nondefault_model_attrs(model: nn.Module, cfg: dict[str, Any]) -> Non
         uniform_power = getattr(model, "uniform_power", False)
         if uniform_power and "uniform_power" not in flat:
             cfg["uniform_power"] = True
+        rope_theta = getattr(model, "rope_theta", 10000.0)
+        if rope_theta != 10000.0 and "rope_theta" not in flat:
+            cfg["rope_theta"] = float(rope_theta)
     elif isinstance(model, MaskedPredictor):
         pos_type = getattr(model, "pos_embed_type", None)
         if pos_type is not None and pos_type != "learned" and "pos_embed_type" not in flat:
@@ -356,10 +517,12 @@ def _build_encoder_from_config(cfg: Mapping[str, Any]) -> nn.Module:
         desired_pos = str(flat["pos_embed_type"]) if "pos_embed_type" in flat else getattr(model, "pos_embed_type", "learned")
         desired_eps = float(flat["norm_eps"]) if "norm_eps" in flat else getattr(model, "norm_eps", model.norm.eps)
         desired_up = bool(flat["uniform_power"]) if "uniform_power" in flat else getattr(model, "uniform_power", False)
+        desired_theta = float(flat["rope_theta"]) if "rope_theta" in flat else getattr(model, "rope_theta", 10000.0)
         if (
             desired_pos != getattr(model, "pos_embed_type", "learned")
             or desired_eps != getattr(model, "norm_eps", model.norm.eps)
             or desired_up != getattr(model, "uniform_power", False)
+            or desired_theta != getattr(model, "rope_theta", 10000.0)
         ):
             depth = int(flat["enc_depth"] if "enc_depth" in flat else flat["depth"])
             heads = int(flat["enc_heads"] if "enc_heads" in flat else flat["heads"])
@@ -382,6 +545,8 @@ def _build_encoder_from_config(cfg: Mapping[str, Any]) -> nn.Module:
                 kwargs["norm_eps"] = desired_eps
             if "uniform_power" in vid_params:
                 kwargs["uniform_power"] = desired_up
+            if "rope_theta" in vid_params:
+                kwargs["rope_theta"] = desired_theta
             model = VideoViTEncoder(**kwargs)
             if "norm_eps" not in vid_params:
                 _set_layernorm_eps(model, desired_eps)
@@ -512,6 +677,11 @@ def _resolve_source(source: str | Path, *, revision: str | None = None) -> Path:
         return path
     text = str(source)
     if text.startswith(("/", "./", "../", "~")) or "\\" in text or "/" not in text:
+        if "/" not in text and not text.startswith((".", "~")) and "\\" not in text:
+            raise FileNotFoundError(
+                f"Local checkpoint path does not exist and {source!r} is not a built-in "
+                f"pretrained alias (available: {list_pretrained_models()})."
+            )
         raise FileNotFoundError(f"Local checkpoint path does not exist: {source!r}")
     parts = text.split("/")
     if not all(parts):
@@ -576,10 +746,14 @@ def from_pretrained(
     revision: str | None = None,
     strict: bool = True,
     return_config: bool = False,
+    cache_dir: str | Path | None = None,
+    which: str = "target_encoder",
 ) -> nn.Module | tuple[nn.Module, dict[str, Any]]:
-    """Load a pretrained CleanJepa model from a local path or Hugging Face Hub repo ID.
+    """Load a pretrained CleanJepa model from an official alias, local path, or Hub repo ID.
 
     Supports:
+    - Built-in official Meta aliases in `PRETRAINED_MODELS` (see `list_pretrained_models()`, e.g.
+      `"ijepa-vith14-in1k"`, `"vjepa-vitl16"`, `"vjepa2-vitl16"`), downloaded and cached locally.
     - `cleanjepa/v2` directories (local or Hugging Face Hub `<owner>/<repo>`) containing
       `config.json` and `model.safetensors`.
     - Legacy `cleanjepa.wm/v1` `.pt` world-model checkpoints (local or Hub
@@ -587,11 +761,16 @@ def from_pretrained(
     - Legacy `cleanjepa.wm/v1` safetensors bundles written by `export_world_model_safetensors`.
 
     Args:
-        source: Local directory, local `.pt` checkpoint path, or Hugging Face Hub repo ID.
+        source: Built-in alias in `PRETRAINED_MODELS`, local directory, local `.pt` checkpoint
+            path, or Hugging Face Hub repo ID.
         device: Target device for the loaded module.
         revision: Optional git revision (branch, tag, or commit hash) for Hub downloads.
-        strict: Forwarded to `nn.Module.load_state_dict` for safetensors bundles.
+        strict: Forwarded to `nn.Module.load_state_dict` for safetensors bundles and official
+            checkpoints.
         return_config: When True, return `(model, bundle_config)` instead of just `model`.
+        cache_dir: Optional local cache directory for official alias downloads (defaults to
+            `$CLEANJEPA_CACHE_DIR` or `<torch.hub.get_dir()>/cleanjepa`).
+        which: Checkpoint sub-dict for official Meta aliases (`"target_encoder"` or `"encoder"`).
 
     Returns:
         Loaded `nn.Module` in `eval()` mode on `device`, or `(model, bundle_config)` when
@@ -601,6 +780,51 @@ def from_pretrained(
         FileNotFoundError: Local path does not exist or bundle files are missing.
         ValueError: Unknown format version, unknown model kind, or invalid config.
     """
+    if (
+        isinstance(source, str)
+        and source in PRETRAINED_MODELS
+        and not Path(source).expanduser().exists()
+    ):
+        spec = PRETRAINED_MODELS[source]
+        ckpt_path = _download_pretrained_url(source, str(spec["url"]), cache_dir=cache_dir)
+        loader = spec["loader"]
+        if loader == "ijepa":
+            model: nn.Module = load_official_ijepa_encoder(
+                ckpt_path,
+                which=which,
+                heads=spec.get("heads"),
+                device=device,
+                strict=strict,
+                norm_eps=float(spec.get("norm_eps", 1e-6)),
+                pos_embed_type=str(spec.get("pos_embed_type", "sincos")),
+            )
+        elif loader == "vjepa":
+            model = load_official_vjepa_encoder(
+                ckpt_path,
+                which=which,
+                num_frames=spec.get("num_frames"),
+                img_size=spec.get("img_size"),
+                heads=spec.get("heads"),
+                device=device,
+                strict=strict,
+                norm_eps=float(spec.get("norm_eps", 1e-6)),
+                pos_embed_type=spec.get("pos_embed_type"),
+                uniform_power=bool(spec.get("uniform_power", False)),
+                rope_theta=float(spec.get("rope_theta", 10000.0)),
+            )
+        else:
+            raise ValueError(f"Unknown pretrained loader {loader!r} for alias {source!r}.")
+        if return_config:
+            bundle = {
+                "format": "official",
+                "kind": "encoder",
+                "alias": source,
+                "config": dict(spec),
+                "checkpoint_path": str(ckpt_path),
+            }
+            return model, bundle
+        return model
+
     local = _resolve_source(source, revision=revision)
 
     # Legacy `.pt` checkpoint fallback via `cleanjepa.checkpoint.load_world_model`.
@@ -803,7 +1027,7 @@ def load_official_ijepa_encoder(
             inferred for a non-standard `embed_dim`.
     """
     if isinstance(checkpoint_path_or_dict, (str, Path)):
-        payload: Mapping[str, Any] = torch.load(checkpoint_path_or_dict, map_location="cpu")
+        payload: Mapping[str, Any] = _load_official_checkpoint_file(checkpoint_path_or_dict)
     elif isinstance(checkpoint_path_or_dict, Mapping):
         payload = checkpoint_path_or_dict
     else:
@@ -1081,15 +1305,17 @@ def load_official_vjepa_encoder(
     device: torch.device | str = "cpu",
     strict: bool = True,
     norm_eps: float = 1e-6,
-    pos_embed_type: str = "sincos",
+    pos_embed_type: str | None = None,
     uniform_power: bool = False,
+    rope_theta: float = 10000.0,
 ) -> VideoViTEncoder | ViTEncoder:
     """Load an official ``facebookresearch/jepa`` (V-JEPA) or ``facebookresearch/vjepa2`` encoder.
 
-    Supports both 3D video checkpoints (loading into `VideoViTEncoder` with 3D sin-cos `pos_embed`
-    and `norm_eps=1e-6`) and 2D image ViT checkpoints (loading into `ViTEncoder` with
-    `use_cls_token=False`, 2D sin-cos `pos_embed`, and `norm_eps=1e-6`). Handles `module.`,
-    `_orig_mod.`, and `backbone.` key prefixes automatically.
+    Supports 3D V-JEPA 1 checkpoints (loading into `VideoViTEncoder` with 3D sin-cos `pos_embed`),
+    3D V-JEPA 2 RoPE checkpoints without `pos_embed` (automatically instantiated with
+    `pos_embed_type="rope"` and loaded with `strict=True`), and 2D image ViT checkpoints (loading
+    into `ViTEncoder` with `use_cls_token=False`, 2D sin-cos `pos_embed`, and `norm_eps=1e-6`).
+    Handles `module.`, `_orig_mod.`, and `backbone.` key prefixes automatically.
 
     Args:
         checkpoint_path_or_dict: Local path to an official `.pth.tar` / `.pt` checkpoint, or an
@@ -1097,15 +1323,21 @@ def load_official_vjepa_encoder(
         which: Checkpoint sub-dict to load (`"target_encoder"` or `"encoder"`).
         num_frames: Input clip length `T` for 3D video encoders. Inferred from `pos_embed` when
             `img_size` is given or when the standard 224x224 spatial grid divides `num_tokens`.
+            Optional for RoPE checkpoints (defaults to 16; `forward` accepts variable clip lengths).
         img_size: Square spatial resolution `H == W`. Inferred from `pos_embed` when `num_frames`
             is given, for standard 224x224 video checkpoints, or always for 2D image checkpoints.
+            Optional for RoPE checkpoints (defaults to 256; `forward` accepts variable resolutions).
         heads: Attention head count. Inferred automatically for standard ViT widths (192, 384,
-            768, 1024, 1280, 1408, 1664); pass explicitly for custom widths.
+            768, 1024, 1280, 1408, 1664); pass explicitly for custom widths (e.g. `heads=22` for
+            V-JEPA 2 ViT-g).
         device: Target device for the returned encoder.
         strict: Forwarded to `nn.Module.load_state_dict`.
         norm_eps: LayerNorm epsilon (official Meta V-JEPA / V-JEPA 2 uses `1e-6`).
-        pos_embed_type: Position embedding mode (official Meta V-JEPA uses `"sincos"`).
+        pos_embed_type: Position embedding mode. When `None` (default), selects `"sincos"` if
+            `pos_embed` is present in the checkpoint and `"rope"` for 3D checkpoints without
+            `pos_embed`.
         uniform_power: Forwarded to `VideoViTEncoder` for 3D sin-cos power allocation.
+        rope_theta: RoPE frequency base when `pos_embed_type="rope"` (default `10000.0`).
 
     Returns:
         `VideoViTEncoder` (for 3D video checkpoints) or `ViTEncoder` (for 2D image checkpoints)
@@ -1117,7 +1349,7 @@ def load_official_vjepa_encoder(
             `(num_frames, img_size)` cannot be inferred.
     """
     if isinstance(checkpoint_path_or_dict, (str, Path)):
-        payload: Mapping[str, Any] = torch.load(checkpoint_path_or_dict, map_location="cpu")
+        payload: Mapping[str, Any] = _load_official_checkpoint_file(checkpoint_path_or_dict)
     elif isinstance(checkpoint_path_or_dict, Mapping):
         payload = checkpoint_path_or_dict
     else:
@@ -1136,7 +1368,7 @@ def load_official_vjepa_encoder(
             device=device,
             strict=strict,
             norm_eps=norm_eps,
-            pos_embed_type=pos_embed_type,
+            pos_embed_type="sincos" if pos_embed_type is None else pos_embed_type,
         )
 
     if "tubelet_embed.weight" not in converted:
@@ -1162,13 +1394,30 @@ def load_official_vjepa_encoder(
             )
         num_tokens = int(pos_embed.shape[1])
 
-    resolved_frames, resolved_img_size = _resolve_vjepa_video_grid(
-        num_tokens=num_tokens,
-        tubelet_size=tubelet_size,
-        patch_size=patch_size,
-        num_frames=num_frames,
-        img_size=img_size,
+    resolved_pos_embed_type = (
+        ("sincos" if num_tokens is not None else "rope")
+        if pos_embed_type is None
+        else pos_embed_type
     )
+    if resolved_pos_embed_type == "rope" and num_tokens is None:
+        resolved_frames = (
+            int(num_frames)
+            if num_frames is not None
+            else (16 if 16 % tubelet_size == 0 else tubelet_size)
+        )
+        resolved_img_size = (
+            int(img_size)
+            if img_size is not None
+            else (256 if 256 % patch_size == 0 else patch_size * 16)
+        )
+    else:
+        resolved_frames, resolved_img_size = _resolve_vjepa_video_grid(
+            num_tokens=num_tokens,
+            tubelet_size=tubelet_size,
+            patch_size=patch_size,
+            num_frames=num_frames,
+            img_size=img_size,
+        )
     depth, mlp_ratio = _infer_transformer_depth_and_mlp(converted, embed_dim, "V-JEPA")
 
     resolved_heads = heads if heads is not None else _STANDARD_VIT_HEADS.get(embed_dim)
@@ -1191,16 +1440,18 @@ def load_official_vjepa_encoder(
         "dropout": 0.0,
     }
     if "pos_embed_type" in vid_params:
-        kwargs["pos_embed_type"] = pos_embed_type
+        kwargs["pos_embed_type"] = resolved_pos_embed_type
     if "norm_eps" in vid_params:
         kwargs["norm_eps"] = norm_eps
     if "uniform_power" in vid_params:
         kwargs["uniform_power"] = uniform_power
+    if "rope_theta" in vid_params:
+        kwargs["rope_theta"] = rope_theta
 
     encoder = VideoViTEncoder(**kwargs)
     if "norm_eps" not in vid_params:
         _set_layernorm_eps(encoder, norm_eps)
-    if "pos_embed_type" not in vid_params and pos_embed_type == "sincos":
+    if "pos_embed_type" not in vid_params and resolved_pos_embed_type == "sincos":
         encoder.pos_embed.requires_grad_(False)
 
     encoder.load_state_dict(converted, strict=strict)

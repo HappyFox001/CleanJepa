@@ -157,6 +157,7 @@ def _build_video_vit(cfg: Mapping[str, object]) -> nn.Module:
         pos_embed_type=str(cfg.get("pos_embed_type", "learned")),
         norm_eps=float(cfg.get("norm_eps", 1e-5)),
         uniform_power=bool(cfg.get("uniform_power", False)),
+        rope_theta=float(cfg.get("rope_theta", 10000.0)),
     )
 
 
