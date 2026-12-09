@@ -329,6 +329,10 @@ def test_fused_sigreg_bf16_autocast_safety_and_validation():
         fused_sigreg_epps_pulley(torch.randn(10), sigreg.t, sigreg.weights, sigreg.phi)
     with pytest.raises(ValueError, match="same non-zero length"):
         fused_sigreg_epps_pulley(torch.randn(10, 8), sigreg.t[:-1], sigreg.weights, sigreg.phi)
+    with pytest.raises(ValueError, match="uniform_step must be positive"):
+        fused_sigreg_epps_pulley(
+            torch.randn(10, 8), sigreg.t, sigreg.weights, sigreg.phi, uniform_step=0.0
+        )
 
 
 @pytest.mark.skipif(
@@ -342,6 +346,7 @@ def test_fused_sigreg_triton_cuda_forward_and_backward_equivalence():
     proj_ref = torch.randn(131, 257, device=device, dtype=torch.float32, requires_grad=True)
     proj_tri = proj_ref.detach().clone().requires_grad_(True)
 
+    # General kernel (uniform_step=None)
     loss_ref = fused_sigreg_epps_pulley(
         proj_ref, sigreg.t, sigreg.weights, sigreg.phi, use_triton=False
     )
@@ -354,6 +359,66 @@ def test_fused_sigreg_triton_cuda_forward_and_backward_equivalence():
     loss_tri.backward()
     assert proj_ref.grad is not None and proj_tri.grad is not None
     assert torch.allclose(proj_tri.grad, proj_ref.grad, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.skipif(
+    not (HAS_TRITON and torch.cuda.is_available()),
+    reason="Triton CUDA kernel equivalence test requires CUDA + triton",
+)
+@pytest.mark.parametrize("n_samples,n_proj,knots", [(1, 17, 17), (131, 257, 2), (1024, 513, 17), (512, 129, 25)])
+def test_fused_sigreg_phasor_splitn_cuda_parity(n_samples: int, n_proj: int, knots: int):
+    torch.manual_seed(34)
+    device = torch.device("cuda")
+    sigreg = SIGReg(quadrature="trapezoid", knots=knots, num_proj=n_proj).to(device)
+    proj_ref = torch.randn(n_samples, n_proj, device=device, dtype=torch.float32, requires_grad=True)
+    proj_tri = proj_ref.detach().clone().requires_grad_(True)
+    grad_out = torch.tensor(2.75, device=device, dtype=torch.float32)
+
+    loss_ref = fused_sigreg_epps_pulley(
+        proj_ref, sigreg.t, sigreg.weights, sigreg.phi, use_triton=False
+    )
+    loss_tri = fused_sigreg_epps_pulley(
+        proj_tri,
+        sigreg.t,
+        sigreg.weights,
+        sigreg.phi,
+        use_triton=True,
+        uniform_step=sigreg._uniform_step,
+    )
+    assert torch.allclose(loss_tri, loss_ref, atol=1e-5, rtol=1e-5)
+
+    loss_ref.backward(grad_out)
+    loss_tri.backward(grad_out)
+    assert proj_ref.grad is not None and proj_tri.grad is not None
+    assert torch.allclose(proj_tri.grad, proj_ref.grad, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.skipif(
+    not (HAS_TRITON and torch.cuda.is_available()),
+    reason="Triton CUDA kernel equivalence test requires CUDA + triton",
+)
+@pytest.mark.parametrize("quadrature", ["trapezoid", "hermite"])
+def test_sigreg_module_triton_cuda_end_to_end_and_outliers(quadrature: str):
+    device = torch.device("cuda")
+    sig_ref = SIGReg(quadrature=quadrature, num_proj=128, use_triton=False).to(device)
+    sig_tri = SIGReg(quadrature=quadrature, num_proj=128, use_triton=True).to(device)
+
+    torch.manual_seed(35)
+    # 10x outlier scale stresses phasor recurrence numerical stability.
+    emb_ref = (torch.randn(256, 32, device=device, dtype=torch.float32) * 10.0).requires_grad_(True)
+    emb_tri = emb_ref.detach().clone().requires_grad_(True)
+
+    torch.manual_seed(77)
+    loss_ref = sig_ref(emb_ref)
+    loss_ref.backward()
+
+    torch.manual_seed(77)
+    loss_tri = sig_tri(emb_tri)
+    loss_tri.backward()
+
+    assert torch.allclose(loss_tri, loss_ref, atol=1e-4, rtol=1e-4)
+    assert emb_ref.grad is not None and emb_tri.grad is not None
+    assert torch.allclose(emb_tri.grad, emb_ref.grad, atol=1e-4, rtol=1e-4)
 
 
 @pytest.mark.parametrize("layout", ["interleaved", "block"])

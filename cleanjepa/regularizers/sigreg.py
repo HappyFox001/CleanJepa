@@ -90,6 +90,7 @@ class SIGReg(nn.Module):
         if quadrature == "hermite":
             t, weights = _gauss_hermite_positive_nodes(knots)
             phi = torch.exp(-t.square() / 2.0)
+            self._uniform_step: float | None = None
         else:
             t = torch.linspace(0.0, 3.0, knots, dtype=torch.float32)
             dt = 3.0 / max(knots - 1, 1)
@@ -97,6 +98,7 @@ class SIGReg(nn.Module):
             w[[0, -1]] = dt
             phi = torch.exp(-t.square() / 2.0)
             weights = w * phi
+            self._uniform_step = dt if knots >= 2 else None
 
         self.register_buffer("t", t)
         self.register_buffer("phi", phi)
@@ -110,7 +112,14 @@ class SIGReg(nn.Module):
 
         proj = x @ proj_dirs  # (G, B, num_proj)
         if self._fused_epps_pulley is not None:
-            return self._fused_epps_pulley(proj, self.t, self.weights, self.phi, use_triton=True)
+            return self._fused_epps_pulley(
+                proj,
+                self.t,
+                self.weights,
+                self.phi,
+                use_triton=True,
+                uniform_step=self._uniform_step,
+            )
 
         # (G, B, num_proj, knots)
         x_t = proj.unsqueeze(-1) * self.t
