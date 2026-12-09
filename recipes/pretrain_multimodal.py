@@ -323,11 +323,13 @@ def cross_modal_alignment_loss(
         )
     if temperature <= 0:
         raise ValueError(f"temperature must be > 0, got {temperature}.")
-    v = F.normalize(vis_feats.float(), dim=-1, eps=1e-8)
-    t = F.normalize(txt_feats.float(), dim=-1, eps=1e-8)
-    logits = v @ t.T / temperature  # (B, B)
-    labels = torch.arange(v.size(0), device=v.device)
-    return 0.5 * (F.cross_entropy(logits, labels) + F.cross_entropy(logits.T, labels))
+    # Keep similarity matmul and temperature scaling in FP32 even when called under AMP.
+    with torch.autocast(device_type=vis_feats.device.type, dtype=torch.bfloat16, enabled=False):
+        v = F.normalize(vis_feats.float(), dim=-1, eps=1e-8)
+        t = F.normalize(txt_feats.float(), dim=-1, eps=1e-8)
+        logits = v @ t.T / temperature  # (B, B)
+        labels = torch.arange(v.size(0), device=v.device)
+        return 0.5 * (F.cross_entropy(logits, labels) + F.cross_entropy(logits.T, labels))
 
 
 def multimodal_forward_loss(

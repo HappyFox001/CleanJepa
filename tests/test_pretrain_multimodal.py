@@ -114,6 +114,10 @@ def test_cross_modal_alignment_loss_known_answers() -> None:
         math.log(math.e + 3)
     )
     assert mod.cross_modal_alignment_loss(eye, eye, 1.0) == loss
+    with torch.autocast(device_type="cpu", dtype=torch.bfloat16, enabled=True):
+        amp_loss = mod.cross_modal_alignment_loss(eye.to(torch.bfloat16), eye.to(torch.bfloat16), 1.0)
+    assert amp_loss.dtype == torch.float32
+    assert amp_loss.item() == pytest.approx(expected)
     with pytest.raises(ValueError, match="same batch size"):
         mod.cross_modal_alignment_loss(eye, eye[:3], 1.0)
     with pytest.raises(ValueError, match="temperature"):
