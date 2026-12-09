@@ -13,6 +13,10 @@ model under `--synthetic` for zero-download smoke runs, extracts vision embeddin
 
 Results are written in standard `cleanjepa.result/v1` JSON format when `--out` is provided.
 
+Video-text checkpoints (`encoder.name=video_vit`) use `--data-source video_jsonl` with
+`{"video": ..., "text": ...}` records, or `--synthetic-video` for a zero-download moving-shape
+benchmark; the model's clip length is inferred from the checkpoint.
+
 Differences from official evaluation scripts (VL-JEPA / CLIP):
   - Zero-shot evaluation encodes a single prompt per class (from dataset `class_prompts` or
     `--class-prompts`) rather than ensembling 80 ImageNet prompt templates.
@@ -20,6 +24,7 @@ Differences from official evaluation scripts (VL-JEPA / CLIP):
 
 Example:
   python recipes/eval_retrieval.py --synthetic --out runs/retrieval_synthetic.json
+  python recipes/eval_retrieval.py --synthetic-video --out runs/retrieval_video.json
   python recipes/eval_retrieval.py --ckpt runs/vljepa/epoch_10.pt --data data/val.jsonl \\
       --data-source jsonl --out runs/vljepa/retrieval.json
 """
@@ -37,6 +42,7 @@ from torch import nn
 from torch.utils.data import DataLoader, Dataset
 
 from cleanjepa import (
+    VideoViTEncoder,
     ViTEncoder,
     build_encoder,
     import_encoder_modules,
@@ -208,14 +214,44 @@ def _build_synthetic_model(
     """Build a tiny `MultimodalJEPA` for `--synthetic` runs without `--ckpt`."""
     from cleanjepa.models.multimodal import MultimodalJEPA, TextTransformerEncoder
 
-    vis_enc = ViTEncoder(
-        img_size=args.img_size,
-        patch_size=args.patch_size,
-        embed_dim=args.embed_dim,
-        depth=args.depth,
-        heads=args.heads,
-        use_cls_token=True,
-    )
+    if args.synthetic_video:
+        vis_enc = VideoViTEncoder(
+            num_frames=args.num_frames,
+            img_size=args.img_size,
+            patch_size=args.patch_size,
+            tubelet_size=args.tubelet_size,
+            embed_dim=args.embed_dim,
+            depth=args.depth,
+            heads=args.heads,
+        )
+        enc_cfg: dict[str, Any] = {
+            "name": "video_vit",
+            "num_frames": args.num_frames,
+            "tubelet_size": args.tubelet_size,
+            "img_size": args.img_size,
+            "patch_size": args.patch_size,
+            "embed_dim": args.embed_dim,
+            "depth": args.depth,
+            "heads": args.heads,
+        }
+    else:
+        vis_enc = ViTEncoder(
+            img_size=args.img_size,
+            patch_size=args.patch_size,
+            embed_dim=args.embed_dim,
+            depth=args.depth,
+            heads=args.heads,
+            use_cls_token=True,
+        )
+        enc_cfg = {
+            "name": "vit",
+            "img_size": args.img_size,
+            "patch_size": args.patch_size,
+            "embed_dim": args.embed_dim,
+            "depth": args.depth,
+            "heads": args.heads,
+            "use_cls_token": True,
+        }
     txt_enc = TextTransformerEncoder(
         vocab_size=args.vocab_size,
         max_seq_len=args.max_length,
@@ -233,15 +269,7 @@ def _build_synthetic_model(
         projector_hidden=args.embed_dim * 2,
     ).to(device)
     cfg: dict[str, Any] = {
-        "encoder": {
-            "name": "vit",
-            "img_size": args.img_size,
-            "patch_size": args.patch_size,
-            "embed_dim": args.embed_dim,
-            "depth": args.depth,
-            "heads": args.heads,
-            "use_cls_token": True,
-        },
+        "encoder": enc_cfg,
         "predictor": {
             "pred_dim": args.embed_dim,
             "depth": args.depth,
@@ -264,13 +292,38 @@ def _build_synthetic_model(
 def _build_eval_dataset(
     args: argparse.Namespace,
     img_size: int,
+    num_frames: int,
     tokenizer: Any,
 ) -> tuple[Dataset, dict[str, Any], list[str] | None]:
     """Build `(dataset, data_metadata, class_prompts)` from CLI flags."""
     if args.synthetic:
+        if args.synthetic_video:
+            from cleanjepa.data.multimodal import SyntheticVideoTextDataset
+
+            ds: Dataset = SyntheticVideoTextDataset(
+                num_samples=args.synthetic_samples,
+                num_frames=num_frames,
+                img_size=img_size,
+                num_classes=args.synthetic_classes,
+                max_length=getattr(tokenizer, "max_length", args.max_length),
+                vocab_size=getattr(tokenizer, "vocab_size", args.vocab_size),
+                tokenizer=tokenizer,
+                seed=args.seed,
+            )
+            prompts = list(getattr(ds, "class_prompts", [])) or None
+            data_meta: dict[str, Any] = {
+                "source": "synthetic_video",
+                "video": True,
+                "num_frames": num_frames,
+                "img_size": img_size,
+                "num_samples": len(ds),
+                "num_classes": args.synthetic_classes,
+            }
+            return ds, data_meta, prompts
+
         from cleanjepa.data.multimodal import SyntheticMultimodalDataset
 
-        ds: Dataset = SyntheticMultimodalDataset(
+        ds = SyntheticMultimodalDataset(
             num_samples=args.synthetic_samples,
             img_size=img_size,
             num_classes=args.synthetic_classes,
@@ -280,7 +333,7 @@ def _build_eval_dataset(
             seed=args.seed,
         )
         prompts = list(getattr(ds, "class_prompts", [])) or None
-        data_meta: dict[str, Any] = {
+        data_meta = {
             "source": "synthetic",
             "img_size": img_size,
             "num_samples": len(ds),
@@ -300,12 +353,25 @@ def _build_eval_dataset(
         "img_size": img_size,
         "tokenizer": tokenizer,
     }
+    if args.data_source == "video_jsonl":
+        ds_cfg.update(
+            {
+                "num_frames": num_frames,
+                "frame_stride": args.frame_stride,
+                "video_key": args.video_key,
+            }
+        )
+        if args.video_root:
+            ds_cfg["video_root"] = args.video_root
     if args.image_root:
         ds_cfg["image_root"] = args.image_root
     if args.data_source == "hf":
         if args.hf_name:
             ds_cfg["name"] = args.hf_name
         ds_cfg["image_key"] = args.image_key
+        ds_cfg["text_key"] = args.text_key
+        ds_cfg["label_key"] = args.label_key
+    if args.data_source == "video_jsonl":
         ds_cfg["text_key"] = args.text_key
         ds_cfg["label_key"] = args.label_key
 
@@ -317,6 +383,8 @@ def _build_eval_dataset(
         "split": args.split,
         "img_size": img_size,
     }
+    if args.data_source == "video_jsonl":
+        data_meta.update({"video": True, "num_frames": num_frames})
     return ds, data_meta, prompts
 
 
@@ -334,6 +402,12 @@ def _resolve_class_prompts(
     return ds_prompts
 
 
+def _is_video_model(model: nn.Module) -> bool:
+    """Whether the model's vision encoder consumes 5D video clips."""
+    vis_enc = getattr(model, "vision_encoder", model)
+    return isinstance(getattr(vis_enc, "tubelet_embed", None), nn.Conv3d)
+
+
 def _infer_vision_img_size(model: nn.Module, default: int) -> int:
     """Infer spatial input size `img_size` from `model.vision_encoder` or `model`."""
     vis_enc = getattr(model, "vision_encoder", model)
@@ -345,6 +419,17 @@ def _infer_vision_img_size(model: nn.Module, default: int) -> int:
     if isinstance(h_grid, int) and isinstance(tubelet, nn.Conv3d):
         return h_grid * int(tubelet.stride[1])
     return default
+
+
+def _infer_vision_num_frames(model: nn.Module, default: int) -> int:
+    """Infer video clip length from `t_grid * tubelet_size` (or `num_frames`) when available."""
+    vis_enc = getattr(model, "vision_encoder", model)
+    t_grid = getattr(vis_enc, "t_grid", None)
+    tubelet_size = getattr(vis_enc, "tubelet_size", None)
+    if isinstance(t_grid, int) and isinstance(tubelet_size, int):
+        return t_grid * tubelet_size
+    num_frames = getattr(vis_enc, "num_frames", None)
+    return int(num_frames) if isinstance(num_frames, int) else default
 
 
 @torch.no_grad()
@@ -434,7 +519,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--data", type=str, default=None, help="JSONL/JSON manifest or HF dataset ID.")
     p.add_argument("--image-root", type=str, default=None)
-    p.add_argument("--data-source", choices=["jsonl", "hf"], default="jsonl")
+    p.add_argument("--video-root", type=str, default=None,
+                   help="Base directory for relative video paths (default: the manifest's directory).")  # fmt: skip
+    p.add_argument("--video-key", type=str, default="video", help="Video field in a video_jsonl manifest.")
+    p.add_argument("--frame-stride", type=int, default=1, help="Frame stride when sampling video clips.")
+    p.add_argument("--data-source", choices=["jsonl", "hf", "video_jsonl"], default="jsonl")
     p.add_argument("--split", type=str, default="validation")
     p.add_argument("--hf-name", type=str, default=None)
     p.add_argument("--image-key", type=str, default="image")
@@ -450,14 +539,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--synthetic",
         action="store_true",
-        help="Run on a zero-download synthetic paired image-text dataset.",
+        help="Run on a zero-download synthetic paired dataset (video with --synthetic-video).",
     )
+    p.add_argument("--synthetic-video", action="store_true",
+                   help="Use synthetic moving-shape video clips instead of images.")  # fmt: skip
     p.add_argument("--synthetic-classes", type=int, default=8)
     p.add_argument("--synthetic-samples", type=int, default=64)
 
     # Fallback tiny model dimensions used when --synthetic runs without --ckpt.
     p.add_argument("--img-size", type=int, default=32)
     p.add_argument("--patch-size", type=int, default=8)
+    p.add_argument("--num-frames", type=int, default=8)
+    p.add_argument("--tubelet-size", type=int, default=2)
     p.add_argument("--embed-dim", type=int, default=64)
     p.add_argument("--depth", type=int, default=2)
     p.add_argument("--heads", type=int, default=4)
@@ -477,6 +570,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> dict[str, object]:
     args = parse_args(argv)
+    if args.synthetic_video:
+        args.synthetic = True
     if args.encoder_module:
         import_encoder_modules(args.encoder_module)
 
@@ -498,9 +593,22 @@ def main(argv: list[str] | None = None) -> dict[str, object]:
     else:
         raise SystemExit("--ckpt is required unless --synthetic is specified.")
 
+    is_video = _is_video_model(model)
+    if args.synthetic_video and not is_video:
+        raise SystemExit("--synthetic-video needs a video checkpoint or no --ckpt.")
+    if args.synthetic and is_video:
+        args.synthetic_video = True
+    if args.data_source == "video_jsonl" and not is_video:
+        raise SystemExit("--data-source video_jsonl needs a video checkpoint.")
+    if not args.synthetic and is_video and args.data_source != "video_jsonl":
+        raise SystemExit("A video checkpoint needs --synthetic-video or --data-source video_jsonl.")
+
     img_size = _infer_vision_img_size(model, args.img_size)
+    num_frames = _infer_vision_num_frames(model, args.num_frames)
     tokenizer = _build_tokenizer(tok_cfg, vocab_size=args.vocab_size, max_length=args.max_length)
-    ds, data_meta, ds_prompts = _build_eval_dataset(args, img_size=img_size, tokenizer=tokenizer)
+    ds, data_meta, ds_prompts = _build_eval_dataset(
+        args, img_size=img_size, num_frames=num_frames, tokenizer=tokenizer
+    )
     prompts = _resolve_class_prompts(args.class_prompts, ds_prompts)
 
     loader = DataLoader(
@@ -524,9 +632,12 @@ def main(argv: list[str] | None = None) -> dict[str, object]:
         "ks": args.ks,
         "amp": args.amp,
         "seed": args.seed,
+        "video": is_video,
         "model": json_safe(model_cfg),
         "tokenizer": json_safe(tok_cfg),
     }
+    if is_video:
+        config["num_frames"] = num_frames
     if prompts:
         data_meta["num_classes"] = len(prompts)
 

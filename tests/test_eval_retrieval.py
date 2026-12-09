@@ -448,3 +448,97 @@ def test_eval_retrieval_loads_checkpoint_and_dispatches_build_multimodal_dataset
     assert parsed["schema"] == SCHEMA and parsed["kind"] == "eval_retrieval"
     assert "i2t_r1" in parsed["metrics"] and "random/i2t_r1" in parsed["metrics"]
     assert "zeroshot_top1" in parsed["metrics"] and "random/zeroshot_top1" in parsed["metrics"]
+
+
+def test_eval_retrieval_builds_video_jsonl_dataset(tmp_path):
+    eval_retrieval = _load_recipe("eval_retrieval")
+    from cleanjepa.data.multimodal import SimpleHashTokenizer
+    from cleanjepa.data.video import SyntheticVideoDataset
+
+    clips = SyntheticVideoDataset(num_samples=3, num_frames=4, img_size=16, num_classes=2, seed=0)
+    records = []
+    for i in range(len(clips)):
+        clip, label = clips[i]
+        path = tmp_path / f"clip_{i}.pt"
+        torch.save(clip, path)
+        records.append({"video": path.name, "text": f"motion {label}", "label": label})
+    manifest = tmp_path / "pairs.jsonl"
+    manifest.write_text("\n".join(json.dumps(record) for record in records), encoding="utf-8")
+
+    args = eval_retrieval.parse_args(
+        ["--data", str(manifest), "--data-source", "video_jsonl", "--batch-size", "2"]
+    )
+    tokenizer = SimpleHashTokenizer(vocab_size=128, max_length=8)
+    dataset, data_meta, prompts = eval_retrieval._build_eval_dataset(
+        args, img_size=16, num_frames=4, tokenizer=tokenizer
+    )
+    assert prompts is None
+    assert data_meta["source"] == "video_jsonl"
+    assert data_meta["video"] is True and data_meta["num_frames"] == 4
+    clip, ids, mask, label = dataset[0]
+    assert clip.shape == (4, 3, 16, 16) and clip.dtype == torch.uint8
+    assert ids.shape == (8,) and mask.shape == (8,) and label == records[0]["label"]
+
+
+def test_eval_retrieval_recipe_synthetic_video_end_to_end(tmp_path):
+    out_file = tmp_path / "video_retrieval_result.json"
+    repo_root = Path(__file__).resolve().parents[1]
+    cmd = [
+        sys.executable,
+        str(repo_root / "recipes" / "eval_retrieval.py"),
+        "--synthetic-video",
+        "--synthetic-classes",
+        "4",
+        "--synthetic-samples",
+        "16",
+        "--img-size",
+        "16",
+        "--patch-size",
+        "8",
+        "--num-frames",
+        "4",
+        "--tubelet-size",
+        "2",
+        "--embed-dim",
+        "16",
+        "--depth",
+        "1",
+        "--heads",
+        "4",
+        "--vocab-size",
+        "128",
+        "--max-length",
+        "8",
+        "--batch-size",
+        "8",
+        "--device",
+        "cpu",
+        "--seed",
+        "0",
+        "--out",
+        str(out_file),
+    ]
+    env = {**os.environ, "PYTHONPATH": str(repo_root)}
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stderr
+    result = load_results([out_file])[0]
+    assert result["data"]["source"] == "synthetic_video"
+    assert result["data"]["video"] is True and result["data"]["num_frames"] == 4
+    assert result["config"]["video"] is True and result["config"]["num_frames"] == 4
+    metrics = result["metrics"]
+    for prefix in ("", "random/"):
+        for key in (
+            "i2t_r1",
+            "i2t_r5",
+            "i2t_r10",
+            "t2i_r1",
+            "t2i_r5",
+            "t2i_r10",
+            "i2t_medr",
+            "t2i_medr",
+            "zeroshot_top1",
+            "zeroshot_top5",
+            "vis_effective_rank",
+            "txt_effective_rank",
+        ):
+            assert math.isfinite(metrics[f"{prefix}{key}"])

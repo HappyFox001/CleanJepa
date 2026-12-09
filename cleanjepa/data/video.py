@@ -211,6 +211,56 @@ def _decode_video_file(
     )
 
 
+def load_clip_file(
+    path: str | Path,
+    *,
+    num_frames: int,
+    frame_stride: int = 1,
+    sampling: str = "uniform",
+    backend: str = "auto",
+    img_size: int | None = None,
+) -> torch.Tensor:
+    """Load one clip as a contiguous `(T, 3, H, W)` uint8 tensor.
+
+    `.pt`/`.pth` and `.npy` clips are read without video extras; standard containers use the
+    lazy-imported PyAV, decord, or torchvision decoder (`backend="auto"` tries them in that order).
+    """
+    clip_path = Path(path)
+    ext = clip_path.suffix.lower()
+    if ext in {".pt", ".pth"}:
+        tensor = torch.load(clip_path, map_location="cpu", weights_only=True)
+        if not isinstance(tensor, torch.Tensor):
+            raise TypeError(f"Expected a torch.Tensor in {clip_path}, got {type(tensor).__name__}.")
+        return _normalize_clip_tensor(
+            tensor,
+            num_frames=num_frames,
+            frame_stride=frame_stride,
+            sampling=sampling,
+            img_size=img_size,
+        )
+    if ext == ".npy":
+        return _normalize_clip_tensor(
+            torch.from_numpy(np.load(clip_path)),
+            num_frames=num_frames,
+            frame_stride=frame_stride,
+            sampling=sampling,
+            img_size=img_size,
+        )
+    if ext not in _VIDEO_EXTENSIONS:
+        raise ValueError(
+            f"Unsupported video clip extension {ext!r} for {clip_path}; "
+            f"expected one of {sorted(_SUPPORTED_CLIP_EXTENSIONS)}."
+        )
+    raw = _decode_video_file(
+        clip_path,
+        num_frames=num_frames,
+        frame_stride=frame_stride,
+        sampling=sampling,
+        backend=backend,
+    )
+    return _normalize_clip_tensor(raw, num_frames=None, img_size=img_size)
+
+
 class VideoClipDataset(Dataset):
     """Local video folder or clip-list dataset returning `(clip, label)` tuples.
 
@@ -318,34 +368,14 @@ class VideoClipDataset(Dataset):
         return len(self.samples)
 
     def _load_clip(self, path: Path) -> torch.Tensor:
-        ext = path.suffix.lower()
-        if ext in {".pt", ".pth"}:
-            tensor = torch.load(path, map_location="cpu", weights_only=True)
-            if not isinstance(tensor, torch.Tensor):
-                raise TypeError(f"Expected a torch.Tensor in {path}, got {type(tensor).__name__}.")
-            return _normalize_clip_tensor(
-                tensor,
-                num_frames=self.num_frames,
-                frame_stride=self.frame_stride,
-                sampling=self.sampling,
-                img_size=self.img_size,
-            )
-        if ext == ".npy":
-            return _normalize_clip_tensor(
-                torch.from_numpy(np.load(path)),
-                num_frames=self.num_frames,
-                frame_stride=self.frame_stride,
-                sampling=self.sampling,
-                img_size=self.img_size,
-            )
-        raw = _decode_video_file(
+        return load_clip_file(
             path,
             num_frames=self.num_frames,
             frame_stride=self.frame_stride,
             sampling=self.sampling,
             backend=self.backend,
+            img_size=self.img_size,
         )
-        return _normalize_clip_tensor(raw, num_frames=None, img_size=self.img_size)
 
     def __getitem__(self, index: int) -> tuple[Any, int] | Any:
         """Load clip `index` as `((T, 3, H, W) uint8 tensor, int label)`."""
@@ -528,6 +558,7 @@ class SyntheticVideoDataset(Dataset):
         labels = torch.arange(self.num_samples, dtype=torch.long) % self.num_classes
         perm = torch.randperm(self.num_samples, generator=gen)
         self._labels = labels[perm]  # (N,)
+        self.labels = self._labels  # Public view for paired datasets that reuse the clips.
 
         # Motion directions on the unit circle: class c moves along (sin(theta), cos(theta)).
         angles = self._labels.to(torch.float32) * (2.0 * math.pi / float(self.num_classes))

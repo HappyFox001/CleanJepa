@@ -23,8 +23,11 @@ from cleanjepa.data.multimodal import (
     MultimodalPairDataset,
     SimpleHashTokenizer,
     SyntheticMultimodalDataset,
+    SyntheticVideoTextDataset,
+    VideoTextDataset,
     build_multimodal_dataset,
 )
+from cleanjepa.data.video import SyntheticVideoDataset
 
 try:
     from PIL import Image as PILImage
@@ -305,3 +308,81 @@ def test_multimodal_data_lazy_imports_on_module_load() -> None:
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
+
+
+def test_video_text_jsonl_dataset_and_factory(tmp_path: Path) -> None:
+    clips = SyntheticVideoDataset(num_samples=6, num_frames=4, img_size=16, num_classes=3, seed=2)
+    records = []
+    for i in range(len(clips)):
+        clip, label = clips[i]
+        path = tmp_path / f"clip_{i}.pt"
+        torch.save(clip, path)
+        records.append({"video": path.name, "text": f"motion {label}", "label": label})
+    manifest = tmp_path / "pairs.jsonl"
+    manifest.write_text("\n".join(json.dumps(record) for record in records), encoding="utf-8")
+
+    dataset = build_multimodal_dataset(
+        {
+            "source": "video_jsonl",
+            "path": str(manifest),
+            "num_frames": 4,
+            "img_size": 16,
+            "max_length": 8,
+            "vocab_size": 128,
+        }
+    )
+    assert isinstance(dataset, VideoTextDataset) and len(dataset) == 6
+    clip, ids, mask, label = dataset[0]
+    assert clip.shape == (4, 3, 16, 16) and clip.dtype == torch.uint8
+    assert ids.shape == (8,) and mask.shape == (8,) and label == records[0]["label"]
+
+    batch = next(iter(DataLoader(dataset, batch_size=3)))
+    assert batch[0].shape == (3, 4, 3, 16, 16)
+    assert gpu_normalize_pixels(batch[0], img_size=16).shape == (3, 4, 3, 16, 16)
+
+    # In-memory clips skip the file system and still use the same normalization path.
+    memory = build_multimodal_dataset(
+        {
+            "source": "video_jsonl",
+            "records": [{"video": torch.zeros(4, 3, 16, 16, dtype=torch.uint8), "text": "still"}],
+            "num_frames": 4,
+            "img_size": 16,
+            "max_length": 8,
+            "vocab_size": 128,
+        }
+    )
+    assert memory[0][0].shape == (4, 3, 16, 16)
+
+    with pytest.raises(KeyError, match="Video column"):
+        build_multimodal_dataset(
+            {"source": "video_jsonl", "records": [{"text": "missing"}]}
+        )[0]
+    missing = tmp_path / "missing.jsonl"
+    missing.write_text('{"video": "nope.pt", "text": "x"}\n', encoding="utf-8")
+    with pytest.raises(FileNotFoundError, match="Video file"):
+        VideoTextDataset(missing)[0]
+
+
+def test_synthetic_video_text_dataset_and_factory() -> None:
+    dataset = build_multimodal_dataset(
+        {
+            "source": "synthetic_video",
+            "num_samples": 12,
+            "num_frames": 4,
+            "img_size": 16,
+            "num_classes": 3,
+            "max_length": 8,
+            "vocab_size": 128,
+            "seed": 5,
+        }
+    )
+    assert isinstance(dataset, SyntheticVideoTextDataset) and len(dataset) == 12
+    assert len(dataset.class_prompts) == 3 and len(set(dataset.class_prompts)) == 3
+    clip, ids, mask, label = dataset[0]
+    assert clip.shape == (4, 3, 16, 16) and clip.dtype == torch.uint8
+    assert ids.shape == (8,) and mask.shape == (8,)
+    assert torch.equal(clip, dataset.video[0][0]) and label == int(dataset.video.labels[0])
+    assert len(set(dataset.captions)) > 1
+
+    ids_prompts, mask_prompts = dataset.tokenizer.encode_batch(dataset.class_prompts)
+    assert ids_prompts.shape == (3, 8) and mask_prompts.shape == (3, 8)

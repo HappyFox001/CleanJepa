@@ -10,7 +10,7 @@ import pytest
 import torch
 from helpers import _load_recipe
 
-from cleanjepa import from_pretrained
+from cleanjepa import VideoViTEncoder, from_pretrained
 from cleanjepa.configs import TrainConfig, load_config
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -299,3 +299,196 @@ def test_pretrain_multimodal_resume_rejects_mismatch(tmp_path: Path) -> None:
     torch.save(bad_ckpt, bad_path)
     with pytest.raises(SystemExit, match="format mismatch"):
         mod.main(_tiny_vljepa_args(tmp_path / "bad_fmt_run", epochs=1, resume=str(bad_path)))
+
+
+def _tiny_video_vljepa_args(
+    save_dir: Path,
+    *extra_tokens: str,
+    **extra_overrides: object,
+) -> list[str]:
+    args = [
+        "--config",
+        str(REPO_ROOT / "configs" / "vljepa_video.yaml"),
+        "--data.source",
+        "synthetic_video",
+        "--data.batch_size",
+        "16",
+        "--data.num_workers",
+        "0",
+        "--encoder.num_frames",
+        "4",
+        "--encoder.tubelet_size",
+        "2",
+        "--encoder.img_size",
+        "16",
+        "--encoder.patch_size",
+        "8",
+        "--encoder.embed_dim",
+        "16",
+        "--encoder.depth",
+        "1",
+        "--encoder.heads",
+        "4",
+        "--predictor.embed_dim",
+        "16",
+        "--predictor.pred_dim",
+        "16",
+        "--predictor.depth",
+        "1",
+        "--predictor.heads",
+        "4",
+        "--predictor.mlp_dim",
+        "32",
+        "--set",
+        "predictor.extra.latent_dim=16",
+        "--set",
+        "predictor.extra.text_embed_dim=16",
+        "--set",
+        "predictor.extra.text_depth=1",
+        "--set",
+        "predictor.extra.text_heads=4",
+        "--set",
+        "predictor.extra.text_vocab_size=128",
+        "--set",
+        "predictor.extra.text_max_seq_len=8",
+        "--objective.num_proj",
+        "16",
+        "--optim.warmup_epochs",
+        "1",
+        "--system.amp",
+        "none",
+        "--system.device",
+        "cpu",
+        "--system.seed",
+        "0",
+        "--epochs",
+        "2",
+        "--log_every",
+        "2",
+        "--eval_every",
+        "1",
+        "--save_dir",
+        str(save_dir),
+    ]
+    for key, val in extra_overrides.items():
+        args.extend([f"--{key}", str(val)])
+    args.extend(extra_tokens)
+    return args
+
+
+def test_vljepa_video_preset_loads_and_validates() -> None:
+    mod = _load_recipe("pretrain_multimodal")
+    cfg = mod.resolve_config(
+        load_config(TrainConfig, REPO_ROOT / "configs" / "vljepa_video.yaml")
+    )
+    assert cfg.encoder.name == "video_vit"
+    assert (cfg.encoder.num_frames, cfg.encoder.tubelet_size) == (16, 2)
+    assert cfg.data.source == "video_jsonl"
+
+    image_model = load_config(TrainConfig, REPO_ROOT / "configs" / "vljepa_base.yaml")
+    image_model.data.source = "synthetic_video"
+    with pytest.raises(ValueError, match="need encoder.name='video_vit'"):
+        mod.resolve_config(image_model)
+
+    video_model = load_config(TrainConfig, REPO_ROOT / "configs" / "vljepa_video.yaml")
+    video_model.data.source = "jsonl"
+    with pytest.raises(ValueError, match="needs data.source='video_jsonl'"):
+        mod.resolve_config(video_model)
+
+
+def test_pretrain_multimodal_video_end_to_end_and_export(tmp_path: Path) -> None:
+    mod = _load_recipe("pretrain_multimodal")
+    save_dir = tmp_path / "vljepa_video"
+    mod.main(_tiny_video_vljepa_args(save_dir))
+
+    ckpt = torch.load(save_dir / "epoch_02.pt", map_location="cpu")
+    assert ckpt["config"]["encoder"]["name"] == "video_vit"
+    assert ckpt["tokenizer"]["type"] == "simple_hash"
+    rows = _read_jsonl(save_dir / "metrics.jsonl")
+    train_rows = [row for row in rows if "loss" in row]
+    val_rows = [row for row in rows if "val_loss" in row]
+    assert len(train_rows) >= 2 and len(val_rows) == 2
+    for row in train_rows:
+        assert math.isfinite(float(row["loss"]))
+        assert 0.0 <= float(row["i2t_r1"]) <= 100.0
+        assert 0.0 <= float(row["t2i_r1"]) <= 100.0
+    for row in val_rows:
+        assert math.isfinite(float(row["val_loss"]))
+        assert 0.0 <= float(row["val_i2t_r1"]) <= 100.0
+        assert 0.0 <= float(row["val_t2i_r1"]) <= 100.0
+
+    loaded = from_pretrained(save_dir / "pretrained")
+    assert isinstance(loaded, VideoViTEncoder)
+    for key, value in loaded.state_dict().items():
+        assert torch.equal(value, ckpt["model"][f"vision_encoder.{key}"]), (
+            f"Exported video weight mismatch in {key}"
+        )
+
+    # The trained video checkpoint evaluates through the same retrieval recipe.
+    eval_retrieval = _load_recipe("eval_retrieval")
+    result = eval_retrieval.main(
+        ["--ckpt", str(save_dir / "epoch_02.pt"), "--synthetic", "--synthetic-samples", "8",
+         "--synthetic-classes", "4", "--batch-size", "4", "--device", "cpu"]
+    )  # fmt: skip
+    assert result["data"]["source"] == "synthetic_video"
+    assert result["data"]["video"] is True and result["data"]["num_frames"] == 4
+    assert result["config"]["video"] is True
+    assert math.isfinite(result["metrics"]["i2t_r1"])
+    assert math.isfinite(result["metrics"]["random/i2t_r1"])
+
+
+def test_pretrain_multimodal_video_resume_exact(tmp_path: Path) -> None:
+    mod = _load_recipe("pretrain_multimodal")
+    full, resumed = tmp_path / "full", tmp_path / "resumed"
+    mod.main(_tiny_video_vljepa_args(full))
+    mod.main(
+        _tiny_video_vljepa_args(
+            resumed, "--resume", str(full / "epoch_01.pt")
+        )
+    )
+    full_state = torch.load(full / "epoch_02.pt", map_location="cpu")["model"]
+    resumed_state = torch.load(resumed / "epoch_02.pt", map_location="cpu")["model"]
+    assert all(torch.equal(full_state[key], resumed_state[key]) for key in full_state)
+
+
+def test_pretrain_and_retrieve_from_a_video_jsonl_manifest(tmp_path: Path) -> None:
+    from cleanjepa.data.video import SyntheticVideoDataset
+
+    mod = _load_recipe("pretrain_multimodal")
+    clips = SyntheticVideoDataset(num_samples=8, num_frames=4, img_size=16, num_classes=2, seed=3)
+    records = []
+    for i in range(len(clips)):
+        clip, label = clips[i]
+        path = tmp_path / f"clip_{i}.pt"
+        torch.save(clip, path)
+        records.append({"video": path.name, "text": f"motion {label}", "label": label})
+    manifest = tmp_path / "video_pairs.jsonl"
+    manifest.write_text("\n".join(json.dumps(record) for record in records), encoding="utf-8")
+
+    save_dir = tmp_path / "video_jsonl"
+    mod.main(
+        _tiny_video_vljepa_args(
+            save_dir,
+            "--data.source",
+            "video_jsonl",
+            "--data.path",
+            str(manifest),
+            "--data.batch_size",
+            "4",
+            "--epochs",
+            "1",
+        )
+    )
+    ckpt = torch.load(save_dir / "epoch_01.pt", map_location="cpu")
+    assert ckpt["config"]["data"]["source"] == "video_jsonl"
+    assert ckpt["config"]["data"]["path"] == str(manifest)
+
+    eval_retrieval = _load_recipe("eval_retrieval")
+    result = eval_retrieval.main(
+        ["--ckpt", str(save_dir / "epoch_01.pt"), "--data-source", "video_jsonl",
+         "--data", str(manifest), "--batch-size", "4", "--device", "cpu"]
+    )  # fmt: skip
+    assert result["data"]["source"] == "video_jsonl"
+    assert result["data"]["video"] is True and result["data"]["num_frames"] == 4
+    assert math.isfinite(result["metrics"]["i2t_r1"])
+    assert math.isfinite(result["metrics"]["t2i_medr"])

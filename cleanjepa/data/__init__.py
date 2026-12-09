@@ -15,6 +15,7 @@ from cleanjepa.data.video import (
     VideoClipDataset,
     build_video_dataset,
     gpu_video_random_resized_crop,
+    load_clip_file,
 )
 from cleanjepa.data.vision import (
     HFImageDataset,
@@ -49,6 +50,7 @@ __all__ = [
     "gpu_multiview_crop",
     "gpu_random_resized_crop",
     "gpu_video_random_resized_crop",
+    "load_clip_file",
     "resolve_data",
     "split_episodes",
 ]

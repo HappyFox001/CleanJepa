@@ -1,0 +1,81 @@
+# VL-JEPA Video preset (VideoViT + TextTransformer + CrossModalPredictor + SIGReg + Muon/WSD)
+# Run: python recipes/pretrain_multimodal.py --config configs/vljepa_video.yaml \
+#          --data.path /path/to/video_pairs.jsonl
+# Manifest records are {"video": <path or .pt/.npy clip>, "text": <caption>, "label": optional};
+# relative paths resolve from the manifest's directory. For a zero-download CPU smoke run use
+# --data.source synthetic_video and the tiny encoder overrides in the recipe docstring.
+encoder:
+  name: video_vit
+  num_frames: 16
+  tubelet_size: 2
+  img_size: 224
+  patch_size: 16
+  embed_dim: 384
+  depth: 12
+  heads: 6
+  extra:
+    grad_checkpointing: false
+
+predictor:
+  name: masked
+  embed_dim: 384
+  pred_dim: 256
+  depth: 4
+  heads: 4
+  num_tokens: 392
+  mlp_dim: 1024
+  extra:
+    latent_dim: 256
+    text_vocab_size: 8192
+    text_max_seq_len: 32
+    text_embed_dim: 256
+    text_depth: 4
+    text_heads: 4
+    text_pad_token_id: 0
+    bidirectional: true
+    norm_eps: 1.0e-6
+
+masking:
+  name: multiblock_2d
+  num_targets: 4
+  min_keep: 10
+
+objective:
+  name: sigreg
+  weight: 0.05
+  num_proj: 1024
+  token_mode: framemean
+  quadrature: trapezoid
+  extra:
+    wsd_decay_frac: 0.2
+    wsd_decay_type: cosine
+
+optim:
+  optimizer: muon
+  lr: 5.0e-4
+  min_lr: 1.0e-6
+  weight_decay: 0.05
+  weight_decay_end: 0.05
+  warmup_epochs: 5
+  betas: [0.9, 0.95]
+  grad_clip: 1.0
+  schedule: wsd
+
+data:
+  source: video_jsonl
+  batch_size: 32
+  num_workers: 4
+  frameskip: 1
+  split: train
+
+system:
+  amp: bf16
+  compile: false
+  seed: 0
+  device: auto
+
+epochs: 50
+save_dir: runs/vljepa_video
+log_every: 50
+eval_every: 1
+keep_last: 0

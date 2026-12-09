@@ -23,6 +23,11 @@ import torch
 from torch.utils.data import Dataset, IterableDataset
 
 from cleanjepa.configs.schema import DataConfig
+from cleanjepa.data.video import (
+    SyntheticVideoDataset,
+    _normalize_clip_tensor,
+    load_clip_file,
+)
 from cleanjepa.data.vision import (
     _as_data_mapping,
     _load_image_file,
@@ -30,7 +35,7 @@ from cleanjepa.data.vision import (
 )
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+|[^\s\w]")
-_VALID_MULTIMODAL_SOURCES = ("jsonl", "hf", "synthetic")
+_VALID_MULTIMODAL_SOURCES = ("jsonl", "hf", "synthetic", "video_jsonl", "synthetic_video")
 
 _SYNTHETIC_COLORS: tuple[tuple[str, tuple[float, float, float]], ...] = (
     ("red", (225.0, 45.0, 45.0)),
@@ -394,6 +399,105 @@ class MultimodalPairDataset(Dataset):
         return img, input_ids, attention_mask, label
 
 
+def _load_video_entry(
+    entry: Any,
+    *,
+    video_root: Path | None,
+    num_frames: int,
+    frame_stride: int,
+    sampling: str,
+    backend: str,
+    img_size: int | None,
+) -> torch.Tensor:
+    if isinstance(entry, (str, Path)):
+        path = Path(entry)
+        if not path.is_absolute() and video_root is not None:
+            path = video_root / path
+        if not path.is_file():
+            raise FileNotFoundError(f"Video file referenced by manifest does not exist: {path}")
+        return load_clip_file(
+            path,
+            num_frames=num_frames,
+            frame_stride=frame_stride,
+            sampling=sampling,
+            backend=backend,
+            img_size=img_size,
+        )
+    return _normalize_clip_tensor(
+        torch.as_tensor(entry),
+        num_frames=num_frames,
+        frame_stride=frame_stride,
+        sampling=sampling,
+        img_size=img_size,
+    )
+
+
+class VideoTextDataset(MultimodalPairDataset):
+    """JSONL/JSON video-text pair dataset returning `(clip, input_ids, attention_mask, label)`.
+
+    Reads the same manifests as `MultimodalPairDataset` but with `{"video": ..., "text": ...,
+    "label": optional}` records. Video entries may be container paths (decoded lazily through the
+    existing `[video]` backends) or `.pt`/`.pth`/`.npy` tensors `(T, C, H, W)` for CPU-only tests.
+    """
+
+    def __init__(
+        self,
+        manifest_path: str | Path | None = None,
+        *,
+        records: Sequence[Mapping[str, Any]] | None = None,
+        video_root: str | Path | None = None,
+        tokenizer: Any = None,
+        num_frames: int = 8,
+        frame_stride: int = 1,
+        sampling: str = "uniform",
+        backend: str = "auto",
+        img_size: int | None = None,
+        video_key: str = "video",
+        text_key: str = "text",
+        label_key: str | None = "label",
+        transform: Callable[[torch.Tensor], Any] | None = None,
+    ) -> None:
+        super().__init__(
+            manifest_path,
+            records=records,
+            image_root=video_root,
+            tokenizer=tokenizer,
+            img_size=img_size,
+            image_key=video_key,
+            text_key=text_key,
+            label_key=label_key,
+            transform=transform,
+        )
+        self.num_frames = int(num_frames)
+        self.frame_stride = int(frame_stride)
+        self.sampling = sampling
+        self.backend = backend
+
+    def __getitem__(self, index: int) -> tuple[Any, torch.Tensor, torch.Tensor, int]:
+        """Return `(clip (T, 3, H, W) uint8, input_ids (L,), attention_mask (L,), label)`."""
+        row = self.records[index]
+        if self.image_key not in row:
+            raise KeyError(
+                f"Video column {self.image_key!r} not found in record "
+                f"(available: {list(row.keys())})."
+            )
+        clip = _load_video_entry(
+            row[self.image_key],
+            video_root=self.image_root,
+            num_frames=self.num_frames,
+            frame_stride=self.frame_stride,
+            sampling=self.sampling,
+            backend=self.backend,
+            img_size=self.img_size,
+        )
+        if self.transform is not None:
+            clip = self.transform(clip)
+        caption = _extract_caption(row, self.text_key)
+        input_ids, attention_mask = self.tokenizer.encode(caption)
+        label = _parse_optional_label(row, self.label_key)
+        return clip, input_ids, attention_mask, label
+
+
 class HFMultimodalDataset(Dataset):
     """Lazy wrapper around Hugging Face `datasets` for paired image-text splits.
 
@@ -637,19 +741,94 @@ class SyntheticMultimodalDataset(Dataset):
         )
 
 
+class SyntheticVideoTextDataset(Dataset):
+    """Deterministic pure-PyTorch video-caption dataset built on `SyntheticVideoDataset`.
+
+    Each motion class gets distinct captions and zero-shot prompts, so video-text retrieval and
+    classification run on CPU without downloading a dataset or installing a video decoder.
+    """
+
+    _CAPTION_TEMPLATES = (
+        "a video of a shape moving in direction {direction}",
+        "a clip where the object travels toward angle {direction}",
+        "a moving shape following motion mode {direction}",
+    )
+
+    def __init__(
+        self,
+        num_samples: int = 128,
+        num_frames: int = 8,
+        img_size: int = 32,
+        num_classes: int = 4,
+        max_length: int = 16,
+        vocab_size: int = 8192,
+        tokenizer: Any = None,
+        seed: int = 0,
+        transform: Callable[[torch.Tensor], Any] | None = None,
+    ) -> None:
+        super().__init__()
+        self.video = SyntheticVideoDataset(
+            num_samples=num_samples,
+            num_frames=num_frames,
+            img_size=img_size,
+            num_classes=num_classes,
+            seed=seed,
+            transform=transform,
+        )
+        self.tokenizer = (
+            tokenizer
+            if tokenizer is not None
+            else SimpleHashTokenizer(vocab_size=vocab_size, max_length=max_length)
+        )
+        self.num_samples = int(num_samples)
+        self.num_frames = int(num_frames)
+        self.img_size = int(img_size)
+        self.num_classes = int(num_classes)
+        self.classes = [f"motion {i}" for i in range(self.num_classes)]
+        self.class_to_idx = {name: i for i, name in enumerate(self.classes)}
+        self.class_prompts = [
+            f"a video moving in direction {i}" for i in range(self.num_classes)
+        ]
+        self._labels = self.video.labels
+        gen = torch.Generator().manual_seed(seed + 1)
+        choices = torch.randint(
+            0, len(self._CAPTION_TEMPLATES), (self.num_samples,), generator=gen
+        )
+        labels = self._labels.tolist()
+        self.captions = [
+            self._CAPTION_TEMPLATES[int(choices[i])].format(direction=int(labels[i]))
+            for i in range(self.num_samples)
+        ]
+        self._input_ids, self._attention_mask = self.tokenizer.encode_batch(self.captions)
+
+    def __len__(self) -> int:
+        return self.num_samples
+
+    def __getitem__(self, index: int) -> tuple[Any, torch.Tensor, torch.Tensor, int]:
+        """Return `(clip (T, 3, H, W) uint8, input_ids (L,), attention_mask (L,), label)`."""
+        clip, label = self.video[index]
+        return (
+            clip,
+            self._input_ids[index],
+            self._attention_mask[index],
+            int(label),
+        )
+
+
 def build_multimodal_dataset(
     cfg: DataConfig | Mapping[str, object],
     **overrides: object,
 ) -> Dataset:
-    """Build a standardized multimodal image-text dataset from a `DataConfig` or mapping.
+    """Build a standardized multimodal image- or video-text dataset from a `DataConfig` or mapping.
 
-    Every dataset returned by this factory yields 4-tuples `(image, input_ids, attention_mask,
-    label)` where `image` is `(3, H, W)` uint8 (or transformed), `input_ids` and `attention_mask`
-    are `(L,)` int64, and `label` is `int`.
+    Every dataset returned by this factory yields 4-tuples `(vision, input_ids, attention_mask,
+    label)`: `vision` is a `(3, H, W)` uint8 image or a `(T, 3, H, W)` uint8 clip (optionally
+    transformed), `input_ids`/`attention_mask` are `(L,)` int64, and `label` is `int`.
 
     Args:
-        cfg: `DataConfig` or mapping specifying `source` in `("jsonl", "hf", "synthetic")` plus
-            source-specific keys (`path`, `split`, `img_size`, `max_length`, `vocab_size`, etc.).
+        cfg: `DataConfig` or mapping specifying `source` in `("jsonl", "hf", "synthetic",
+            "video_jsonl", "synthetic_video")` plus source-specific keys (`path`, `split`,
+            `img_size`, `num_frames`, `max_length`, `vocab_size`, etc.).
         **overrides: Runtime overrides merged on top of `cfg`.
 
     Returns:
@@ -692,6 +871,29 @@ def build_multimodal_dataset(
             transform=transform,
         )
 
+    if source == "video_jsonl":
+        raw_path = mapping.get("path")
+        records = mapping.get("records")
+        if not raw_path and records is None:
+            raise ValueError("source='video_jsonl' requires a non-empty `path` (or `records`).")
+        video_root = mapping.get("video_root")
+        label_key = mapping.get("label_key", "label")
+        return VideoTextDataset(
+            None if not raw_path else str(raw_path),
+            records=records,
+            video_root=None if video_root is None else str(video_root),
+            tokenizer=tokenizer,
+            num_frames=int(mapping.get("num_frames", 8)),
+            frame_stride=int(mapping.get("frame_stride", mapping.get("frameskip", 1))),
+            sampling=str(mapping.get("sampling", "uniform")),
+            backend=str(mapping.get("backend", "auto")),
+            img_size=img_size,
+            video_key=str(mapping.get("video_key", "video")),
+            text_key=str(mapping.get("text_key", "text")),
+            label_key=None if label_key is None else str(label_key),
+            transform=transform,
+        )
+
     if source == "hf":
         raw_path = mapping.get("path")
         dataset_obj = mapping.get("dataset")
@@ -724,6 +926,19 @@ def build_multimodal_dataset(
             transform=transform,
         )
 
+    if source == "synthetic_video":
+        return SyntheticVideoTextDataset(
+            num_samples=int(mapping.get("num_samples", 128)),
+            num_frames=int(mapping.get("num_frames", 8)),
+            img_size=32 if img_size is None else img_size,
+            num_classes=int(mapping.get("num_classes", 4)),
+            max_length=int(mapping.get("max_length", 16)),
+            vocab_size=int(mapping.get("vocab_size", 8192)),
+            tokenizer=tokenizer,
+            seed=int(mapping.get("seed", 0)),
+            transform=transform,
+        )
+
     raise ValueError(
         f"Unknown multimodal data source {source!r}; "
         f"valid sources are {list(_VALID_MULTIMODAL_SOURCES)}."
@@ -737,5 +952,7 @@ __all__ = [
     "MultimodalPairDataset",
     "SimpleHashTokenizer",
     "SyntheticMultimodalDataset",
+    "SyntheticVideoTextDataset",
+    "VideoTextDataset",
     "build_multimodal_dataset",
 ]

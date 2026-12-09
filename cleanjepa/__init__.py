@@ -50,6 +50,7 @@ from cleanjepa.data import (
     VideoClipDataset,
     build_video_dataset,
     gpu_video_random_resized_crop,
+    load_clip_file,
     resolve_data,
     split_episodes,
 )
@@ -59,6 +60,8 @@ from cleanjepa.data.multimodal import (
     MultimodalPairDataset,
     SimpleHashTokenizer,
     SyntheticMultimodalDataset,
+    SyntheticVideoTextDataset,
+    VideoTextDataset,
     build_multimodal_dataset,
 )
 
@@ -266,10 +269,13 @@ __all__ = [
     "SimpleHashTokenizer",
     "SyntheticMultimodalDataset",
     "SyntheticVideoDataset",
+    "SyntheticVideoTextDataset",
     "VideoClipDataset",
+    "VideoTextDataset",
     "build_multimodal_dataset",
     "build_video_dataset",
     "gpu_video_random_resized_crop",
+    "load_clip_file",
     "resolve_data",
     "split_episodes",
     # Disentanglement

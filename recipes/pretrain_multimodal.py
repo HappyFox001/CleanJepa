@@ -20,6 +20,9 @@ Differences from official VL-JEPA (Meta FAIR, 2025):
   - Trains both a lightweight pure-PyTorch `TextTransformerEncoder` (using `SimpleHashTokenizer`
     by default, or `HFTokenizerAdapter` when configured) and the vision encoder (`ViTEncoder` or
     `VideoViTEncoder`) end-to-end instead of relying on a frozen pretrained LLM/Gemma text target.
+  - Supports video-text pairs (`data.source=video_jsonl` or `synthetic_video` with
+    `encoder.name=video_vit`); clips are `(T, 3, H, W)` frames and the same cross-modal latent
+    prediction loop runs unchanged.
   - Supports bidirectional cross-modal latent prediction (`vision -> text` and `text -> vision`)
     and non-EMA anti-collapse objectives (`SIGReg`, `RDMReg`, `VICReg`) alongside `EMAEncoder`.
   - Runs an explicit PyTorch loop (CPU/CUDA/MPS) with optional `torchrun` DDP / FSDP2
@@ -32,6 +35,10 @@ Examples:
   # VL-JEPA Base (ViT-S/16 + TextTransformer + SIGReg + Muon/WSD) on a JSONL manifest
   python recipes/pretrain_multimodal.py --config configs/vljepa_base.yaml \\
       --data.path /path/to/pairs.jsonl
+
+  # Video-text VL-JEPA (VideoViT + the same text/predictor stack) on a video JSONL manifest
+  python recipes/pretrain_multimodal.py --config configs/vljepa_video.yaml \\
+      --data.path /path/to/video_pairs.jsonl
 
   # Fast CPU smoke run on built-in synthetic paired image-caption data
   python recipes/pretrain_multimodal.py --config configs/vljepa_base.yaml \\
@@ -124,6 +131,18 @@ def resolve_config(cfg: TrainConfig) -> TrainConfig:
             "expected 'sigreg', 'rdmreg', 'vicreg', or 'ema'."
         )
 
+    video_source = cfg.data.source in ("video_jsonl", "synthetic_video")
+    if video_source and cfg.encoder.name != "video_vit":
+        raise ValueError(
+            "Video-text data sources need encoder.name='video_vit' "
+            f"(got {cfg.encoder.name!r})."
+        )
+    if cfg.encoder.name == "video_vit" and not video_source:
+        raise ValueError(
+            "encoder.name='video_vit' needs data.source='video_jsonl' or 'synthetic_video' "
+            f"(got {cfg.data.source!r})."
+        )
+
     cfg.encoder.extra.setdefault("grad_checkpointing", False)
     cfg.encoder.extra.setdefault("grad_checkpointing_every_n", 1)
     dist_strategy = str(cfg.encoder.extra.get("dist_strategy", "ddp")).lower()
@@ -193,6 +212,8 @@ def make_datasets(
     p_extra = cfg.predictor.extra
     ds_kwargs: dict[str, object] = {
         "img_size": cfg.encoder.img_size,
+        "num_frames": cfg.encoder.num_frames,
+        "frame_stride": cfg.data.frameskip,
         "tokenizer": tokenizer,
         "vocab_size": int(p_extra["text_vocab_size"]),
         "max_length": int(p_extra["text_max_seq_len"]),
