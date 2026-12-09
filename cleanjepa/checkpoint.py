@@ -105,29 +105,30 @@ def build_world_model(
             flow_alpha_state=cfg["flow_alpha_state"],
         ).to(device)  # fmt: skip
     encoder = build_encoder({**cfg, "img_size": img_size, "patch_size": patch_size})
+    state_dim = cfg.get("state_dim", cfg["embed_dim"])
     intent_actor = None
     if cfg.get("intact", False):  # Checkpoints from before INTACT have no actor.
         intent_actor = IntentActionActor(
-            cfg["embed_dim"], cfg["embed_dim"], action_dim, hidden_dim=cfg["intact_hidden"], depth=cfg["intact_depth"]
+            state_dim, state_dim, action_dim, hidden_dim=cfg["intact_hidden"], depth=cfg["intact_depth"]
         )
     dsreg_head = None
     if cfg.get("dsreg", False):  # Checkpoints from before DSReg training have no head.
         dsreg_head = DSReg(
-            cfg["embed_dim"], k=cfg["dsreg_k"], ridge=cfg["dsreg_ridge"], anchors=cfg["dsreg_anchors"],
+            state_dim, k=cfg["dsreg_k"], ridge=cfg["dsreg_ridge"], anchors=cfg["dsreg_anchors"],
             momentum=cfg["dsreg_momentum"],
         )  # fmt: skip
     goal_critic = action_proposer = None
     if cfg.get("playwm", False):  # Checkpoints from before PlayWM training have no critic/proposer.
         goal_critic = GoalValueCritic(
-            cfg["embed_dim"], hidden_dim=cfg["playwm_hidden"], depth=cfg["playwm_depth"], gamma=cfg["playwm_gamma"]
+            state_dim, hidden_dim=cfg["playwm_hidden"], depth=cfg["playwm_depth"], gamma=cfg["playwm_gamma"]
         )
         action_proposer = ActionProposer(
-            cfg["embed_dim"], action_dim, hidden_dim=cfg["playwm_hidden"], depth=cfg["playwm_depth"]
+            state_dim, action_dim, hidden_dim=cfg["playwm_hidden"], depth=cfg["playwm_depth"]
         )
     return JEPAWorldModel(
         encoder=encoder,
         action_dim=action_dim,
-        embed_dim=cfg.get("state_dim", cfg["embed_dim"]),
+        embed_dim=state_dim,
         history_size=cfg["history_size"],
         representation=cfg["rep"],
         pool=cfg.get("pool", 2),

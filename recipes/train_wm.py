@@ -306,7 +306,7 @@ PRESETS: dict[str, dict[str, object]] = {
         "encoder": "dinov2", "rep": "cls", "head": "direct", "frozen_eyes": True,
         "frozen_readout": "grid", "frozen_grid": 2, "frozen_adapter": "mlp",
         "predictor_head": "linear", "rollout_steps": 5, "reg": "sigreg",
-        "embed_dim": 192, "img_size": 224, "patch_size": 14,
+        "embed_dim": 384, "state_dim": 192, "img_size": 224, "patch_size": 14,
     },
     # DINO-WM predicts raw frozen DINOv2 patch features, which cannot collapse: no projector or regularizer.
     "dino-wm": {
@@ -1034,22 +1034,22 @@ def main() -> None:
         use_projector=not args.no_projector,
         projector_act=args.projector_act,
         intent_actor=(
-            IntentActionActor(args.embed_dim, args.embed_dim, action_dim, hidden_dim=args.intact_hidden, depth=args.intact_depth)
+            IntentActionActor(args.state_dim, args.state_dim, action_dim, hidden_dim=args.intact_hidden, depth=args.intact_depth)
             if args.intact
             else None
         ),
         dsreg_head=(
-            DSReg(args.embed_dim, k=args.dsreg_k, ridge=args.dsreg_ridge, anchors=args.dsreg_anchors, momentum=args.dsreg_momentum)
+            DSReg(args.state_dim, k=args.dsreg_k, ridge=args.dsreg_ridge, anchors=args.dsreg_anchors, momentum=args.dsreg_momentum)
             if args.dsreg
             else None
         ),
         goal_critic=(
-            GoalValueCritic(args.embed_dim, hidden_dim=args.playwm_hidden, depth=args.playwm_depth, gamma=args.playwm_gamma)
+            GoalValueCritic(args.state_dim, hidden_dim=args.playwm_hidden, depth=args.playwm_depth, gamma=args.playwm_gamma)
             if args.playwm
             else None
         ),
         action_proposer=(
-            ActionProposer(args.embed_dim, action_dim, hidden_dim=args.playwm_hidden, depth=args.playwm_depth)
+            ActionProposer(args.state_dim, action_dim, hidden_dim=args.playwm_hidden, depth=args.playwm_depth)
             if args.playwm
             else None
         ),

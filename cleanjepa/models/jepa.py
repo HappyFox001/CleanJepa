@@ -189,10 +189,13 @@ class JEPAWorldModel(nn.Module):
                 factorized=factorized_predictor,
             )
 
-        if head_mode == "direct" and predictor_head == "mlp":
-            self.pred_head: nn.Module = MLPProjector(
-                embed_dim, embed_dim, projector_hidden_dim, relu_out=relu_out, act=projector_act
-            )
+        if head_mode == "direct":
+            if predictor_head == "mlp":
+                self.pred_head: nn.Module = MLPProjector(
+                    embed_dim, embed_dim, projector_hidden_dim, relu_out=relu_out, act=projector_act
+                )
+            else:
+                self.pred_head = nn.Linear(embed_dim, embed_dim)
         else:
             head = nn.Linear(embed_dim, embed_dim)
             nn.init.zeros_(head.weight)
@@ -226,7 +229,8 @@ class JEPAWorldModel(nn.Module):
         flat = pixels.reshape(B * T, *pixels.shape[2:])
         if self.frozen_eyes:
             tokens = "cls" if self.frozen_readout == "cls" else "patches"
-            feat = self.encoder(flat, return_tokens=tokens, pool=1)
+            with torch.no_grad():
+                feat = self.encoder(flat, return_tokens=tokens, pool=1)
             emb = self.projector(feat)
             feat = feat.reshape(B, T, *feat.shape[1:]) if feat.ndim > 1 else feat.reshape(B, T, feat.size(-1))
             return feat, emb.reshape(B, T, self.embed_dim)

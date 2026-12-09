@@ -102,7 +102,8 @@ def test_frozen_eyes_model_keeps_encoder_frozen_and_trains_adapter():
 
     loss = (pred - emb[:, 1:4]).pow(2).mean() + rollout[:, 3:].pow(2).mean()
     loss.backward()
-    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.projector.parameters())
+    for module in (model.projector, model.pred_input, model.predictor, model.pred_head):
+        assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in module.parameters())
     assert not any(p.grad is not None for p in model.encoder.parameters())
 
     # An optimizer step updates the adapter but leaves every frozen encoder tensor bit-identical.
@@ -149,6 +150,7 @@ def test_frozen_eyes_preset_and_config_parse(monkeypatch):
 
     preset = parse("--preset", "frozen-eyes")
     assert preset.frozen_eyes and preset.encoder == "dinov2"
+    assert (preset.embed_dim, preset.state_dim) == (384, 192)
     assert (preset.frozen_readout, preset.frozen_grid, preset.frozen_adapter) == ("grid", 2, "mlp")
     assert (preset.predictor_head, preset.rollout_steps) == ("linear", 5)
     cfg = load_config(WorldModelConfig, REPO_ROOT / "configs" / "wm_frozen_eyes.yaml")
@@ -188,7 +190,7 @@ def test_frozen_eyes_train_wm_rollout_resume_and_v2(monkeypatch, tmp_path):
     exported, bundle = from_pretrained(tmp_path / "full" / "pretrained", return_config=True)
     assert isinstance(exported.projector, FrozenEyesAdapter)
     assert bundle["config"]["frozen_eyes"] is True
-    assert all(torch.equal(v, exported.state_dict()[k]) for k, v in exported.state_dict().items())
+    assert all(torch.equal(v, exported.state_dict()[k]) for k, v in full.items())
 
 
 def test_frozen_eyes_planning_rollout_with_eval_plan(monkeypatch, tmp_path):
