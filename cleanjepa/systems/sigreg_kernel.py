@@ -265,11 +265,60 @@ if HAS_TRITON:
         tl.store(part_sin_ptr + out_offs, sum_sin, mask=out_mask)
 
     @triton.jit
+    def _sigreg_phasor_reduce_triton(
+        part_cos_ptr,
+        part_sin_ptr,
+        weights_ptr,
+        phi_ptr,
+        diff_cos_ptr,
+        mean_sin_ptr,
+        err_w_ptr,
+        n_samples,
+        n_proj,
+        stride_ps,
+        stride_pm,
+        stride_pk,
+        stride_om,
+        stride_ok,
+        BLOCK_M: tl.constexpr,
+        SPLIT_N: tl.constexpr,
+    ) -> None:
+        """Fuse Split-N partial reduction and `(diff_cos, mean_sin, err_w)` into one kernel."""
+        pid_m = tl.program_id(axis=0)
+        pid_k = tl.program_id(axis=1)
+        m_offs = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        m_mask = m_offs < n_proj
+
+        if pid_k == 0:
+            diff_c = tl.zeros((BLOCK_M,), dtype=tl.float32)
+            mean_s = tl.zeros((BLOCK_M,), dtype=tl.float32)
+            err_w = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        else:
+            sum_c = tl.zeros((BLOCK_M,), dtype=tl.float32)
+            sum_s = tl.zeros((BLOCK_M,), dtype=tl.float32)
+            base_mk = m_offs * stride_pm + pid_k * stride_pk
+            for s in tl.static_range(0, SPLIT_N):
+                offs = s * stride_ps + base_mk
+                sum_c += tl.load(part_cos_ptr + offs, mask=m_mask, other=0.0).to(tl.float32)
+                sum_s += tl.load(part_sin_ptr + offs, mask=m_mask, other=0.0).to(tl.float32)
+            inv_n = 1.0 / n_samples
+            phi_k = tl.load(phi_ptr + pid_k).to(tl.float32)
+            w_k = tl.load(weights_ptr + pid_k).to(tl.float32)
+            diff_c = sum_c * inv_n - phi_k
+            mean_s = sum_s * inv_n
+            err_w = (diff_c * diff_c + mean_s * mean_s) * w_k
+
+        out_offs = m_offs * stride_om + pid_k * stride_ok
+        tl.store(diff_cos_ptr + out_offs, diff_c, mask=m_mask)
+        tl.store(mean_sin_ptr + out_offs, mean_s, mask=m_mask)
+        tl.store(err_w_ptr + out_offs, err_w, mask=m_mask)
+
+    @triton.jit
     def _sigreg_phasor_bwd_triton(
         proj_ptr,
         diff_cos_ptr,
         mean_sin_ptr,
-        wt_ptr,
+        weights_ptr,
         grad_out_ptr,
         grad_proj_ptr,
         dt,
@@ -314,7 +363,7 @@ if HAS_TRITON:
                 sn = s * c1 + c * s1
                 c = cn
                 s = sn
-            wt_k = tl.load(wt_ptr + k).to(tl.float32)
+            wt_k = tl.load(weights_ptr + k).to(tl.float32) * (k * dt)
             ok_offs = m_offs * stride_om + k * stride_ok
             diff_c = tl.load(diff_cos_ptr + ok_offs, mask=m_mask, other=0.0).to(tl.float32)
             mean_s = tl.load(mean_sin_ptr + ok_offs, mask=m_mask, other=0.0).to(tl.float32)
@@ -332,6 +381,7 @@ else:  # pragma: no cover - CPU / non-Triton environments
     _sigreg_epps_pulley_triton: Any = None
     _sigreg_epps_pulley_bwd_triton: Any = None
     _sigreg_phasor_fwd_triton: Any = None
+    _sigreg_phasor_reduce_triton: Any = None
     _sigreg_phasor_bwd_triton: Any = None
 
 
@@ -357,6 +407,10 @@ class _FusedSIGRegEppsPulleyFn(torch.autograd.Function):
         block_n, block_m = 64, 32
         use_phasor = uniform_step is not None and 2 <= n_knots <= _MAX_PHASOR_KNOTS
 
+        diff_cos = torch.empty((n_proj, n_knots), device=proj_f.device, dtype=torch.float32)
+        mean_sin = torch.empty((n_proj, n_knots), device=proj_f.device, dtype=torch.float32)
+        err_w = torch.empty((n_proj, n_knots), device=proj_f.device, dtype=torch.float32)
+
         with torch.cuda.device(proj_f.device):
             if use_phasor:
                 assert uniform_step is not None
@@ -365,14 +419,13 @@ class _FusedSIGRegEppsPulleyFn(torch.autograd.Function):
                 split_n = min(max_splits, 8, max(1, triton.cdiv(512, num_m_tiles)))
                 k_pad = max(2, triton.next_power_of_2(n_knots - 1))
 
-                part_cos = torch.zeros(
+                part_cos = torch.empty(
                     (split_n, n_proj, n_knots), device=proj_f.device, dtype=torch.float32
                 )
-                part_sin = torch.zeros(
+                part_sin = torch.empty(
                     (split_n, n_proj, n_knots), device=proj_f.device, dtype=torch.float32
                 )
-                grid = (num_m_tiles, split_n)
-                _sigreg_phasor_fwd_triton[grid](
+                _sigreg_phasor_fwd_triton[(num_m_tiles, split_n)](
                     proj_f,
                     float(uniform_step),
                     part_cos,
@@ -390,18 +443,26 @@ class _FusedSIGRegEppsPulleyFn(torch.autograd.Function):
                     K_PAD=k_pad,
                     SPLIT_N=split_n,
                 )
-                sum_cos = part_cos.sum(dim=0)
-                sum_sin = part_sin.sum(dim=0)
-                sum_cos[:, 0] = float(n_samples)
-                inv_n = 1.0 / float(n_samples)
-                diff_cos = (sum_cos * inv_n - phi_f.unsqueeze(0)).contiguous()
-                mean_sin = (sum_sin * inv_n).contiguous()
-                err_w = (diff_cos.square() + mean_sin.square()) * w_f.unsqueeze(0)
+                reduce_bm = 64
+                _sigreg_phasor_reduce_triton[(triton.cdiv(n_proj, reduce_bm), n_knots)](
+                    part_cos,
+                    part_sin,
+                    w_f,
+                    phi_f,
+                    diff_cos,
+                    mean_sin,
+                    err_w,
+                    n_samples,
+                    n_proj,
+                    part_cos.stride(0),
+                    part_cos.stride(1),
+                    part_cos.stride(2),
+                    diff_cos.stride(0),
+                    diff_cos.stride(1),
+                    BLOCK_M=reduce_bm,
+                    SPLIT_N=split_n,
+                )
             else:
-                diff_cos = torch.empty((n_proj, n_knots), device=proj_f.device, dtype=torch.float32)
-                mean_sin = torch.empty((n_proj, n_knots), device=proj_f.device, dtype=torch.float32)
-                err_w = torch.empty((n_proj, n_knots), device=proj_f.device, dtype=torch.float32)
-
                 grid = (triton.cdiv(n_proj, block_m), n_knots)
                 _sigreg_epps_pulley_triton[grid](
                     proj_f,
@@ -440,12 +501,11 @@ class _FusedSIGRegEppsPulleyFn(torch.autograd.Function):
         grid = (triton.cdiv(n_samples, block_n), triton.cdiv(n_proj, block_m))
         with torch.cuda.device(proj_f.device):
             if ctx.uniform_step is not None:
-                wt_f = (w_f * t_f).contiguous()
                 _sigreg_phasor_bwd_triton[grid](
                     proj_f,
                     diff_cos,
                     mean_sin,
-                    wt_f,
+                    w_f,
                     grad_out_f,
                     grad_proj,
                     ctx.uniform_step,
