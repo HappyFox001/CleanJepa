@@ -17,7 +17,11 @@ Worlds (`--env`), each with its own task protocol, in its class docstring:
   pusht, tworoom, reacher, cube
                 `SwmPlanningWorld`: LeWM's evaluation in stable-worldmodel, with start and goal
                 states from `--data` (`cleanjepa.worlds.swm` lists its differences from LeWM's
-                eval.py). swm runs the episodes; it needs `stable-worldmodel[env]`.
+                eval.py). swm runs the episodes; it needs `stable-worldmodel[env]`. LeWM draws
+                the tasks from every episode of the file, so a model trained on it has seen them;
+                `--held-out` draws them only from the episodes that the checkpoint's run held out
+                for validation (`split_episodes`, with its `--val-group-key` groups), which needs
+                `--data` to be the file that run trained on.
 Unset flags take the world's defaults (`WORLD_DEFAULTS`, and `ENV_PRESETS` for swm).
 
 Metrics: `success_rate`; `random/success_rate`, uniform random actions on the same tasks with the
@@ -74,7 +78,7 @@ import torch
 
 from cleanjepa import file_fingerprint, import_encoder_modules, pick_device
 from cleanjepa.checkpoint import load_world_model
-from cleanjepa.data import resolve_data
+from cleanjepa.data import episode_groups, resolve_data, split_episodes
 from cleanjepa.models import LeWAM
 from cleanjepa.planners import CEMSolver, LeWAMPlanner, MPCPolicy, build_planner
 from cleanjepa.results import make_result, write_result
@@ -160,6 +164,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     swm.add_argument("--receding-horizon", type=int, default=None, help="Blocks executed per plan (preset: 5).")
     swm.add_argument("--action-block", type=int, default=None, help="Env steps per block (preset: 5).")
     swm.add_argument("--img-size", type=int, default=224, help="Env render size (frames are resized to the model's).")
+    swm.add_argument("--held-out", action="store_true",
+                     help="Draw the tasks only from the episodes the checkpoint held out for validation.")  # fmt: skip
     args = p.parse_args(argv)
 
     kind = family(args.env)
@@ -193,6 +199,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             args.warm_start = True
     if args.warm_start and args.planner != "cem":
         p.error("--warm-start is implemented for --planner cem only")
+    if args.held_out and kind != "swm":
+        p.error("--held-out applies to the swm worlds, whose tasks come from --data")
     if kind == "swm" and not 1 <= args.receding_horizon <= args.horizon:
         p.error(f"--receding-horizon={args.receding_horizon} must be in [1, --horizon={args.horizon}]")
     return args
@@ -211,13 +219,34 @@ def make_world(args: argparse.Namespace) -> PlanningWorld:
     except ImportError as exc:
         raise SystemExit(f"Install the HDF5 extras (`pip install -e '.[wm]'`) to evaluate in swm ({exc}).") from exc
     path, source = resolve_data(args.data)
+    episodes = held_out_episodes(args.ckpt, path) if args.held_out else None
     try:
         world = SwmPlanningWorld(args.env, path, args.num_eval, args.goal_offset, args.action_block,
-                                 args.receding_horizon, args.img_size, args.seed)  # fmt: skip
+                                 args.receding_horizon, args.img_size, args.seed, episodes)  # fmt: skip
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
     world.data = {"path": args.data, "fingerprint": file_fingerprint(path), "source": source}
     return world
+
+
+def held_out_episodes(ckpt: str, path: str) -> list[int]:
+    """The episodes of `path` that the run which wrote `ckpt` held out for validation.
+
+    Repeats that run's split of the same file: `split_episodes` over its episodes, with the
+    `episode_groups` of its `val_group_key`. Checkpoints written before that setting existed were
+    split without groups.
+    """
+    payload = torch.load(ckpt, map_location="cpu", mmap=True)  # Only the settings, not the weights, are read.
+    cfg, trained_on = payload["args"], payload.get("data_fingerprint")
+    if trained_on is not None and trained_on != file_fingerprint(path):
+        raise SystemExit(f"--held-out: the checkpoint was trained on another file than {path}, so its split does not apply.")
+    if not cfg.get("val_fraction"):
+        raise SystemExit("--held-out: the checkpoint was trained with --val-fraction 0, so it held out no episodes.")
+    try:
+        groups = episode_groups(path, cfg.get("val_group_key") or None)
+    except ValueError as exc:
+        raise SystemExit(f"--held-out: {exc}") from exc
+    return split_episodes(list(groups), cfg["val_fraction"], cfg.get("val_split_seed", 0), groups)[1]
 
 
 def load_recording(path: str, pool: int = 8) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -292,7 +321,7 @@ def main(argv: list[str] | None = None) -> None:
     world = make_world(args)
     config: dict[str, object] = {k: getattr(args, k) for k in (
         "env", "ckpt", "planner", "num_eval", "horizon", "budget", "num_samples", "n_steps", "topk",
-        "warm_start", "far", "amp", "seed",
+        "warm_start", "far", "held_out", "amp", "seed",
     )}  # fmt: skip
     config.update(world.protocol)
     if args.planner == "mppi":

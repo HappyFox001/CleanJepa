@@ -5,7 +5,7 @@ Files come from `resolve_data` (`cleanjepa.data.hub`): a local path or a dataset
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Hashable, Mapping
 
 import torch
 from torch.utils.data import Dataset
@@ -14,19 +14,79 @@ from torch.utils.data import Dataset
 from cleanjepa.accel import IMAGENET_MEAN, IMAGENET_STD
 
 
-def split_episodes(episode_ids: Collection[int], val_fraction: float, seed: int = 0) -> tuple[list[int], list[int]]:
+def split_episodes(
+    episode_ids: Collection[int],
+    val_fraction: float,
+    seed: int = 0,
+    groups: Mapping[int, Hashable] | None = None,
+) -> tuple[list[int], list[int]]:
     """Split episode ids into (train, val) at random, keeping at least one episode on each side.
 
     Splitting by episode rather than by window keeps overlapping windows of one trajectory from
-    landing on both sides, so validation measures generalization to unseen trajectories.
+    landing on both sides, so validation measures generalization to unseen trajectories. Episodes
+    that are not independent, such as noisy replays of one demonstration, would still land on both
+    sides: with `groups`, whole groups are split instead, `val_fraction` of them.
+
+    Args:
+        episode_ids: Episodes to split.
+        val_fraction: Share of the episodes (or groups) to hold out, in (0, 1).
+        seed: Fixes which episodes are held out.
+        groups: Optional group of each episode id (`episode_groups`). Groups of one episode are
+            split as without `groups`.
+
+    Returns:
+        (train, val) sorted episode ids.
     """
     ids = sorted(int(i) for i in episode_ids)
-    if not 0 < val_fraction < 1 or len(ids) < 2:
-        raise ValueError(f"Need 0 < val_fraction < 1 and at least 2 episodes, got {val_fraction} and {len(ids)}")
-    order = torch.randperm(len(ids), generator=torch.Generator().manual_seed(seed)).tolist()
-    n_val = min(len(ids) - 1, max(1, round(val_fraction * len(ids))))
-    val = sorted(ids[i] for i in order[:n_val])
+    # Each group is a list of its episodes, in the order of its first episode.
+    members: dict[Hashable, list[int]] = {}
+    for i in ids:
+        members.setdefault(i if groups is None else groups[i], []).append(i)
+    units = list(members.values())
+    if not 0 < val_fraction < 1 or len(units) < 2:
+        what = "episodes" if groups is None else "groups"
+        raise ValueError(
+            f"Need 0 < val_fraction < 1 and at least 2 {what}, got {val_fraction} and {len(units)}"
+        )
+    order = torch.randperm(len(units), generator=torch.Generator().manual_seed(seed)).tolist()
+    n_val = min(len(units) - 1, max(1, round(val_fraction * len(units))))
+    val = sorted(i for k in order[:n_val] for i in units[k])
     return sorted(set(ids) - set(val)), val
+
+
+def episode_groups(path: str, key: str | None = None) -> dict[int, int]:
+    """Group the episodes of an HDF5 trajectory file by the value of column `key` at their first step.
+
+    In LeWM's Push-T file, every demonstration is replayed many times with different noise, from
+    the same start `state`; grouping by that column keeps the replays on one side of
+    `split_episodes`. A start is only a sign of a replay where episodes rarely start alike: in a
+    small discrete world, unrelated episodes share start states too.
+
+    Args:
+        path: HDF5 file with `episode_idx` (or `ep_idx`), `step_idx`, and the column `key`.
+        key: Column to group by, or None to give every episode a group of its own.
+
+    Returns:
+        {episode id: group id}, the same group for episodes whose first rows of `key` are equal.
+
+    Requires optional `[wm]` extras (`h5py`, `hdf5plugin`, `numpy`).
+    """
+    import h5py
+    import hdf5plugin  # noqa: F401
+    import numpy as np
+
+    with h5py.File(path, "r") as f:
+        ep = f["episode_idx" if "episode_idx" in f else "ep_idx"][:]
+        if key is None:
+            return {int(e): int(e) for e in np.unique(ep)}
+        if key not in f:
+            raise ValueError(f"{path} has no column {key!r} to group episodes by")
+        order = np.lexsort((f["step_idx"][:], ep))  # Rows by episode, then by step.
+        begins = np.r_[True, ep[order][1:] != ep[order][:-1]]
+        first = np.sort(order[begins])  # First row of each episode, in increasing order for h5py.
+        start = f[key][first]
+    _, group = np.unique(start.reshape(len(first), -1), axis=0, return_inverse=True)
+    return dict(zip(ep[first].tolist(), group.ravel().tolist(), strict=True))
 
 
 class HDF5TrajectoryDataset(Dataset):

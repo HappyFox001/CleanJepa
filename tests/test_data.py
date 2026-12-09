@@ -88,6 +88,51 @@ def test_split_episodes_is_disjoint_and_stable():
         split_episodes(range(1), 0.5)
 
 
+def test_split_episodes_holds_out_whole_groups():
+    from cleanjepa.data import split_episodes
+
+    for seed in range(5):
+        # Groups of one episode split exactly as without groups, so grouping changes nothing there.
+        for fraction in (0.1, 0.3, 0.5):
+            alone = {i: f"start {i}" for i in range(20)}
+            assert split_episodes(range(20), fraction, seed, alone) == split_episodes(range(20), fraction, seed)
+        # 30 episodes in 10 interleaved groups (episode i replays demonstration i % 10): 20% of the
+        # groups are held out whole, the groups ordered by their first episode, as episodes are.
+        train, val = split_episodes(range(30), 0.2, seed, {i: i % 10 for i in range(30)})
+        held = torch.randperm(10, generator=torch.Generator().manual_seed(seed))[:2].tolist()
+        assert val == sorted(g + k for g in held for k in (0, 10, 20))
+        assert train == sorted(set(range(30)) - set(val))
+    with pytest.raises(ValueError, match="at least 2 groups"):
+        split_episodes(range(4), 0.5, groups=dict.fromkeys(range(4), 0))
+
+
+def test_episode_groups_compare_first_steps(tmp_path):
+    h5py = pytest.importorskip("h5py")
+    pytest.importorskip("hdf5plugin")
+    np = pytest.importorskip("numpy")
+    from cleanjepa.data import episode_groups
+
+    # Episodes 4 and 9 start from state (1, 1), episodes 0 and 2 from (2, 2), and episode 7 from (3, 3),
+    # which episode 4 passes through later. The rows are shuffled: only the steps tell which comes first.
+    episodes = np.repeat([4, 0, 2, 9, 7], 3)
+    steps = np.tile(np.arange(3), 5)
+    state = np.full((15, 2), 5.0) + np.arange(15)[:, None]  # Later steps all differ...
+    state[steps == 0] = [[1, 1], [2, 2], [2, 2], [1, 1], [3, 3]]
+    state[(episodes == 4) & (steps == 2)] = [3, 3]  # ...except this one.
+    rows = np.random.default_rng(0).permutation(15)
+    path = tmp_path / "replays.h5"
+    with h5py.File(path, "w") as f:
+        f["episode_idx"], f["step_idx"], f["state"] = episodes[rows], steps[rows], state[rows]
+
+    groups = episode_groups(str(path), "state")
+    assert sorted(groups) == [0, 2, 4, 7, 9]
+    assert groups[4] == groups[9] and groups[0] == groups[2]
+    assert len({groups[4], groups[0], groups[7]}) == 3
+    assert episode_groups(str(path)) == {e: e for e in (0, 2, 4, 7, 9)}
+    with pytest.raises(ValueError, match="no column 'proprio'"):
+        episode_groups(str(path), "proprio")
+
+
 def _per_frame_window(data, i):
     """The original __getitem__: one HDF5 read per frame and one per action block."""
     f = data._open()
