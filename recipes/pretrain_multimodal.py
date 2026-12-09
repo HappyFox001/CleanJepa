@@ -352,6 +352,8 @@ def multimodal_forward_loss(
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
     dict[str, float],
 ]:
     """Run one multimodal JEPA forward step (anti-collapse or EMA target).
@@ -361,8 +363,10 @@ def multimodal_forward_loss(
     With DDP, `gather_batch` gathers both alignment sides and the regularizer batch across ranks.
 
     Returns:
-        `(loss, pred_loss, reg_loss, cos_sim, vis_align, txt_align, extra_stats)` where
-        `vis_align` (`pred_txt`) and `txt_align` (`z_txt` / EMA `tgt_txt`) have shape `(B, D)`.
+        `(loss, pred_loss, reg_loss, cos_sim, vis_align, txt_align, direct_vis, direct_txt,
+        extra_stats)` where `vis_align` (`pred_txt`) and `txt_align` (`z_txt` / EMA `tgt_txt`)
+        have shape `(B, D)`, and `direct_vis`/`direct_txt` are the pooled online `z_vis`/`z_txt`
+        used by the direct retrieval metric.
     """
     extra_stats: dict[str, float] = {}
     if ema is not None:
@@ -396,6 +400,8 @@ def multimodal_forward_loss(
         loss = pred_loss + align_weight * align_loss
         vis_align = pred_txt.detach().float()
         txt_align = tgt_txt.detach().float()
+        direct_vis = out["z_vis"].detach().float()
+        direct_txt = out["z_txt"].detach().float()
     else:
         with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
             out = model_run(pixels, input_ids, attention_mask)
@@ -426,9 +432,21 @@ def multimodal_forward_loss(
             loss = pred_loss + reg_weight * reg_loss + align_weight * align_loss
         vis_align = pred_txt.detach().float()
         txt_align = z_txt.detach().float()
+        direct_vis = z_vis.detach().float()
+        direct_txt = z_txt.detach().float()
 
     cos_sim = F.cosine_similarity(vis_align, txt_align, dim=-1).mean()
-    return loss, pred_loss, reg_loss, cos_sim, vis_align, txt_align, extra_stats
+    return (
+        loss,
+        pred_loss,
+        reg_loss,
+        cos_sim,
+        vis_align,
+        txt_align,
+        direct_vis,
+        direct_txt,
+        extra_stats,
+    )
 
 
 @torch.no_grad()
@@ -456,6 +474,8 @@ def validate(
     sum_cos = 0.0
     vis_all: list[torch.Tensor] = []
     txt_all: list[torch.Tensor] = []
+    direct_vis_all: list[torch.Tensor] = []
+    direct_txt_all: list[torch.Tensor] = []
 
     try:
         with ExitStack() as stack:
@@ -473,7 +493,7 @@ def validate(
                 input_ids = input_ids.to(device, non_blocking=non_blocking)
                 attention_mask = attention_mask.to(device, non_blocking=non_blocking)
                 bsz = px.size(0)
-                loss, pred_loss, reg_loss, cos_sim, vis_align, txt_align, _ = (
+                loss, pred_loss, reg_loss, cos_sim, vis_align, txt_align, direct_vis, direct_txt, _ = (
                     multimodal_forward_loss(
                         pixels=px,
                         input_ids=input_ids,
@@ -497,6 +517,8 @@ def validate(
                 sum_cos += float(cos_sim.item()) * bsz
                 vis_all.append(vis_align.cpu())
                 txt_all.append(txt_align.cpu())
+                direct_vis_all.append(direct_vis.cpu())
+                direct_txt_all.append(direct_txt.cpu())
     finally:
         torch.set_rng_state(cpu_rng_state)
         if cuda_rng_state is not None:
@@ -508,6 +530,9 @@ def validate(
     all_txt = torch.cat(txt_all, dim=0)
     diag = latent_diagnostics(all_vis)
     i2t_r1, t2i_r1 = compute_retrieval_r1(all_vis, all_txt)
+    direct_i2t_r1, direct_t2i_r1 = compute_retrieval_r1(
+        torch.cat(direct_vis_all, dim=0), torch.cat(direct_txt_all, dim=0)
+    )
     return {
         "val_loss": sum_loss / total_samples,
         "val_pred_loss": sum_pred / total_samples,
@@ -517,6 +542,8 @@ def validate(
         "val_emb_std": float(diag["emb_std"].item()),
         "val_i2t_r1": i2t_r1,
         "val_t2i_r1": t2i_r1,
+        "val_direct_i2t_r1": direct_i2t_r1,
+        "val_direct_t2i_r1": direct_t2i_r1,
     }
 
 
@@ -737,7 +764,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 wd = compute_wd(global_step, total_steps, cfg.optim)
                 apply_lr_wd(optimizer, lr, wd)
 
-                loss, pred_loss, reg_loss, cos_sim, vis_align, txt_align, extra_stats = (
+                loss, pred_loss, reg_loss, cos_sim, vis_align, txt_align, _, _, extra_stats = (
                     multimodal_forward_loss(
                         pixels=px,
                         input_ids=input_ids,

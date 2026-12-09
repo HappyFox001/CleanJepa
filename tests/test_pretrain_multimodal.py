@@ -148,10 +148,10 @@ def test_multimodal_forward_loss_alignment_term_and_gradients() -> None:
         "use_amp": False,
         "reg_weight": 0.09,
     }
-    loss0, _, _, _, _, _, stats0 = mod.multimodal_forward_loss(align_weight=0.0, **common)
+    loss0, _, _, _, _, _, _, _, stats0 = mod.multimodal_forward_loss(align_weight=0.0, **common)
     assert "align_loss" not in stats0
     model.zero_grad(set_to_none=True)
-    loss1, _, _, _, _, _, stats1 = mod.multimodal_forward_loss(align_weight=0.5, **common)
+    loss1, _, _, _, _, _, _, _, stats1 = mod.multimodal_forward_loss(align_weight=0.5, **common)
     assert "align_loss" in stats1 and float(stats1["align_loss"]) > 0
     assert loss1.item() > loss0.item()
     loss1.backward()
@@ -492,6 +492,8 @@ def test_pretrain_multimodal_video_end_to_end_and_export(tmp_path: Path) -> None
         assert math.isfinite(float(row["val_loss"]))
         assert 0.0 <= float(row["val_i2t_r1"]) <= 100.0
         assert 0.0 <= float(row["val_t2i_r1"]) <= 100.0
+        assert 0.0 <= float(row["val_direct_i2t_r1"]) <= 100.0
+        assert 0.0 <= float(row["val_direct_t2i_r1"]) <= 100.0
 
     loaded = from_pretrained(save_dir / "pretrained")
     assert isinstance(loaded, VideoViTEncoder)
