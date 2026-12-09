@@ -395,7 +395,7 @@ def test_pretrain_image_lejepa_and_rdmreg_no_ema(
             assert math.isfinite(float(row["vicreg_cov"]))
 
 
-@pytest.mark.parametrize("mode", ["ijepa", "lejepa"])
+@pytest.mark.parametrize("mode", ["ijepa", "lejepa", "lejepa_lars"])
 def test_pretrain_image_exact_resume(tmp_path: Path, mode: str) -> None:
     mod = _load_recipe("pretrain_image")
     full_dir = tmp_path / f"{mode}_full"
@@ -404,6 +404,8 @@ def test_pretrain_image_exact_resume(tmp_path: Path, mode: str) -> None:
     def make_args(save_dir: Path, **extra: object) -> list[str]:
         if mode == "ijepa":
             return _tiny_ijepa_args(save_dir, **extra)
+        if mode == "lejepa_lars":
+            extra["optim.optimizer"] = "lars"
         return _tiny_multiview_args("lejepa_vit_s.yaml", save_dir, **extra)
 
     # Continuous 2-epoch run.

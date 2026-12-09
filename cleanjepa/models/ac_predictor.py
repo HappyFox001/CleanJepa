@@ -37,6 +37,7 @@ from torch import nn
 
 from cleanjepa.models.jepa import autoregressive_rollout
 from cleanjepa.models.video_vit import VideoViTEncoder
+from cleanjepa.models.vit import apply_rope
 
 
 def block_causal_mask(num_frames: int, tokens_per_frame: int, device: torch.device | None = None) -> torch.Tensor:
@@ -79,6 +80,43 @@ def rope_rotate(x: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
     return x * cos + rotated * sin
 
 
+def ac_rope_cos_sin_3d(
+    head_dim: int,
+    pos: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    *,
+    layout: str = "interleaved",
+    theta: float = 10000.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Precompute 3D RoPE `(cos, sin)` tables for `ACPredictor` once per forward pass.
+
+    Args:
+        head_dim: Attention head dimension `pred_dim // heads` (must be `>= 6`).
+        pos: `(time, row, column)` 1D position tensors of shape `(L,)`.
+        layout: `"interleaved"` (`repeat_interleave(2)`, CleanJepa default) or `"block"`
+            (`repeat(1, 2)`, matching released official Meta V-JEPA 2-AC checkpoints).
+        theta: RoPE frequency base (default `10000.0`).
+
+    Returns:
+        `(cos, sin)` float32 tensors of shape `(1, 1, L, 3 * rope_dim)`.
+    """
+    if layout not in ("interleaved", "block"):
+        raise ValueError(f"Unknown rope_layout={layout!r}; expected 'interleaved' or 'block'")
+    rope_dim = 2 * ((head_dim // 3) // 2)
+    if rope_dim == 0:
+        raise ValueError(f"head_dim {head_dim} is too small for 3D RoPE (need at least 6)")
+    device = pos[0].device
+    half = rope_dim // 2
+    omega = 1.0 / (theta ** (torch.arange(half, device=device, dtype=torch.float32) / float(half)))
+    angles = [p.float()[:, None] * omega for p in pos]  # 3 x (L, half)
+    if layout == "interleaved":
+        cos = torch.cat([a.cos().repeat_interleave(2, dim=-1) for a in angles], dim=-1)
+        sin = torch.cat([a.sin().repeat_interleave(2, dim=-1) for a in angles], dim=-1)
+    else:
+        cos = torch.cat([a.cos().repeat(1, 2) for a in angles], dim=-1)
+        sin = torch.cat([a.sin().repeat(1, 2) for a in angles], dim=-1)
+    return cos.unsqueeze(0).unsqueeze(0), sin.unsqueeze(0).unsqueeze(0)
+
+
 class ACBlock(nn.Module):
     """Pre-norm transformer block with a custom attention mask and 3D RoPE.
 
@@ -86,17 +124,38 @@ class ACBlock(nn.Module):
         dim: Token width.
         heads: Attention heads (dim must divide evenly).
         mlp_ratio: FFN expansion ratio.
+        rope_layout: `"interleaved"` (default) or `"block"` (official V-JEPA 2-AC layout).
+        use_triton_rope: Fuse Q/K 3D RoPE via Triton on CUDA (pure-PyTorch fallback on CPU).
     """
 
-    def __init__(self, dim: int, heads: int, mlp_ratio: float = 4.0):
+    def __init__(
+        self,
+        dim: int,
+        heads: int,
+        mlp_ratio: float = 4.0,
+        *,
+        rope_layout: str = "interleaved",
+        use_triton_rope: bool = False,
+    ):
         super().__init__()
         if dim % heads != 0:
             raise ValueError(f"dim {dim} must be divisible by heads {heads}")
+        if rope_layout not in ("interleaved", "block"):
+            raise ValueError(
+                f"Unknown rope_layout={rope_layout!r}; expected 'interleaved' or 'block'"
+            )
         self.heads = heads
         self.head_dim = dim // heads
         self.rope_dim = 2 * ((self.head_dim // 3) // 2)  # Per axis (time, row, column).
         if self.rope_dim == 0:
             raise ValueError(f"head_dim {self.head_dim} is too small for 3D RoPE (need at least 6)")
+        self.rope_layout = rope_layout
+        self.use_triton_rope = bool(use_triton_rope)
+        self._fused_rope_qk = None
+        if self.use_triton_rope:
+            from cleanjepa.systems.kernels import fused_apply_rope_qk
+
+            self._fused_rope_qk = fused_apply_rope_qk
         self.norm1 = nn.LayerNorm(dim, eps=1e-6)
         self.qkv = nn.Linear(dim, 3 * dim)
         self.proj = nn.Linear(dim, dim)
@@ -107,18 +166,30 @@ class ACBlock(nn.Module):
 
     def _rope(self, x: torch.Tensor, pos: tuple[torch.Tensor, torch.Tensor, torch.Tensor]) -> torch.Tensor:
         """(B, heads, L, head_dim) -> same, with time/row/column parts rotated by `pos` (3 x (L,))."""
-        r = self.rope_dim
-        parts = [rope_rotate(x[..., i * r : (i + 1) * r], p) for i, p in enumerate(pos)]
-        return torch.cat([*parts, x[..., 3 * r :]], dim=-1)
+        cos, sin = ac_rope_cos_sin_3d(self.head_dim, pos, layout=self.rope_layout)
+        return apply_rope(x, cos, sin)
 
     def forward(
-        self, x: torch.Tensor, attn_mask: torch.Tensor, pos: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        self,
+        x: torch.Tensor,
+        attn_mask: torch.Tensor,
+        pos: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        *,
+        rope: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """x: (B, L, D), attn_mask: (L, L) bool, pos: (time, row, column) positions (L,) -> (B, L, D)."""
         B, L, D = x.shape
         qkv = self.qkv(self.norm1(x)).reshape(B, L, 3, self.heads, self.head_dim).permute(2, 0, 3, 1, 4)
         q, k, v = qkv.unbind(0)  # (B, heads, L, head_dim) each
-        q, k = self._rope(q, pos), self._rope(k, pos)
+        cos, sin = (
+            rope
+            if rope is not None
+            else ac_rope_cos_sin_3d(self.head_dim, pos, layout=self.rope_layout)
+        )
+        if self._fused_rope_qk is not None:
+            q, k = self._fused_rope_qk(q, k, cos, sin, use_triton=True)
+        else:
+            q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
         attn = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
         x = x + self.proj(attn.transpose(1, 2).reshape(B, L, D))
         return x + self.fc2(F.gelu(self.fc1(self.norm2(x))))
@@ -137,6 +208,8 @@ class ACPredictor(nn.Module):
         heads: Attention heads (official: 16).
         mlp_ratio: FFN expansion ratio.
         init_std: Std of the truncated-normal init of every Linear weight.
+        rope_layout: `"interleaved"` (default) or `"block"` (matching official V-JEPA 2-AC weights).
+        use_triton_rope: Fuse Q/K 3D RoPE via Triton on CUDA (pure-PyTorch fallback on CPU).
     """
 
     def __init__(
@@ -150,16 +223,35 @@ class ACPredictor(nn.Module):
         heads: int = 16,
         mlp_ratio: float = 4.0,
         init_std: float = 0.02,
+        rope_layout: str = "interleaved",
+        use_triton_rope: bool = False,
     ):
         super().__init__()
+        if rope_layout not in ("interleaved", "block"):
+            raise ValueError(
+                f"Unknown rope_layout={rope_layout!r}; expected 'interleaved' or 'block'"
+            )
         self.grid = (grid_size, grid_size) if isinstance(grid_size, int) else tuple(grid_size)
         self.num_tokens = self.grid[0] * self.grid[1]
         self.state_dim = state_dim
         self.num_cond = 2 if state_dim > 0 else 1
+        self.rope_layout = rope_layout
+        self.use_triton_rope = bool(use_triton_rope)
         self.predictor_embed = nn.Linear(embed_dim, pred_dim)
         self.action_encoder = nn.Linear(action_dim, pred_dim)
         self.state_encoder = nn.Linear(state_dim, pred_dim) if state_dim > 0 else None
-        self.blocks = nn.ModuleList([ACBlock(pred_dim, heads, mlp_ratio) for _ in range(depth)])
+        self.blocks = nn.ModuleList(
+            [
+                ACBlock(
+                    pred_dim,
+                    heads,
+                    mlp_ratio,
+                    rope_layout=self.rope_layout,
+                    use_triton_rope=self.use_triton_rope,
+                )
+                for _ in range(depth)
+            ]
+        )
         self.norm = nn.LayerNorm(pred_dim, eps=1e-6)
         self.proj = nn.Linear(pred_dim, embed_dim)
 
@@ -211,10 +303,12 @@ class ACPredictor(nn.Module):
         P = x.size(-1)
         x = x.reshape(B, T * (self.num_cond + N), P)  # Frame-major sequence.
 
-        mask = block_causal_mask(T, self.num_cond + N, device=z.device)
-        pos = self.positions(T, z.device)
-        for blk in self.blocks:
-            x = blk(x, mask, pos)
+        if self.blocks:
+            mask = block_causal_mask(T, self.num_cond + N, device=z.device)
+            pos = self.positions(T, z.device)
+            rope = ac_rope_cos_sin_3d(self.blocks[0].head_dim, pos, layout=self.rope_layout)
+            for blk in self.blocks:
+                x = blk(x, mask, pos, rope=rope)
 
         x = x.reshape(B, T, self.num_cond + N, P)[:, :, self.num_cond :]  # Drop the conditioning tokens.
         return self.proj(self.norm(x))

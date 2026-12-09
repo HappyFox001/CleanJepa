@@ -1,4 +1,4 @@
-"""Known-answer tests for `cleanjepa.optim` (Muon optimizer and LR/WD/EMA schedules)."""
+"""Known-answer tests for `cleanjepa.optim` (Muon/LARS optimizers and LR/WD/EMA/weight schedules)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from torch import nn
 from cleanjepa import ViTEncoder
 from cleanjepa.configs import OptimConfig
 from cleanjepa.optim import (
+    LARS,
     Muon,
     MuonWithAuxAdam,
     apply_lr_wd,
@@ -20,6 +21,7 @@ from cleanjepa.optim import (
     cosine_lr,
     cosine_weight_decay,
     linear_ema_momentum,
+    linear_warmup_weight,
     split_muon_params,
     wsd_lr,
     zeropower_via_newtonschulz5,
@@ -287,12 +289,13 @@ def test_wsd_cosine_wd_ema_schedules_known_answers():
         build_lr_schedule(OptimConfig(schedule="onecycle"), total_steps=10)
 
 
-def test_muon_wsd_exact_state_dict_resume():
+@pytest.mark.parametrize("optimizer", ["muon", "lars"])
+def test_muon_lars_wsd_exact_state_dict_resume(optimizer: str):
     def make_model_and_opt():
         torch.manual_seed(7)
         model = nn.Sequential(nn.Linear(12, 24), nn.LayerNorm(24), nn.GELU(), nn.Linear(24, 6))
         cfg = OptimConfig(
-            optimizer="muon",
+            optimizer=optimizer,
             lr=3e-3,
             min_lr=1e-5,
             weight_decay=0.04,
@@ -368,3 +371,89 @@ def test_muon_wsd_exact_state_dict_resume():
     assert losses_part == pytest.approx(losses_full, rel=1e-7, abs=1e-7)
     for p_full, p_res in zip(m_full.parameters(), m_resumed.parameters(), strict=True):
         assert torch.allclose(p_full, p_res, rtol=1e-7, atol=1e-7)
+
+
+def test_lars_trust_ratio_known_answer_and_1d_exclusion():
+    w = nn.Parameter(torch.tensor([[3.0, 4.0]]))  # ||w|| = 5
+    b = nn.Parameter(torch.tensor([2.0]))
+    opt = LARS([w, b], lr=0.5, momentum=0.9, weight_decay=0.1, eta=0.01)
+    adapted, excluded = opt.param_groups
+    assert adapted["params"] == [w] and adapted["lars_adaptation"] and adapted["decay"]
+    assert excluded["params"] == [b] and not excluded["lars_adaptation"]
+    assert not excluded["decay"] and excluded["weight_decay"] == 0.0
+
+    g = torch.tensor([[0.6, 0.8]])  # ||g|| = 1
+    gb = torch.tensor([0.5])
+
+    # Step 1: trust = 0.01 * 5 / (1 + 0.1 * 5) = 1/30; update = (g + 0.1 w) / 30 = [0.03, 0.04].
+    w.grad, b.grad = g.clone(), gb.clone()
+    opt.step()
+    assert torch.allclose(w, torch.tensor([[2.985, 3.98]]), atol=1e-7, rtol=0.0)
+    # 1D bias: plain momentum SGD, no weight decay or trust ratio: 2.0 - 0.5 * 0.5.
+    assert b.item() == pytest.approx(1.75, abs=1e-7)
+
+    # Step 2: buf = 0.9 * buf + trust_2 * (g + 0.1 w_1), with trust_2 from the updated weights.
+    w1 = [2.985, 3.98]
+    w1_norm = math.hypot(*w1)
+    trust2 = 0.01 * w1_norm / (1.0 + 0.1 * w1_norm)
+    buf = [0.9 * 0.03 + trust2 * (0.6 + 0.1 * w1[0]), 0.9 * 0.04 + trust2 * (0.8 + 0.1 * w1[1])]
+    expected = torch.tensor([[w1[0] - 0.5 * buf[0], w1[1] - 0.5 * buf[1]]])
+    w.grad, b.grad = g.clone(), gb.clone()
+    opt.step()
+    assert torch.allclose(w, expected, atol=1e-6, rtol=0.0)
+    assert b.item() == pytest.approx(1.75 - 0.5 * (0.9 * 0.5 + 0.5), abs=1e-7)
+
+    # Zero weights or zero gradient + zero weight decay fall back to trust ratio 1.
+    z = nn.Parameter(torch.zeros(2, 2))
+    opt_z = LARS([z], lr=0.1, momentum=0.0, weight_decay=0.0, eta=0.01)
+    z.grad = torch.ones(2, 2)
+    opt_z.step()
+    assert torch.allclose(z, torch.full((2, 2), -0.1))
+    z.grad = torch.zeros(2, 2)
+    opt_z.step()
+    assert torch.isfinite(z).all() and torch.allclose(z, torch.full((2, 2), -0.1))
+
+    with pytest.raises(ValueError, match="eta"):
+        LARS([w], eta=0.0)
+
+
+def test_build_optimizer_lars_groups_and_apply_lr_wd():
+    model = ViTEncoder(img_size=28, patch_size=7, embed_dim=32, depth=1, heads=4)
+    opt = build_optimizer(
+        [model], {"optimizer": "lars", "lr": 0.2, "weight_decay": 1e-6, "eta": 0.02}
+    )
+    assert isinstance(opt, LARS)
+    adapted, excluded = opt.param_groups
+    adapted_ids = {id(p) for p in adapted["params"]}
+    excluded_ids = {id(p) for p in excluded["params"]}
+    blk = model.blocks[0]
+    assert id(blk.qkv.weight) in adapted_ids and id(blk.mlp[0].weight) in adapted_ids
+    for p in (blk.norm1.weight, blk.norm1.bias, blk.qkv.bias, blk.proj.bias):
+        assert id(p) in excluded_ids
+    assert all(p.ndim > 1 for p in adapted["params"])
+    assert all(p.ndim <= 1 for p in excluded["params"])
+    assert adapted_ids | excluded_ids == {id(p) for p in model.parameters()}
+    assert adapted["eta"] == pytest.approx(0.02) and adapted["momentum"] == pytest.approx(0.9)
+
+    apply_lr_wd(opt, lr=0.1, weight_decay=1e-5)
+    assert adapted["lr"] == pytest.approx(0.1) and excluded["lr"] == pytest.approx(0.1)
+    assert adapted["weight_decay"] == pytest.approx(1e-5)
+    assert excluded["weight_decay"] == 0.0
+
+    opt_cfg = build_optimizer(model, OptimConfig(optimizer="lars", lr=0.3, weight_decay=0.0))
+    assert isinstance(opt_cfg, LARS) and opt_cfg.param_groups[0]["eta"] == pytest.approx(1e-3)
+
+
+def test_linear_warmup_weight_known_answers():
+    assert linear_warmup_weight(0, 10, 25.0) == 0.0
+    assert linear_warmup_weight(5, 10, 25.0) == pytest.approx(12.5)
+    assert linear_warmup_weight(9, 10, 25.0) == pytest.approx(22.5)
+    assert linear_warmup_weight(10, 10, 25.0) == 25.0
+    assert linear_warmup_weight(1000, 10, 25.0) == 25.0
+    assert linear_warmup_weight(0, 4, 1.0, start_weight=0.2) == pytest.approx(0.2)
+    assert linear_warmup_weight(2, 4, 1.0, start_weight=0.2) == pytest.approx(0.6)
+    assert linear_warmup_weight(0, 0, 0.05) == 0.05
+    with pytest.raises(ValueError, match="step"):
+        linear_warmup_weight(-1, 10, 1.0)
+    with pytest.raises(ValueError, match="warmup_steps"):
+        linear_warmup_weight(0, -1, 1.0)

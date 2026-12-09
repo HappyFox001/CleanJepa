@@ -833,6 +833,33 @@ def test_eval_plan_world_defaults():
         eval_plan.parse_args(["--env", "pusht", "--ckpt", "x.pt"])  # swm needs --data
 
 
+def test_eval_plan_far_goals_are_distant_and_solvable(capsys):
+    from cleanjepa.worlds.grid9 import shortest_paths
+
+    eval_plan = _load_recipe("eval_plan")
+    far = eval_plan.parse_args(["--env", "grid9-l0", "--far"])
+    assert far.far and (far.walk, far.min_dist, far.budget) == (200, 12, 16)
+    assert far.warm_start and far.planner == "cem"
+    tasks = Grid9PlanningWorld("l0", 50, far.walk, far.min_dist, far.seed)
+    start, goal = tasks.start.agent, tasks.goal_cell
+    fewest = shortest_paths("l0")[start[:, 0] * 9 + start[:, 1], goal[:, 0] * 9 + goal[:, 1]]
+    assert fewest.min() >= 12 and fewest.max() <= far.budget
+
+    for env in eval_plan.FAR_ENVS:
+        args = eval_plan.parse_args(["--env", env, "--far"])
+        assert (args.walk, args.min_dist) == (200, 12)
+        assert args.budget == (16 if env == "grid9-l0" else 25)
+    mppi = eval_plan.parse_args(["--env", "grid9-l1", "--planner", "mppi", "--far"])
+    assert (mppi.walk, mppi.min_dist, mppi.budget, mppi.warm_start) == (200, 12, 25, False)
+    for env in sorted(set(eval_plan.GRID9_ENVS) - set(eval_plan.FAR_ENVS)):
+        with pytest.raises(SystemExit):
+            eval_plan.parse_args(["--env", env, "--far"])
+        assert f"--far is not defined for {env}" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        eval_plan.parse_args(["--env", "toy", "--far"])
+    assert "--far applies to --env grid9-<level> only" in capsys.readouterr().err
+
+
 def test_eval_plan_rejects_amp_for_the_direct_planner():
     eval_plan = _load_recipe("eval_plan")
     args = eval_plan.parse_args(["--env", "toy", "--planner", "direct", "--amp", "bf16"])

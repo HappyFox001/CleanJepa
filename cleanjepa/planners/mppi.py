@@ -25,6 +25,9 @@ class MPPISolver:
         max_batch: Candidate rollouts evaluated at once (None: all B * S); bounds memory, same result.
         amp: Run encoder and rollout under bf16 autocast (`none` or `bf16`); costs and the softmax
             weights stay FP32.
+        compile_rollout: Compile the batched rollout with `torch.compile(mode="reduce-overhead")`
+            on CUDA, which captures CUDA graphs for fixed shapes. CPU and unsupported devices stay
+            eager.
     """
 
     def __init__(
@@ -39,6 +42,7 @@ class MPPISolver:
         control_cost: float = 0.0,
         max_batch: int | None = None,
         amp: str = "none",
+        compile_rollout: bool = False,
     ):
         self.model = model
         self.horizon = horizon
@@ -50,6 +54,8 @@ class MPPISolver:
         self.max_batch = max_batch
         self.control_cost = control_cost
         self.amp = check_amp(amp)
+        self.compile_rollout = bool(compile_rollout)
+        self._compiled_rollout = None
 
     @torch.no_grad()
     def plan(
@@ -79,7 +85,8 @@ class MPPISolver:
                     candidates = candidates.clamp(-self.action_clip, self.action_clip)
 
                 costs = rollout_costs(
-                    self.model, init_emb, past, candidates, goal_emb, self.max_batch, amp=self.amp
+                    self.model, init_emb, past, candidates, goal_emb, self.max_batch, amp=self.amp,
+                    rollout_fn=self._rollout_for(device),
                 )  # (B, S)
                 if self.control_cost:
                     # Penalizes samples whose noise pushes along the current mean, as in IT-MPPI.
@@ -92,3 +99,17 @@ class MPPISolver:
                 mean = torch.einsum("bs,bsha->bha", weights, candidates)
 
             return mean
+
+    def _rollout_for(self, device: torch.device):
+        """The eager or compiled rollout callable for `device`."""
+        if not self.compile_rollout or device.type != "cuda" or not hasattr(torch, "compile"):
+            return self.model.rollout
+        if self._compiled_rollout is None:
+            def rollout(init_emb: torch.Tensor, action_seq: torch.Tensor) -> torch.Tensor:
+                return self.model.rollout(init_emb, action_seq)
+
+            try:
+                self._compiled_rollout = torch.compile(rollout, mode="reduce-overhead")
+            except Exception:  # pragma: no cover - unsupported compiler/backend
+                self._compiled_rollout = self.model.rollout
+        return self._compiled_rollout

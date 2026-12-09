@@ -99,11 +99,14 @@ def _build_sigreg(cfg: Mapping[str, object]) -> nn.Module:
 
 def _build_rdmreg(cfg: Mapping[str, object]) -> nn.Module:
     sigma = cfg.get("sigma")
+    proj_chunk_size = cfg.get("proj_chunk_size")
     return RDMReg(
         p=float(cfg.get("p", 1.0)),
         mu=float(cfg.get("mu", 0.0)),
         sigma=None if sigma is None else float(sigma),
         num_proj=int(cfg.get("num_proj", 8192)),
+        proj_chunk_size=None if proj_chunk_size is None else int(proj_chunk_size),
+        use_triton=bool(cfg.get("use_triton", False)),
     )
 
 

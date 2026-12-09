@@ -1,8 +1,9 @@
 """Minimal pure-PyTorch Vision Transformer encoder for JEPA models.
 
-Papers: "An Image is Worth 16x16 Words" (ViT, Dosovitskiy et al., 2021) and
+Papers: "An Image is Worth 16x16 Words" (ViT, Dosovitskiy et al., 2021),
 "Self-Supervised Learning from Images with a Joint-Embedding Predictive Architecture"
-(I-JEPA, Assran et al., 2023).
+(I-JEPA, Assran et al., 2023), and "Vision Transformers Need Registers" (register tokens,
+Darcet et al., 2023).
 """
 
 from __future__ import annotations
@@ -99,6 +100,33 @@ def pool_patch_tokens(tokens: torch.Tensor, pool: int) -> torch.Tensor:
     return F.avg_pool2d(grid, kernel_size=pool, stride=pool).flatten(2).transpose(1, 2)
 
 
+def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """Apply precomputed rotary `(cos, sin)` tables to the leading channels of `x`.
+
+    Rotates adjacent pairs `(2i, 2i + 1)` across `x[..., :rot_dim]` via
+    `(x_2i, x_{2i+1}) -> (x_2i * cos_2i - x_{2i+1} * sin_2i, x_{2i+1} * cos_{2i+1} + x_2i * sin_{2i+1})`,
+    leaving any trailing unrotated channels `x[..., rot_dim:]` unchanged.
+
+    Args:
+        x: `(B, heads, L, head_dim)` queries or keys.
+        cos: `(..., L, rot_dim)` cosine table (`rot_dim` even, `rot_dim <= head_dim`).
+        sin: `(..., L, rot_dim)` sine table, same shape as `cos`.
+
+    Returns:
+        `(B, heads, L, head_dim)` tensor with the same dtype as `x`.
+    """
+    rot_dim = cos.size(-1)
+    cos_t = cos.to(dtype=x.dtype)
+    sin_t = sin.to(dtype=x.dtype)
+    x_rot = x[..., :rot_dim]
+    x1, x2 = x_rot.unflatten(-1, (-1, 2)).unbind(-1)
+    y = torch.stack((-x2, x1), dim=-1).flatten(-2)
+    out = x_rot * cos_t + y * sin_t
+    if rot_dim < x.size(-1):
+        return torch.cat([out, x[..., rot_dim:]], dim=-1)
+    return out
+
+
 class TransformerBlock(nn.Module):
     """Pre-norm Transformer encoder block with multi-head self-attention and GELU MLP.
 
@@ -109,6 +137,8 @@ class TransformerBlock(nn.Module):
         dropout: Attention and MLP dropout probability.
         norm_eps: Epsilon for both LayerNorm layers (`1e-5` default; `1e-6` in official
             I-JEPA/V-JEPA).
+        use_triton_rope: Fuse Q/K RoPE via `cleanjepa.systems.kernels.fused_apply_rope_qk` on CUDA
+            (pure-PyTorch fallback on CPU or when Triton is unavailable).
     """
 
     def __init__(
@@ -118,12 +148,19 @@ class TransformerBlock(nn.Module):
         mlp_ratio: float = 4.0,
         dropout: float = 0.0,
         norm_eps: float = 1e-5,
+        use_triton_rope: bool = False,
     ):
         super().__init__()
         if dim % heads != 0:
             raise ValueError(f"embed_dim {dim} must be divisible by heads {heads}")
         self.heads = heads
         self.dim_head = dim // heads
+        self.use_triton_rope = bool(use_triton_rope)
+        self._fused_rope_qk = None
+        if self.use_triton_rope:
+            from cleanjepa.systems.kernels import fused_apply_rope_qk
+
+            self._fused_rope_qk = fused_apply_rope_qk
         self.norm1 = nn.LayerNorm(dim, eps=norm_eps)
         self.qkv = nn.Linear(dim, dim * 3, bias=True)
         self.proj = nn.Linear(dim, dim)
@@ -143,12 +180,20 @@ class TransformerBlock(nn.Module):
         self,
         x: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
+        rope: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Apply one Transformer block: `(B, N, D) -> (B, N, D)`."""
         B, N, D = x.shape
         h = self.norm1(x)
         qkv = self.qkv(h).reshape(B, N, 3, self.heads, self.dim_head).permute(2, 0, 3, 1, 4)
         q, k, v = qkv.unbind(0)
+        if rope is not None:
+            cos, sin = rope
+            if self._fused_rope_qk is not None:
+                q, k = self._fused_rope_qk(q, k, cos, sin, use_triton=True)
+            else:
+                q = apply_rope(q, cos, sin)
+                k = apply_rope(k, cos, sin)
         drop = self.drop if self.training else 0.0
         attn = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=drop)
         x = x + self.proj(attn.transpose(1, 2).reshape(B, N, D))
@@ -173,6 +218,10 @@ class ViTEncoder(nn.Module):
         pos_embed_type: `"learned"` (trainable parameter, default) or `"sincos"` (fixed 2D
             sinusoidal non-trainable buffer matching official I-JEPA).
         norm_eps: Epsilon for all LayerNorm layers (`1e-5` default; `1e-6` in official I-JEPA).
+        num_register_tokens: Number `R` of learned register tokens (Darcet et al., 2023) inserted
+            after the CLS token and before the patches, without position embeddings and never
+            masked. They only take part in attention and are dropped from every output, so output
+            shapes do not depend on `R`. `0` (default) adds no parameters or computation.
     """
 
     def __init__(
@@ -188,8 +237,11 @@ class ViTEncoder(nn.Module):
         use_cls_token: bool = True,
         pos_embed_type: str = "learned",
         norm_eps: float = 1e-5,
+        num_register_tokens: int = 0,
     ):
         super().__init__()
+        if num_register_tokens < 0:
+            raise ValueError(f"num_register_tokens must be >= 0, got {num_register_tokens}")
         if img_size % patch_size != 0:
             raise ValueError(f"img_size {img_size} must be divisible by patch_size {patch_size}")
         if pos_embed_type not in ("learned", "sincos"):
@@ -205,9 +257,15 @@ class ViTEncoder(nn.Module):
         self.num_prefix = 1 if use_cls_token else 0
         self.pos_embed_type = pos_embed_type
         self.norm_eps = norm_eps
+        self.num_register_tokens = num_register_tokens
 
         self.patch_embed = nn.Conv2d(in_chans, embed_dim, kernel_size=patch_size, stride=patch_size)
         self.cls_token = nn.Parameter(torch.zeros(1, 1, embed_dim)) if use_cls_token else None
+        self.register_tokens = (
+            nn.Parameter(torch.zeros(1, num_register_tokens, embed_dim))
+            if num_register_tokens > 0
+            else None
+        )
         if pos_embed_type == "learned":
             self.pos_embed = nn.Parameter(
                 torch.zeros(1, self.num_prefix + self.num_patches, embed_dim)
@@ -231,6 +289,10 @@ class ViTEncoder(nn.Module):
             nn.init.trunc_normal_(self.cls_token, std=0.02)
         if pos_embed_type == "learned":
             nn.init.trunc_normal_(self.pos_embed, std=0.02)
+        # Registers draw from the RNG last, so `num_register_tokens=0` keeps the init above
+        # unchanged; std 1e-6 matches DINOv2 with registers.
+        if self.register_tokens is not None:
+            nn.init.normal_(self.register_tokens, std=1e-6)
 
     def forward(
         self,
@@ -245,6 +307,7 @@ class ViTEncoder(nn.Module):
             pixels: (B, C, H, W) tensor.
             mask_indices: Optional (B, M) indices of patch tokens to keep (for I-JEPA context).
             return_tokens: "cls" -> (B, D), "patches" -> (B, N, D), "all" -> (B, num_prefix + N, D).
+                Register tokens are never returned; with `mask_indices`, `N` is `M`.
             pool: Spatial avg-pooling factor applied to patches when return_tokens == "patches".
         """
         B = pixels.size(0)
@@ -261,9 +324,16 @@ class ViTEncoder(nn.Module):
         if self.cls_token is not None:
             cls = (self.cls_token + self.pos_embed[:, :1]).expand(B, -1, -1)
             x = torch.cat([cls, patches], dim=1)
+        if self.register_tokens is not None:
+            regs = self.register_tokens.expand(B, -1, -1)  # (B, R, D)
+            x = torch.cat([x[:, : self.num_prefix], regs, x[:, self.num_prefix :]], dim=1)
         for blk in self.blocks:
             x = blk(x)
         x = self.norm(x)
+        if self.register_tokens is not None:
+            # Drop registers so every output keeps its register-free layout.
+            r_end = self.num_prefix + self.num_register_tokens
+            x = torch.cat([x[:, : self.num_prefix], x[:, r_end:]], dim=1)  # (B, num_prefix + N, D)
 
         if return_tokens == "cls":
             return x[:, 0]

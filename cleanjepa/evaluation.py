@@ -11,6 +11,7 @@ recipes.
 from __future__ import annotations
 
 import torch
+import torch.nn.functional as F
 
 from cleanjepa.models.jepa import JEPAWorldModel
 from cleanjepa.utils import eval_mode
@@ -85,6 +86,110 @@ def latent_diagnostics(emb: torch.Tensor, eps: float = 1e-6) -> dict[str, torch.
         stats["delta_norm"] = delta.norm(p=2, dim=-1).mean()
 
     return stats
+
+
+@torch.no_grad()
+def latent_geometry(emb: torch.Tensor, eps: float = 1e-12) -> dict[str, torch.Tensor]:
+    """Summarize the geometry of a frozen representation.
+
+    Args:
+        emb: Latent embeddings of shape (B, D), (B, T, D), or (B, T, N, D).
+        eps: Numerical floor for the total spectral energy.
+
+    Returns:
+        Detached scalar tensors:
+            - `effective_rank`: spectral effective rank, as in `effective_rank`.
+            - `emb_std` / `emb_min_std`: mean and minimum per-dimension standard deviation.
+            - `top1_energy` / `top10_energy`: share of centered squared singular-value energy in
+              the largest one or ten directions.
+            - `isotropy`: smallest covariance eigenvalue divided by the largest (1 is isotropic,
+              0 collapsed or rank-deficient). Per-dimension std alone cannot detect a rank-1
+              representation whose columns all have equal variance.
+    """
+    flat = _flatten_samples(emb)
+    centered = flat - flat.mean(dim=0, keepdim=True)
+    svals = torch.linalg.svdvals(centered)
+    energy = svals.square()
+    total = energy.sum()
+    if total <= eps:
+        top1 = top10 = torch.zeros((), device=flat.device, dtype=torch.float32)
+        isotropy = torch.zeros((), device=flat.device, dtype=torch.float32)
+    else:
+        share = energy / total
+        top1 = share[0]
+        top10 = share[:10].sum()
+        spectrum = energy / max(flat.size(0) - 1, 1)
+        isotropy = spectrum.min() / spectrum.max().clamp_min(eps)
+    diag = latent_diagnostics(emb)
+    return {
+        "effective_rank": diag["eff_rank"],
+        "emb_std": diag["emb_std"],
+        "emb_min_std": diag["emb_min_std"],
+        "top1_energy": top1,
+        "top10_energy": top10,
+        "isotropy": isotropy,
+    }
+
+
+@torch.no_grad()
+def noise_invariance(clean_emb: torch.Tensor, noisy_emb: torch.Tensor) -> dict[str, torch.Tensor]:
+    """Compare clean and perturbed embeddings after flattening to samples.
+
+    Args:
+        clean_emb: Clean embeddings of shape (B, D), (B, T, D), or (B, T, N, D).
+        noisy_emb: Perturbed embeddings with the same shape.
+
+    Returns:
+        `cosine` (mean cosine similarity) and `mse` (mean squared feature difference).
+    """
+    clean, noisy = _flatten_samples(clean_emb), _flatten_samples(noisy_emb)
+    if clean.shape != noisy.shape:
+        raise ValueError(f"clean and noisy embeddings differ in shape: {tuple(clean.shape)} vs {tuple(noisy.shape)}")
+    return {
+        "cosine": F.cosine_similarity(clean, noisy, dim=-1).mean(),
+        "mse": (clean - noisy).square().mean(),
+    }
+
+
+@torch.no_grad()
+def rollout_drift(
+    pred_emb: torch.Tensor, gt_emb: torch.Tensor, init_steps: int
+) -> dict[str, torch.Tensor]:
+    """Per-step open-loop rollout error next to a copy-last-state (`identity`) baseline.
+
+    Args:
+        pred_emb: Predicted trajectory (B, T, ...) from `model.rollout`, including the first
+            `init_steps` ground-truth states.
+        gt_emb: Ground-truth trajectory (B, T, ...), same shape as `pred_emb`.
+        init_steps: Number of initial ground-truth states; errors are reported for steps after them.
+
+    Returns:
+        Per-step `mse_step_k` / `cosine_step_k` and `identity_mse_step_k` /
+        `identity_cosine_step_k`, plus `mse_mean` and `identity_mse_mean`.
+    """
+    if pred_emb.shape != gt_emb.shape:
+        raise ValueError(f"pred and gt trajectories differ in shape: {tuple(pred_emb.shape)} vs {tuple(gt_emb.shape)}")
+    T = gt_emb.size(1)
+    if init_steps < 1 or init_steps >= T:
+        raise ValueError(f"init_steps={init_steps} must be in [1, T - 1] for T={T}")
+    pred, gt = pred_emb[:, init_steps:].float(), gt_emb[:, init_steps:].float()
+    p, g = pred.flatten(2), gt.flatten(2)
+    identity = gt_emb[:, init_steps - 1 : init_steps].expand_as(gt_emb[:, init_steps:]).float()
+    i = identity.flatten(2)
+
+    mse = (p - g).square().mean(dim=(0, 2))
+    cosine = F.cosine_similarity(p, g, dim=-1).mean(dim=0)
+    identity_mse = (i - g).square().mean(dim=(0, 2))
+    identity_cosine = F.cosine_similarity(i, g, dim=-1).mean(dim=0)
+    out: dict[str, torch.Tensor] = {}
+    for k in range(mse.size(0)):
+        out[f"mse_step_{k + 1}"] = mse[k]
+        out[f"cosine_step_{k + 1}"] = cosine[k]
+        out[f"identity_mse_step_{k + 1}"] = identity_mse[k]
+        out[f"identity_cosine_step_{k + 1}"] = identity_cosine[k]
+    out["mse_mean"] = mse.mean()
+    out["identity_mse_mean"] = identity_mse.mean()
+    return out
 
 
 @torch.no_grad()

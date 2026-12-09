@@ -1,0 +1,54 @@
+# LpWM: CLS representation, direct prediction head, RDMReg (Kuang et al., 2026; arXiv:2608.22764)
+# Run: python recipes/train_wm.py --config configs/wm_lpwm.yaml --data /path/to/pusht_c1.h5
+# CleanJepa's world-model adaptation uses RDMReg at weight 0.5 with p=1 and mu=0; the official
+# image-pretraining run (ResNet-50, LARS, 1000 epochs) has no action-conditioned counterpart.
+encoder:
+  name: vit
+  img_size: 224
+  patch_size: 14
+  embed_dim: 192
+  depth: 12
+  heads: 3
+
+predictor:
+  depth: 6
+  heads: 16
+  factorized: false
+
+model:
+  rep: cls
+  pool: 2
+  head: direct
+  projector_act: gelu
+  no_projector: false
+
+objective:
+  name: rdmreg
+  weight: 0.5
+  rdm_p: 1.0
+  rdm_mu: 0.0
+
+optim:
+  lr: 5.0e-5
+  weight_decay: 1.0e-3
+  grad_clip: 1.0
+
+data:
+  batch_size: 128
+  num_workers: 4
+  frameskip: 5
+  history_size: 3
+  val_fraction: 0.1
+  val_split_seed: 0
+  val_batches: 20
+
+system:
+  amp: none
+  compile: none
+  seed: 3072
+  deterministic: false
+
+epochs: 10
+save_dir: runs/wm_lpwm
+log_every: 50
+keep_last: 0

@@ -13,29 +13,29 @@ blocks with readable, explicit training and evaluation recipes.
 Current layout (evolved progressively per [ROADMAP.md](ROADMAP.md)):
 
 ```text
-cleanjepa/            # Library: pure-PyTorch modeling core + lightweight universal infra
+cleanjepa/            # Library: clean PyTorch modeling core + lightweight universal infra
   configs/            # Typed dataclass schemas, YAML/JSON I/O, CLI overrides
   models/             # ViT, VideoViT, DINOv2, MultimodalJEPA, predictors, JEPAWorldModel, LeWAM
   masking/            # Multi-block 2D/3D maskers and multi-view generators
-  optim/              # Muon optimizer and WSD/cosine/weight-decay/EMA schedules
+  optim/              # Muon/LARS optimizers, WSD/cosine/WD/EMA/loss-weight schedules
   regularizers/       # SIGReg, RDMReg, VICReg, SADL, DSReg rotation head, EMA target encoder
-  systems/            # Activation checkpointing, FSDP2 wrapper, optional Triton SIGReg kernel
+  systems/            # Activation checkpointing, FSDP2 wrapper, optional Triton kernels (SIGReg, RDMReg, 3D RoPE)
   planners/           # CEM, MPPI, gradient planner, LeWAM planner, MPC policy, build_planner
   data/               # Image, video, multimodal, and HDF5 datasets; --data resolution (local/Hub)
   worlds/             # Planning worlds behind one interface (toy square, Grid9, swm adapter)
   accel.py            # Fast math, determinism, compile, fused AdamW, GPU pixel normalization
   checkpoint.py       # Legacy v1 world-model checkpoints: build_world_model, load_world_model
-  hub.py              # cleanjepa/v2 safetensors Hub format, from_pretrained, official weight loaders
-  probes.py           # Frozen feature/token extraction, weighted kNN, linear, and attentive probes
+  hub/                # cleanjepa/v2 safetensors Hub format (bundle.py) and official Meta loaders (official.py)
+  probes/             # Frozen feature/token/grid extraction, kNN, linear, attentive, and dense probes
   retrieval.py        # Multimodal retrieval (R@k, MedR) and zero-shot classification evaluation
   disentangle.py      # Post-hoc rotations of a frozen representation (DSReg, SplitJEPA), recovery scores
   distributed.py      # DDP setup and the differentiable all-gather
-  evaluation.py       # Collapse diagnostics, rollout error
+  evaluation.py       # Latent geometry, noise invariance, collapse diagnostics, rollout drift
   provenance.py       # Run metadata, dataset fingerprints
   results.py          # cleanjepa.result/v1 result files
-  training.py         # Plain training helpers: resume checks, run dirs, epoch seeds, AMP, DDP/FSDP2
+  training.py         # Plain training helpers: config/resume checks, EMA, run dirs, epoch seeds, AMP, DDP/FSDP2
   utils.py            # eval_mode
-configs/              # Flat YAML presets for Image, Video, and Multimodal JEPA recipes
+configs/              # Flat YAML presets for Image, Video, Multimodal, and World-Model JEPA recipes
 recipes/              # Explicit training, probing, retrieval, planning, and benchmarking scripts;
                       # recipes import only public library names, never another recipe
 tests/                # One test file per area; shared fixtures in tests/helpers.py
@@ -48,9 +48,9 @@ pip install -e ".[dev,wm]"     # dev: pytest, ruff; wm: h5py, hdf5plugin
 ```
 
 Core dependencies (`torch`, `safetensors`, `huggingface_hub`, `pyyaml`, `numpy`) install with
-`pip install -e .`. Optional extras: `vision` (`pillow`, `datasets`, `webdataset`), `video`,
-`multimodal`, `wm` (`h5py`, `hdf5plugin`), `kernels` (`triton`), `logging` (`wandb`), `dev`
-(`pytest`, `ruff`).
+`pip install -e .`. Optional extras: `vision` (`pillow`, `datasets`, `webdataset`), `video` (`av`),
+`multimodal` (`pillow`, `datasets`, `transformers`), `wm` (`h5py`, `hdf5plugin`), `kernels`
+(`triton`), `logging` (`wandb`), `dev` (`pytest`, `ruff`).
 
 ## Commands
 
@@ -68,21 +68,38 @@ PyTorch 2.1 (`test-min-versions`). CI is CPU-only.
 
 ## Architecture rules
 
-- **Minimal effective change & prompt pruning**: Make the minimal effective change for every
-  task; do not add speculative abstractions or duplicate helpers. When a unified module or recipe
-  supersedes an older script or code path, prune the redundant code and update tests/CI promptly
-  instead of keeping parallel implementations alive.
+- **Minimal effective change, zero redundancy & prompt pruning**:
+  - Keep the codebase lean as it approaches `v1.0`. Do not add speculative abstractions, dead
+    fallback stubs, or copy-pasted helpers across recipes (reuse shared plain functions in
+    `cleanjepa/training.py`, `cleanjepa/hub/`, and `cleanjepa/models/`).
+  - Keep files compact and single-responsibility; split large modules cleanly rather than letting
+    a single file grow past ~800–1,000 lines.
+  - When a unified module or recipe supersedes an older script, flag, or code path, prune the
+    redundant code and update tests/CI in the same PR instead of maintaining parallel paths.
+  - New methods must plug cleanly into existing CleanJepa encoders, predictors, world models, or
+    planners; do not submit standalone parallel stacks with their own encoder, checkpoint format,
+    and multi-stage trainer.
 - **Library (`cleanjepa/`)**:
-  - Two-layer dependency policy:
-    - **Modeling core**: `models/`, `masking/`, `optim/`, `regularizers/`, `planners/`,
-      `probes.py`, and `retrieval.py` remain strictly pure PyTorch (`torch` only — no `einops`, no
-      black-box wrappers, no third-party ML frameworks).
-    - **Package core & optional extras**: `pip install cleanjepa` ships lightweight universal
-      infrastructure (`torch`, `safetensors`, `huggingface_hub`, `pyyaml`, `numpy`) so
-      `from_pretrained`, safetensors bundles, and YAML configs work out of the box. Heavy,
-      platform-sensitive, or modality-specific dependencies (`[vision]`, `[video]`, `[multimodal]`,
-      `[wm]`, `[kernels]`, `[logging]`) belong in `pyproject.toml` extras and must be imported
-      lazily inside the module or function that needs them.
+  - **Do not hand-roll solved libraries/utilities**: Only write custom code where CleanJepa adds
+    genuine JEPA, world-model, or systems value (architectures, masking, regularizers, planners,
+    fused Triton kernels, explicit recipes). Do **not** reinvent solved non-core utilities (YAML or
+    CLI/config parsers, safetensors/Hub I/O, image/video codecs & transforms, tokenizers, logging,
+    standard array/math helpers) when a small, mature, battle-tested package already exists.
+  - Pragmatic dependency policy:
+    - **Core package (`pip install cleanjepa`)**: stays lightweight and cross-platform (`torch`,
+      `safetensors`, `huggingface_hub`, `pyyaml`, `numpy`) so `from_pretrained`, safetensors
+      bundles, and YAML configs work out of the box on Linux, macOS, and Windows.
+    - **Readable modeling code, no black-box frameworks**: `models/`, `masking/`, `optim/`,
+      `regularizers/`, `planners/`, `probes.py`, and `retrieval.py` stay readable, explicit
+      PyTorch — never introduce black-box training or config frameworks (no `Lightning`,
+      `MMEngine`, `Hydra`, or opaque `Trainer` wrappers).
+    - **Optional ecosystem extras**: mature ecosystem libraries (`torchvision`, `pillow`, `triton`,
+      `torchao`, `datasets`, `webdataset`, `av`, `transformers`, `h5py`, `hdf5plugin`, `wandb`,
+      etc.) are preferred over hand-written reimplementations; put heavy or modality-specific
+      packages in `pyproject.toml` optional extras (`[vision]`, `[video]`, `[multimodal]`, `[wm]`,
+      `[kernels]`, `[logging]`) behind lazy imports inside the module or function that needs them.
+      Optional CUDA/Triton kernels must keep an automatic pure-PyTorch fallback so CPU and macOS
+      development stays seamless.
   - Prefer orthogonal, registry-driven primitives (`encoders`, `masking`, `predictors`,
     `regularizers`/`objectives`, `planners`) over per-paper `if/elif` branching.
   - Modules are flat and self-contained (no deep inheritance) and never import from `recipes/`.
@@ -104,9 +121,11 @@ PyTorch 2.1 (`test-min-versions`). CI is CPU-only.
   - Record provenance and the dataset fingerprint in checkpoints.
   - Compile after loading a checkpoint.
   - Log validation on held-out data/episodes and latent health metrics.
-- **Backward compatibility**: a new setting that changes computation without changing parameter
-  shapes (an activation, an attention topology, a quadrature) must default to the old behavior when
-  an older checkpoint lacks it (see `LEGACY_ARGS` and `cleanjepa.checkpoint.build_world_model`).
+- **Minimal legacy compatibility (pre-1.0)**: while evolving toward `v1.0`, prefer one clean,
+  direct code path over carrying heavy backward-compatibility bridges, dual CLI/config translation
+  layers, or growing `LEGACY_ARGS` shims. Break cleanly on a minor version bump rather than
+  accumulating permanent compatibility bloat; preserve compatibility only where it is cheap or
+  explicitly required for `cleanjepa/v2` bundles and official pretrained weights.
 - **Fidelity**: every method states its paper in the module docstring, and every recipe lists its
   remaining differences from the official code in its docstring. Prioritize exact compatibility when
   it enables loading official pretrained checkpoints (e.g. I-JEPA, V-JEPA, V-JEPA 2).
@@ -157,18 +176,15 @@ PyTorch 2.1 (`test-min-versions`). CI is CPU-only.
 - The repository keeps only these documents: `README.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`,
   `AGENTS.md`, `CLAUDE.md`, `ROADMAP.md`, and `LICENSE`.
 - Do not add a `docs/` folder or other Markdown files: no experiment reports, results write-ups,
-  benchmark figures (other than the README's Grid9 figure below), design notes, or planning documents.
-  Keep that material outside the repository.
+  benchmark figures, design notes, or planning documents. Keep that material outside the repository.
   GitHub configuration under `.github/` (issue and PR templates, `SECURITY.md`) is not affected.
 - Method details, differences from the official code, and usage belong in module and recipe
   docstrings, where they stay next to the code they describe.
-- Keep the README short: what the project is, how to install and run it, the methods table, the
-  planning results, and a library example. Planning results are the only place for numbers: the
-  Grid9 figure `assets/grid9_results.svg` ("World model's first exam"), one panel per level, one bar
-  per method plus random actions. The README does not link the raw results. The figure is drawn
-  from the result files by the plotting script archived with those raw results in `CleanJepa/results`
-  (see "Results and data") and never edited by hand. The figure carries no footnote: its seeds,
-  evaluation protocol, and commits are stated in the README of that archive.
+- Keep the README short and focused on general representation JEPA and latent world models: what the
+  project is, quick start, the methods tables, a runnable library example, and repository layout.
+  Because `README.md` renders as the PyPI page, every external link and image must use an absolute
+  GitHub URL. Benchmark numbers and raw results belong outside the repository in `CleanJepa/results`
+  (see "Results and data").
 
 ## Comments and docstrings
 

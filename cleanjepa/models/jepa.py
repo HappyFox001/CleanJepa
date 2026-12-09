@@ -47,6 +47,10 @@ class JEPAWorldModel(nn.Module):
         dsreg_head: Optional DSReg rotation head (`cleanjepa.DSReg`) trained alongside the world
             model on detached embeddings. It is stored with the model but never used by encode,
             predict, or the planners.
+        goal_critic: Optional PlayWM steps-to-goal critic (`GoalValueCritic`) trained on detached
+            embeddings; `PlayWMPlanner` scores imagined rollouts with it.
+        action_proposer: Optional PlayWM goal-conditioned action proposer (`ActionProposer`)
+            trained on detached embeddings; `PlayWMPlanner` guides candidates with it.
     """
 
     def __init__(
@@ -70,6 +74,8 @@ class JEPAWorldModel(nn.Module):
         projector_act: str = "gelu",
         intent_actor: nn.Module | None = None,
         dsreg_head: nn.Module | None = None,
+        goal_critic: nn.Module | None = None,
+        action_proposer: nn.Module | None = None,
         split_invariant: int = 0,
     ):
         super().__init__()
@@ -109,6 +115,8 @@ class JEPAWorldModel(nn.Module):
         self.action_encoder = ActionEmbedder(action_dim, embed_dim)
         self.intent_actor = intent_actor
         self.dsreg_head = dsreg_head
+        self.goal_critic = goal_critic
+        self.action_proposer = action_proposer
 
         if representation == "cls":
             self.predictor: nn.Module = ARPredictor(

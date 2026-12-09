@@ -1,0 +1,54 @@
+# LeWM: CLS representation, direct prediction head, SIGReg (Maes et al., 2026; arXiv:2603.19312)
+# Run: python recipes/train_wm.py --config configs/wm_lewm.yaml --data /path/to/pusht_c1.h5
+# The official run uses batch 128, bf16, and 100 epochs; add --system.amp bf16 --epochs 100 on a
+# large CUDA device. Data stays a CLI/config override because it is machine-specific.
+encoder:
+  name: vit
+  img_size: 224
+  patch_size: 14
+  embed_dim: 192
+  depth: 12
+  heads: 3
+
+predictor:
+  depth: 6
+  heads: 16
+  factorized: false
+
+model:
+  rep: cls
+  pool: 2
+  head: direct
+  projector_act: gelu
+  no_projector: false
+
+objective:
+  name: sigreg
+  weight: 0.09
+  sigreg_token_mode: framemean
+  sigreg_quadrature: trapezoid
+
+optim:
+  lr: 5.0e-5
+  weight_decay: 1.0e-3
+  grad_clip: 1.0
+
+data:
+  batch_size: 128
+  num_workers: 4
+  frameskip: 5
+  history_size: 3
+  val_fraction: 0.1
+  val_split_seed: 0
+  val_batches: 20
+
+system:
+  amp: none
+  compile: none
+  seed: 3072
+  deterministic: false
+
+epochs: 10
+save_dir: runs/wm_lewm
+log_every: 50
+keep_last: 0

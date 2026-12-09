@@ -10,6 +10,10 @@ its world reaches the goal at any step; the episode then stops. Results use the
 Worlds (`--env`), each with its own task protocol, in its class docstring:
   toy           `ToyPlanningWorld`: reach a position in the toy square world (exact dynamics).
   grid9-l0..l5  `Grid9PlanningWorld`: reach a cell in a Grid9 level after a 12-move random walk.
+                `--far` uses the harder distant-goal protocol (walk 200, at least 12 cells away;
+                L0 gets a 16-step budget) and warm-starts CEM. It is defined for L0, L1, L2, and
+                L4 only: on L3 the block rarely moves 12 cells, and on L5 the lookup baseline still
+                solves almost every task, so neither level would measure distant-goal planning.
   pusht, tworoom, reacher, cube
                 `SwmPlanningWorld`: LeWM's evaluation in stable-worldmodel, with start and goal
                 states from `--data` (`cleanjepa.worlds.swm` lists its differences from LeWM's
@@ -28,11 +32,10 @@ carries the unexecuted plan tail into the next initial mean), `mppi` (`--mppi-no
 fixed sampling std), `grad`
 (JEPAWorldModel only), `direct` (`train_wm.py --intact` checkpoints only: INTACT's search-free
 `DirectPlanner` takes the actor's mean action for the goal intent; the actor's previous action is
-the last of the history's past actions, zeros on swm), and `lewam` (LeWAM checkpoints only:
-`LeWAMPlanner` refines `--num-proposals` samples of LeWAM's own policy with `--n-steps` Adam steps), and `playwm`
-(`train_playwm.py` checkpoints only: `PlayWMPlanner` imagines `--num-samples` x `--n-steps` proposer-guided
-candidates, the same number of world-model rollouts per replan as CEM, and keeps the one its critic puts fewest steps
-from the goal; `--playwm-sigma`, `--playwm-hold`, `--playwm-score`). Toy and Grid9 show the
+the last of the history's past actions, zeros on swm), `lewam` (LeWAM checkpoints only:
+`LeWAMPlanner` refines `--num-proposals` samples of LeWAM's own policy with `--n-steps` Adam steps),
+and `playwm` (`train_wm.py --playwm` checkpoints only: `PlayWMPlanner` rolls out proposer-guided
+candidates and scores them with the steps-to-goal critic). Toy and Grid9 show the
 planner the model's frame history, whose first frames repeat the start frame with the world's rest
 action between copies (`LeWAMPlanner` treats them as padding); swm shows only the newest frame, as
 LeWM's evaluation does.
@@ -72,8 +75,8 @@ import torch
 from cleanjepa import file_fingerprint, import_encoder_modules, pick_device
 from cleanjepa.checkpoint import load_world_model
 from cleanjepa.data import resolve_data
-from cleanjepa.models import LeWAM, PlayWM
-from cleanjepa.planners import CEMSolver, LeWAMPlanner, MPCPolicy, PlayWMPlanner, build_planner
+from cleanjepa.models import LeWAM
+from cleanjepa.planners import CEMSolver, LeWAMPlanner, MPCPolicy, build_planner
 from cleanjepa.results import make_result, write_result
 from cleanjepa.worlds import (
     Grid9PlanningWorld,
@@ -88,6 +91,9 @@ from cleanjepa.worlds.grid9 import LEVELS
 from cleanjepa.worlds.swm import ENV_PRESETS
 
 GRID9_ENVS = tuple(f"grid9-{level}" for level in LEVELS)
+# Distant goals only measure planning where the baselines do not already solve the level: L3's block
+# rarely moves 12 cells (many tasks start at their goal), and L5's lookup still solves almost all.
+FAR_ENVS = ("grid9-l0", "grid9-l1", "grid9-l2", "grid9-l4")
 ENVS = ("toy", *GRID9_ENVS, *ENV_PRESETS)
 
 # Defaults of the flags left unset, per world family.
@@ -130,10 +136,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="Autocast dtype for planner rollouts; costs stay FP32 (default: none).")  # fmt: skip
     p.add_argument("--num-proposals", type=int, default=32, help="lewam: policy samples per replanning step.")
     p.add_argument("--grad-tr", type=float, default=0.0, help="lewam: trust-region weight to the policy sample.")
-    p.add_argument("--playwm-sigma", type=float, default=None, help="playwm: proposal noise (default: the checkpoint's).")
-    p.add_argument("--playwm-hold", type=int, default=None, help="playwm: steps per noise draw (default: the checkpoint's).")
-    p.add_argument("--playwm-score", choices=["final", "min"], default=None,
-                   help="playwm: critic on the last imagined map or the fewest steps over all (default: the checkpoint's).")
+    p.add_argument("--playwm-sigma", type=float, default=0.5, help="playwm: noise scale on proposer actions.")
+    p.add_argument("--playwm-hold", type=int, default=1, help="playwm: steps each noise draw is held.")
+    p.add_argument("--playwm-score", choices=["final", "min"], default="final",
+                   help="playwm: score candidates by final step or min steps over horizon.")  # fmt: skip
     p.add_argument("--seed", type=int, default=None, help="Seeds the tasks and the planner (swm: 42, otherwise 0).")
     p.add_argument("--device", type=str, default="auto", help="auto (CUDA, then MPS, then CPU), cpu, mps, or cuda.")
     p.add_argument("--out", type=str, default=None, help="Optional cleanjepa.result/v1 JSON output path.")
@@ -146,6 +152,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     grid9 = p.add_argument_group("grid9")
     grid9.add_argument("--walk", type=int, default=12, help="Random moves from the start to the goal.")
     grid9.add_argument("--min-dist", type=int, default=None, help="Least goal distance in cells (default: 4, L3: 2).")
+    grid9.add_argument("--far", action="store_true",
+                       help="Distant Grid9 goals (L0/L1/L2/L4): walk 200, min-dist 12, L0 budget 16; "
+                            "CEM warm-starts.")  # fmt: skip
     swm = p.add_argument_group("swm")
     swm.add_argument("--goal-offset", type=int, default=None, help="Steps from start to goal (preset: 25).")
     swm.add_argument("--receding-horizon", type=int, default=None, help="Blocks executed per plan (preset: 5).")
@@ -168,6 +177,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             setattr(args, key, value)
     if args.topk is None:
         args.topk = max(1, args.num_samples // 10)
+    if args.far:
+        if kind != "grid9":
+            p.error("--far applies to --env grid9-<level> only")
+        if args.env not in FAR_ENVS:
+            reason = {
+                "grid9-l3": "a 200-move random walk rarely moves the block 12 cells, so tasks often start at their goal",
+                "grid9-l5": "the lookup baseline still solves almost every task",
+            }.get(args.env, "the distant-goal protocol is not defined for this level")
+            p.error(f"--far is not defined for {args.env}: {reason}.")
+        args.walk, args.min_dist = 200, 12
+        if args.env == "grid9-l0":
+            args.budget = 16
+        if args.planner == "cem":
+            args.warm_start = True
     if args.warm_start and args.planner != "cem":
         p.error("--warm-start is implemented for --planner cem only")
     if kind == "swm" and not 1 <= args.receding_horizon <= args.horizon:
@@ -222,8 +245,6 @@ def model_action_dim(model: torch.nn.Module) -> int:
     """Action dimension of one model step: frameskip x raw action dim."""
     if isinstance(model, LeWAM):
         return model.frameskip * model.action_raw_dim
-    if isinstance(model, PlayWM):
-        return model.action_dim
     return model.action_encoder.net[0].in_features
 
 
@@ -240,34 +261,14 @@ def check_compatible(cfg: dict, model: torch.nn.Module, world: PlanningWorld) ->
         )
 
 
-def playwm_settings(args: argparse.Namespace, cfg: dict) -> dict:
-    """PlayWMPlanner settings: the flags, else the checkpoint's `plan_defaults`, else the planner's own."""
-    saved = cfg.get("plan_defaults", {})
-    out = {"num_samples": args.num_samples * args.n_steps}
-    if args.max_batch:  # The same memory knob as CEM's: rollouts evaluated at once, plans unchanged.
-        out["max_rows"] = args.max_batch
-    for key, flag in (("sigma", args.playwm_sigma), ("hold", args.playwm_hold), ("score", args.playwm_score),
-                      ("snap", None)):
-        if flag is not None:
-            out[key] = flag
-        elif key in saved:
-            out[key] = saved[key]
-    return out
-
-
-def make_planner(
-    args: argparse.Namespace, model: torch.nn.Module, cfg: dict, device: torch.device, action_stats: dict | None = None
-) -> object:
+def make_planner(args: argparse.Namespace, model: torch.nn.Module, cfg: dict, device: torch.device) -> object:
     lewam = isinstance(model, LeWAM)
-    if (args.planner == "playwm") != isinstance(model, PlayWM):
-        raise SystemExit("--planner playwm and train_playwm.py checkpoints go together.")
-    if args.planner == "playwm":
-        return PlayWMPlanner(model, action_stats["mean"], action_stats["std"], horizon=args.horizon, seed=args.seed,
-                             **playwm_settings(args, cfg))  # fmt: skip
     if args.planner == "lewam" and not lewam:
         raise SystemExit("--planner lewam needs a train_lewam.py checkpoint.")
     if args.planner == "direct" and getattr(model, "intent_actor", None) is None:
         raise SystemExit("--planner direct needs a train_wm.py --intact checkpoint.")
+    if args.planner == "playwm" and getattr(model, "goal_critic", None) is None:
+        raise SystemExit("--planner playwm needs a train_wm.py --playwm checkpoint.")
     if args.planner == "grad" and lewam:
         raise SystemExit("--planner grad differentiates JEPAWorldModel.predict; use lewam, cem, or mppi for LeWAM.")
     if args.amp != "none" and args.planner in ("lewam", "direct"):
@@ -282,6 +283,7 @@ def make_planner(
     return build_planner(
         args.planner, model, args.horizon, args.num_samples, args.n_steps, args.max_batch,
         intent_mode=cfg.get("intact_mode", "goal_displacement"), noise_std=args.mppi_noise_std, amp=args.amp,
+        playwm_sigma=args.playwm_sigma, playwm_hold=args.playwm_hold, playwm_score=args.playwm_score, seed=args.seed,
     )  # fmt: skip
 
 
@@ -290,13 +292,15 @@ def main(argv: list[str] | None = None) -> None:
     world = make_world(args)
     config: dict[str, object] = {k: getattr(args, k) for k in (
         "env", "ckpt", "planner", "num_eval", "horizon", "budget", "num_samples", "n_steps", "topk",
-        "warm_start", "amp", "seed",
+        "warm_start", "far", "amp", "seed",
     )}  # fmt: skip
     config.update(world.protocol)
     if args.planner == "mppi":
         config["mppi_noise_std"] = args.mppi_noise_std
     if args.planner == "lewam":
         config.update(num_proposals=args.num_proposals, grad_tr=args.grad_tr)
+    if args.planner == "playwm":
+        config["playwm"] = {"sigma": args.playwm_sigma, "hold": args.playwm_hold, "score": args.playwm_score}
 
     device = model = cfg = action_stats = None  # Without --ckpt only the baselines run.
     if args.ckpt is None:
@@ -338,16 +342,11 @@ def main(argv: list[str] | None = None) -> None:
             raise SystemExit("The checkpoint has no action_stats, so planned actions cannot be mapped to the world's units.")
         torch.manual_seed(args.seed)
         policy = MPCPolicy(
-            make_planner(args, model, cfg, device, action_stats), action_stats["mean"], action_stats["std"],
-            cfg["img_size"], device,
+            make_planner(args, model, cfg, device), action_stats["mean"], action_stats["std"], cfg["img_size"], device,
             history_size=model.history_size if world.use_history else 1, action_block=world.action_block,
             receding_horizon=world.receding_horizon, rest_action=world.rest_action, goal_steps=world.goal_steps,
             warm_start=args.warm_start,
         )  # fmt: skip
-        if isinstance(policy.planner, PlayWMPlanner):
-            pl = policy.planner
-            config["playwm"] = {"num_samples": pl.N, "sigma": pl.sigma, "hold": pl.hold, "score": pl.score,
-                                "snap": pl.snap}  # fmt: skip
         out = world.rollout(policy, args.budget)
         metrics["success_rate"] = out["success"].float().mean().item()
         for k, v in out.items():

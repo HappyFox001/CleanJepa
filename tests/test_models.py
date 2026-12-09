@@ -466,6 +466,47 @@ def test_rope_rotate_known_answer():
     assert not torch.allclose(score(5.0, 2.0), score(5.0, 4.0), atol=1e-3)
 
 
+def _fill_ac_weights(model):
+    """Deterministic weights, independent of torch's version-specific module initialization."""
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            values = torch.linspace(-0.2, 0.2, p.numel()).reshape(p.shape)
+            if p.ndim == 1:
+                p.copy_(1.0 + values if name.endswith("weight") else values)
+            else:
+                p.copy_(values)
+        for b in model.buffers():
+            b.zero_()
+
+
+def test_ac_predictor_matches_official_vjepa2_ac_predictor():
+    """Reference output of facebookresearch/vjepa2 @ 204698b (VisionTransformerPredictorAC).
+
+    The official weight layout is copied into ACPredictor (same Linear/LayerNorm/MLP names), and its
+    RoPE is patched to `rope_rotate`, as the issue permits: the official code block-repeats the
+    frequencies, while CleanJepa gives each pair one frequency. Weights and inputs are deterministic
+    (no module-init RNG), so the reference is stable across torch versions. A 1e-4 absolute tolerance
+    covers the official action/frame qkv split and CPU SDPA reduction order; the same attention path
+    without RoPE matches to ~2e-7.
+    """
+    pred = ACPredictor(embed_dim=4, action_dim=2, grid_size=(2, 2), state_dim=2, pred_dim=12, depth=1, heads=2).eval()
+    _fill_ac_weights(pred)
+    z = torch.linspace(-1.0, 1.0, 32).reshape(1, 2, 4, 4)
+    act = torch.linspace(-0.5, 0.5, 4).reshape(1, 2, 2)
+    states = torch.linspace(0.2, 0.8, 4).reshape(1, 2, 2)
+    official = torch.tensor([
+        -0.03395817, 0.25321093, 0.54038012, 0.82754928, -0.03395678, 0.25321403,
+        0.54038489, 0.82755572, -0.03395614, 0.25321558, 0.54038727, 0.82755893,
+        -0.03395574, 0.25321642, 0.54038852, 0.82756060, -0.03395520, 0.25321746,
+        0.54039019, 0.82756287, -0.03395508, 0.25321773, 0.54039055, 0.82756335,
+        -0.03395514, 0.25321782, 0.54039085, 0.82756370, -0.03395507, 0.25321794,
+        0.54039103, 0.82756406,
+    ]).reshape(1, 2, 4, 4)  # fmt: skip
+    with torch.no_grad():
+        out = pred(z, act, states)
+    torch.testing.assert_close(out, official, rtol=0, atol=1e-4)
+
+
 def _tiny_ac_predictor(**kwargs):
     torch.manual_seed(0)
     return ACPredictor(embed_dim=8, action_dim=2, grid_size=(2, 3), pred_dim=24, depth=2, heads=2, **kwargs).eval()
@@ -1106,3 +1147,234 @@ def test_masked_predictor_per_block_isolation_and_zero_cross_block_gradient():
         pred(ctx, ctx_idx, [])
     with pytest.raises(ValueError, match="num_target_blocks"):
         pred(ctx, ctx_idx, blk_a, num_target_blocks=2)
+
+
+def test_rope_3d_analytical_and_video_vit_variable_shape():
+    from cleanjepa.configs import EncoderConfig
+    from cleanjepa.models.video_vit import rope_cos_sin_3d
+    from cleanjepa.models.vit import apply_rope
+    from cleanjepa.systems import apply_activation_checkpointing
+
+    # Known-answer 3D RoPE check: head_dim=14 -> axis_dim=4 per axis (t, h, w), 2 trailing unrotated.
+    # For theta=10000.0 and axis_dim=4, omega = [1.0, 0.01], tiled with repeat(..., 2) per axis.
+    cos, sin = rope_cos_sin_3d(head_dim=14, grid_size=(2, 2, 3), theta=10000.0)
+    assert cos.shape == (1, 1, 12, 12) and sin.shape == (1, 1, 12, 12)
+
+    torch.manual_seed(0)
+    q = torch.randn(2, 3, 12, 14)
+    rot = apply_rope(q, cos, sin)
+    assert rot.shape == q.shape
+    # Position (0, 0, 0) (token 0) is the exact identity across all channels.
+    assert torch.allclose(rot[:, :, 0], q[:, :, 0], atol=1e-6)
+    # Trailing unrotated channels [12:14] are untouched everywhere.
+    assert torch.equal(rot[..., 12:], q[..., 12:])
+
+    # Analytical hand-computed check for token (t=1, h=1, w=2) -> flat id = 1*6 + 1*3 + 2 = 11.
+    tok_q = q[0, 0, 11]
+    expected = tok_q.clone()
+    for axis_idx, coord in enumerate((1.0, 1.0, 2.0)):
+        base = axis_idx * 4
+        c0, c1 = math.cos(coord * 1.0), math.cos(coord * 0.01)
+        s0, s1 = math.sin(coord * 1.0), math.sin(coord * 0.01)
+        x0, x1, x2, x3 = (tok_q[base + k].item() for k in range(4))
+        expected[base + 0] = x0 * c0 - x1 * s0
+        expected[base + 1] = x1 * c1 + x0 * s1
+        expected[base + 2] = x2 * c0 - x3 * s0
+        expected[base + 3] = x3 * c1 + x2 * s1
+    assert torch.allclose(rot[0, 0, 11], expected, atol=1e-6)
+
+    # Masked RoPE tables match indexing the full (cos, sin) table directly.
+    mask_idx = torch.tensor([[0, 5, 11], [2, 6, 9]])
+    cos_m, sin_m = rope_cos_sin_3d(head_dim=14, grid_size=(2, 2, 3), mask_indices=mask_idx)
+    assert cos_m.shape == (2, 1, 3, 12)
+    for b in range(2):
+        assert torch.allclose(cos_m[b, 0], cos[0, 0, mask_idx[b]], atol=1e-6)
+        assert torch.allclose(sin_m[b, 0], sin[0, 0, mask_idx[b]], atol=1e-6)
+
+    # VideoViTEncoder with pos_embed_type="rope" has pos_embed=None and handles variable (T, H, W).
+    enc = VideoViTEncoder(
+        num_frames=4,
+        img_size=16,
+        patch_size=8,
+        tubelet_size=2,
+        embed_dim=48,
+        depth=2,
+        heads=4,
+        pos_embed_type="rope",
+        norm_eps=1e-6,
+    )
+    assert enc.pos_embed is None
+    assert "pos_embed" not in enc.state_dict()
+    assert enc(torch.randn(2, 3, 4, 16, 16)).shape == (2, 2 * 2 * 2, 48)
+    assert enc(torch.randn(1, 3, 2, 16, 16)).shape == (1, 1 * 2 * 2, 48)
+    assert enc(torch.randn(1, 3, 6, 24, 16)).shape == (1, 3 * 3 * 2, 48)
+    assert enc(torch.randn(2, 3, 4, 16, 16), mask_indices=torch.tensor([[0, 3, 7], [1, 4, 6]])).shape == (2, 3, 48)
+
+    # Works cleanly under selective activation checkpointing (train forward + backward).
+    apply_activation_checkpointing(enc)
+    enc.train()
+    vid = torch.randn(2, 3, 4, 16, 16, requires_grad=True)
+    enc(vid).sum().backward()
+    assert vid.grad is not None and enc.tubelet_embed.weight.grad is not None
+
+    # Registry forwards pos_embed_type="rope" and rope_theta.
+    built = build_encoder(
+        EncoderConfig(
+            name="video_vit",
+            num_frames=4,
+            tubelet_size=2,
+            img_size=16,
+            patch_size=8,
+            embed_dim=48,
+            depth=1,
+            heads=4,
+            extra={"pos_embed_type": "rope", "rope_theta": 5000.0, "norm_eps": 1e-6},
+        )
+    )
+    assert isinstance(built, VideoViTEncoder)
+    assert built.pos_embed_type == "rope" and built.pos_embed is None
+    assert built.rope_theta == pytest.approx(5000.0)
+
+    with pytest.raises(ValueError, match="head_dim"):
+        VideoViTEncoder(
+            num_frames=4, img_size=16, patch_size=8, tubelet_size=2,
+            embed_dim=16, depth=1, heads=4, pos_embed_type="rope",
+        )
+
+
+def _tiny_video_vit(pos_embed_type: str, num_register_tokens: int = 0) -> VideoViTEncoder:
+    return VideoViTEncoder(
+        num_frames=4,
+        img_size=16,
+        patch_size=8,
+        tubelet_size=2,
+        embed_dim=48,
+        depth=2,
+        heads=4,
+        pos_embed_type=pos_embed_type,
+        num_register_tokens=num_register_tokens,
+    )
+
+
+def test_register_tokens_default_is_unchanged_and_init_order_is_kept():
+    torch.manual_seed(0)
+    base = ViTEncoder(img_size=16, patch_size=8, embed_dim=32, depth=2, heads=4)
+    torch.manual_seed(0)
+    regs = ViTEncoder(
+        img_size=16, patch_size=8, embed_dim=32, depth=2, heads=4, num_register_tokens=3
+    )
+    assert base.register_tokens is None and "register_tokens" not in base.state_dict()
+    assert regs.register_tokens.shape == (1, 3, 32)
+    # Registers draw from the RNG last, so every other parameter matches the default model.
+    reg_state = regs.state_dict()
+    assert reg_state.keys() - base.state_dict().keys() == {"register_tokens"}
+    for name, value in base.state_dict().items():
+        assert torch.equal(value, reg_state[name]), name
+
+    for pos in ("learned", "sincos", "rope"):
+        torch.manual_seed(1)
+        vbase = _tiny_video_vit(pos)
+        torch.manual_seed(1)
+        vregs = _tiny_video_vit(pos, num_register_tokens=2)
+        assert vbase.register_tokens is None and "register_tokens" not in vbase.state_dict()
+        vreg_state = vregs.state_dict()
+        assert vreg_state.keys() - vbase.state_dict().keys() == {"register_tokens"}
+        for name, value in vbase.state_dict().items():
+            assert torch.equal(value, vreg_state[name]), (pos, name)
+
+    with pytest.raises(ValueError, match="num_register_tokens"):
+        ViTEncoder(img_size=16, patch_size=8, embed_dim=32, depth=1, heads=4, num_register_tokens=-1)
+    with pytest.raises(ValueError, match="num_register_tokens"):
+        _tiny_video_vit("learned", num_register_tokens=-1)
+
+
+@pytest.mark.parametrize("use_cls_token", [True, False])
+def test_vit_register_tokens_shapes_masking_and_gradients(use_cls_token):
+    torch.manual_seed(0)
+    kwargs = dict(img_size=16, patch_size=4, embed_dim=32, depth=2, heads=4, use_cls_token=use_cls_token)
+    base = ViTEncoder(**kwargs).eval()
+    enc = ViTEncoder(**kwargs, num_register_tokens=4).eval()
+    enc.load_state_dict(base.state_dict(), strict=False)
+    with torch.no_grad():
+        enc.register_tokens.normal_()
+    x = torch.randn(2, 3, 16, 16)
+    mask = torch.tensor([[0, 3, 5, 9, 15], [1, 2, 7, 8, 14]])
+    prefix = 1 if use_cls_token else 0
+
+    # Register tokens never appear in any output, with or without a context mask.
+    assert enc(x, return_tokens="patches").shape == (2, 16, 32)
+    assert enc(x, return_tokens="patches", pool=2).shape == (2, 4, 32)
+    assert enc(x, return_tokens="all").shape == (2, prefix + 16, 32)
+    assert enc(x, mask_indices=mask, return_tokens="patches").shape == (2, 5, 32)
+    assert enc(x, mask_indices=mask, return_tokens="all").shape == (2, prefix + 5, 32)
+    if use_cls_token:
+        assert enc(x).shape == (2, 32)
+        assert enc(x, mask_indices=mask).shape == (2, 32)
+
+    # Same weights, but the registers take part in attention, so the patch tokens change.
+    with torch.no_grad():
+        assert not torch.allclose(enc(x, return_tokens="patches"), base(x, return_tokens="patches"))
+
+    # Registers carry no position: permuting them leaves every output unchanged.
+    with torch.no_grad():
+        out = enc(x, mask_indices=mask, return_tokens="all")
+        enc.register_tokens.copy_(enc.register_tokens.flip(1))
+        assert torch.allclose(enc(x, mask_indices=mask, return_tokens="all"), out, atol=1e-5)
+
+    enc.train()
+    enc(x, mask_indices=mask, return_tokens="patches").pow(2).sum().backward()
+    assert enc.register_tokens.grad is not None
+    assert enc.register_tokens.grad.abs().sum() > 0
+
+
+@pytest.mark.parametrize("pos_embed_type", ["learned", "sincos", "rope"])
+def test_video_vit_register_tokens_shapes_masking_rope_and_gradients(pos_embed_type):
+    torch.manual_seed(0)
+    base = _tiny_video_vit(pos_embed_type).eval()
+    enc = _tiny_video_vit(pos_embed_type, num_register_tokens=3).eval()
+    enc.load_state_dict(base.state_dict(), strict=False)
+    with torch.no_grad():
+        enc.register_tokens.normal_()
+    video = torch.randn(2, 3, 4, 16, 16)
+    mask = torch.tensor([[0, 3, 7], [1, 4, 6]])
+
+    assert enc(video).shape == (2, 8, 48)
+    assert enc(video, mask_indices=mask).shape == (2, 3, 48)
+    if pos_embed_type == "rope":
+        assert enc(torch.randn(1, 3, 6, 24, 16), mask_indices=mask[:1]).shape == (1, 3, 48)
+
+    with torch.no_grad():
+        assert not torch.allclose(enc(video), base(video))
+        # No position embedding or RoPE on registers: permuting them changes nothing.
+        out = enc(video, mask_indices=mask)
+        enc.register_tokens.copy_(enc.register_tokens.flip(1))
+        assert torch.allclose(enc(video, mask_indices=mask), out, atol=1e-5)
+
+    enc.train()
+    enc(video, mask_indices=mask).pow(2).sum().backward()
+    assert enc.register_tokens.grad is not None
+    assert enc.register_tokens.grad.abs().sum() > 0
+
+
+def test_encoder_registry_builds_register_tokens():
+    from cleanjepa.configs import EncoderConfig
+
+    vit = build_encoder(
+        EncoderConfig(
+            name="vit", img_size=16, patch_size=8, embed_dim=32, depth=1, heads=4,
+            extra={"num_register_tokens": 4},
+        )
+    )
+    assert isinstance(vit, ViTEncoder) and vit.register_tokens.shape == (1, 4, 32)
+    video = build_encoder(
+        EncoderConfig(
+            name="video_vit", num_frames=4, tubelet_size=2, img_size=16, patch_size=8,
+            embed_dim=48, depth=1, heads=4,
+            extra={"pos_embed_type": "rope", "num_register_tokens": 2},
+        )
+    )
+    assert isinstance(video, VideoViTEncoder) and video.register_tokens.shape == (1, 2, 48)
+    plain = build_encoder(
+        {"encoder": "vit", "img_size": 16, "patch_size": 8, "embed_dim": 32, "depth": 1, "heads": 4}
+    )
+    assert plain.num_register_tokens == 0 and plain.register_tokens is None

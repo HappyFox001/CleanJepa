@@ -1,4 +1,4 @@
-"""Frozen linear-probe, weighted-kNN, and V-JEPA attentive-probe evaluation for CleanJepa encoders.
+"""Frozen linear, kNN, V-JEPA attentive, and dense patch-level probes for CleanJepa encoders.
 
 Loads a frozen image or video encoder from any CleanJepa checkpoint format:
   - `recipes/pretrain_image.py` (`cleanjepa.pretrain_image/v1`, preferring EMA `target` if present)
@@ -12,6 +12,11 @@ or video (`video_folder`, `hdf5`, `--synthetic-video`) datasets via `--probe` (`
 `attentive`, or `all`), computes latent health diagnostics (`effective_rank`, `emb_std`,
 `emb_min_std`), and always reports a matched random-init baseline (`random/*`) on the same splits.
 
+`--probe dense` trains a `DenseLinearProbe` (DINOv2 linear segmentation head) on frozen patch grids
+and reports pixel accuracy and mIoU (`dense_pixel_acc`, `dense_miou`). It needs per-pixel masks,
+which only `--synthetic` / `--synthetic-video` provide here (`SyntheticDenseDataset`); the real
+dataset loaders yield clip-level labels.
+
 Results are written in standard `cleanjepa.result/v1` JSON format when `--out` is provided.
 
 Differences from official evaluation scripts (I-JEPA / V-JEPA / DINO):
@@ -20,6 +25,8 @@ Differences from official evaluation scripts (I-JEPA / V-JEPA / DINO):
   - Linear probing trains one `BatchNorm1d(affine=False) + Linear` head with SGD + cosine LR and
     attentive probing trains one `AttentiveProbe` head with AdamW + cosine LR rather than sweeping
     a grid of learning rates in parallel.
+  - Dense probing trains one `DenseLinearProbe` with AdamW + cosine LR on single-scale frozen patch
+    grids (no sliding-window or multi-scale inference) and averages video tubelet tokens over time.
 
 Example:
   python recipes/eval_probe.py --synthetic --probe all --out runs/probe_synthetic.json
@@ -28,13 +35,14 @@ Example:
       --out runs/ijepa/probe.json
   python recipes/eval_probe.py --ckpt runs/vjepa/epoch_10.pt --data /path/to/videos \\
       --data-source video_folder --probe attentive --out runs/vjepa/probe.json
+  python recipes/eval_probe.py --synthetic --probe dense --img-size 32 --patch-size 4 \\
+      --out runs/probe_dense.json
 """
 
 from __future__ import annotations
 
 import argparse
 import copy
-import inspect
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -44,8 +52,6 @@ from torch import nn
 from torch.utils.data import DataLoader, Dataset
 
 from cleanjepa import (
-    VideoViTEncoder,
-    ViTEncoder,
     build_encoder,
     import_encoder_modules,
     latent_diagnostics,
@@ -54,12 +60,16 @@ from cleanjepa import (
 from cleanjepa.checkpoint import load_world_model
 from cleanjepa.probes import (
     attentive_probe_evaluate,
+    eval_dense_probe,
     extract_features,
+    extract_patch_grids,
     extract_token_features,
     knn_evaluate,
     linear_probe_evaluate,
+    train_dense_probe,
 )
 from cleanjepa.results import make_result, write_result
+from cleanjepa.training import json_safe, strip_compile_prefix
 
 
 class SyntheticClusterDataset(Dataset):
@@ -171,69 +181,64 @@ class SyntheticVideoClusterDataset(Dataset):
         return self.clips[index], int(self.labels[index].item())
 
 
-def _strip_compile_prefix(state: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    """Strip `torch.compile` `_orig_mod.` prefixes from state dict keys."""
-    return {
-        k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v for k, v in state.items()
-    }
+class SyntheticDenseDataset(Dataset):
+    """Deterministic pure-PyTorch synthetic segmentation dataset for dense-probe smoke runs.
 
+    Class 0 is a noisy background; each sample holds one square of side `img_size // 2` with a
+    random foreground class in `[1, num_classes)` at a random position. Every class has its own
+    color, so a per-patch probe on spatially faithful patch tokens can segment it, while a probe
+    on spatially pooled features cannot. Yields `(image, mask)` where `image` is
+    `(3, img_size, img_size)` uint8 (or `(num_frames, 3, img_size, img_size)`, the same frame
+    repeated, when `num_frames` is set) and `mask` is `(img_size, img_size)` int64.
+    """
 
-def _json_safe(value: Any) -> Any:
-    """Recursively convert Path/Tensor/tuple values into JSON-serializable Python types."""
-    if isinstance(value, Path):
-        return str(value)
-    if isinstance(value, torch.Tensor):
-        return value.detach().cpu().tolist()
-    if isinstance(value, Mapping):
-        return {str(k): _json_safe(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(v) for v in value]
-    return value
+    def __init__(
+        self,
+        num_samples: int = 128,
+        img_size: int = 32,
+        num_classes: int = 4,
+        seed: int = 0,
+        noise_std: float = 20.0,
+        num_frames: int | None = None,
+    ) -> None:
+        if num_samples < 1:
+            raise ValueError(f"num_samples must be >= 1, got {num_samples}")
+        if num_classes < 2:
+            raise ValueError(f"num_classes must be >= 2, got {num_classes}")
+        if img_size < 2:
+            raise ValueError(f"img_size must be >= 2, got {img_size}")
+        self.num_samples = num_samples
+        self.img_size = img_size
+        self.num_classes = num_classes
+        self.num_frames = num_frames
 
+        # Class colors depend only on (img_size, num_classes), so train and val splits share them.
+        proto_gen = torch.Generator().manual_seed(30_000 + num_classes * 41 + img_size)
+        colors = torch.rand(num_classes, 3, generator=proto_gen) * 190.0 + 32.0  # (C, 3)
 
-def _build_encoder_from_cfg(cfg: Mapping[str, object]) -> nn.Module:
-    """Build a `ViTEncoder`, `VideoViTEncoder`, or registered encoder from a config mapping."""
-    enc_name = str(cfg.get("encoder", cfg.get("name", "vit")))
-    if enc_name == "video_vit":
-        kwargs: dict[str, Any] = {
-            "num_frames": int(cfg["num_frames"]),
-            "img_size": int(cfg["img_size"]),
-            "patch_size": int(cfg["patch_size"]),
-            "tubelet_size": int(cfg.get("tubelet_size", 2)),
-            "in_chans": int(cfg.get("in_chans", 3)),
-            "embed_dim": int(cfg["embed_dim"]),
-            "depth": int(cfg["enc_depth"] if "enc_depth" in cfg else cfg["depth"]),
-            "heads": int(cfg["enc_heads"] if "enc_heads" in cfg else cfg["heads"]),
-            "mlp_ratio": float(cfg.get("mlp_ratio", 4.0)),
-            "dropout": float(cfg.get("dropout", 0.0)),
-        }
-        sig_params = inspect.signature(VideoViTEncoder.__init__).parameters
-        for opt_key in ("pos_embed_type", "norm_eps", "uniform_power"):
-            if opt_key in cfg and opt_key in sig_params:
-                kwargs[opt_key] = cfg[opt_key]
-        return VideoViTEncoder(**kwargs)
+        gen = torch.Generator().manual_seed(seed)
+        box = img_size // 2
+        span = img_size - box
+        fg = 1 + torch.arange(num_samples, dtype=torch.long) % (num_classes - 1)
+        fg = fg[torch.randperm(num_samples, generator=gen)]
+        masks = torch.zeros(num_samples, img_size, img_size, dtype=torch.long)
+        for i in range(num_samples):
+            r0 = int(torch.randint(0, span + 1, (1,), generator=gen).item())
+            c0 = int(torch.randint(0, span + 1, (1,), generator=gen).item())
+            masks[i, r0 : r0 + box, c0 : c0 + box] = fg[i]
+        self.masks = masks
+        images = colors[masks].permute(0, 3, 1, 2)  # (N, 3, H, W)
+        noise = torch.randn(images.shape, generator=gen) * noise_std
+        self.images = (images + noise).clamp(0.0, 255.0).to(torch.uint8)
 
-    if enc_name != "vit":
-        return build_encoder(cfg)
+    def __len__(self) -> int:
+        return self.num_samples
 
-    kwargs = {
-        "img_size": int(cfg["img_size"]),
-        "patch_size": int(cfg["patch_size"]),
-        "in_chans": int(cfg.get("in_chans", 3)),
-        "embed_dim": int(cfg["embed_dim"]),
-        "depth": int(cfg["enc_depth"] if "enc_depth" in cfg else cfg["depth"]),
-        "heads": int(cfg["enc_heads"] if "enc_heads" in cfg else cfg["heads"]),
-        "mlp_ratio": float(cfg.get("mlp_ratio", 4.0)),
-        "dropout": float(cfg.get("dropout", 0.0)),
-    }
-    if "use_cls_token" in cfg:
-        kwargs["use_cls_token"] = bool(cfg["use_cls_token"])
-    # Forward optional official I-JEPA architecture flags if supported by this ViTEncoder version.
-    sig_params = inspect.signature(ViTEncoder.__init__).parameters
-    for opt_key in ("pos_embed_type", "norm_eps"):
-        if opt_key in cfg and opt_key in sig_params:
-            kwargs[opt_key] = cfg[opt_key]
-    return ViTEncoder(**kwargs)
+    def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor]:
+        image = self.images[index]
+        if self.num_frames is not None:
+            image = image.unsqueeze(0).expand(self.num_frames, -1, -1, -1).contiguous()
+        return image, self.masks[index]
 
 
 def _extract_encoder_module(model: nn.Module, which: str = "auto") -> nn.Module:
@@ -361,13 +366,13 @@ def load_encoder_checkpoint(
         extra = enc_cfg.pop("extra", None)
         if isinstance(extra, Mapping):
             enc_cfg = {**extra, **enc_cfg}
-        state = _strip_compile_prefix(_select_encoder_state(payload, which))
+        state = strip_compile_prefix(_select_encoder_state(payload, which))
         if fmt == "cleanjepa.pretrain_video/v1" or "tubelet_embed.weight" in state:
             enc_cfg.setdefault("encoder", "video_vit")
         enc_name = str(enc_cfg.get("encoder", enc_cfg.get("name", "vit")))
         if "cls_token" not in state and enc_name == "vit":
             enc_cfg.setdefault("use_cls_token", False)
-        encoder = _build_encoder_from_cfg(enc_cfg).to(device)
+        encoder = build_encoder(enc_cfg).to(device)
         encoder.load_state_dict(state)
         encoder.eval()
         return encoder, enc_cfg
@@ -375,13 +380,13 @@ def load_encoder_checkpoint(
     # 2. train_ijepa.py / train_vjepa.py checkpoints: {"encoder": ..., "target": ..., "args": {...}}
     if "encoder" in payload and "args" in payload:
         args_cfg = dict(payload["args"])
-        state = _strip_compile_prefix(_select_encoder_state(payload, which))
+        state = strip_compile_prefix(_select_encoder_state(payload, which))
         if "tubelet_embed.weight" in state or "tubelet_size" in args_cfg:
             args_cfg.setdefault("encoder", "video_vit")
         else:
             args_cfg.setdefault("encoder", "vit")
             args_cfg.setdefault("use_cls_token", "cls_token" in state)
-        encoder = _build_encoder_from_cfg(args_cfg).to(device)
+        encoder = build_encoder(args_cfg).to(device)
         encoder.load_state_dict(state)
         encoder.eval()
         return encoder, args_cfg
@@ -427,7 +432,7 @@ def make_random_baseline_encoder(
         torch.manual_seed(seed)
         if enc_cfg and any(k in enc_cfg for k in ("embed_dim", "encoder", "name")):
             try:
-                rand_enc = _build_encoder_from_cfg(enc_cfg).to(device)
+                rand_enc = build_encoder(enc_cfg).to(device)
                 rand_enc.eval()
                 return rand_enc
             except (KeyError, ValueError, TypeError):
@@ -467,6 +472,38 @@ def _build_datasets(
     is_video: bool,
 ) -> tuple[Dataset, Dataset, dict[str, Any]]:
     """Build `(train_dataset, val_dataset, data_metadata)` from CLI flags."""
+    if args.probe == "dense":
+        if not (args.synthetic or args.synthetic_video):
+            raise SystemExit(
+                "--probe dense needs per-pixel masks; pass --synthetic or --synthetic-video "
+                "(the real dataset loaders yield clip-level labels)."
+            )
+        dense_frames = num_frames if args.synthetic_video else None
+        train_ds = SyntheticDenseDataset(
+            num_samples=args.synthetic_train_samples,
+            img_size=img_size,
+            num_classes=args.synthetic_classes,
+            seed=args.seed,
+            num_frames=dense_frames,
+        )
+        val_ds = SyntheticDenseDataset(
+            num_samples=args.synthetic_val_samples,
+            img_size=img_size,
+            num_classes=args.synthetic_classes,
+            seed=args.seed + 1000,
+            num_frames=dense_frames,
+        )
+        data_meta = {
+            "source": "synthetic_dense_video" if args.synthetic_video else "synthetic_dense",
+            "img_size": img_size,
+            "num_classes": args.synthetic_classes,
+            "train_samples": len(train_ds),
+            "val_samples": len(val_ds),
+        }
+        if dense_frames is not None:
+            data_meta["num_frames"] = dense_frames
+        return train_ds, val_ds, data_meta
+
     if args.synthetic_video:
         train_ds: Dataset = SyntheticVideoClusterDataset(
             num_samples=args.synthetic_train_samples,
@@ -611,7 +648,10 @@ def _evaluate_one_encoder(
     args: argparse.Namespace,
     num_classes: int | None = None,
 ) -> tuple[dict[str, float], int]:
-    """Extract features/tokens and run the selected probes (`knn`, `linear`, `attentive`, `all`)."""
+    """Run the selected probes (`knn`, `linear`, `attentive`, `all`, or `dense`) on one encoder."""
+    if args.probe == "dense":
+        return _evaluate_dense(encoder, train_loader, val_loader, device, args, num_classes)
+
     run_knn = args.probe in ("knn", "all")
     run_linear = args.probe in ("linear", "all")
     run_attentive = args.probe in ("attentive", "all")
@@ -710,6 +750,59 @@ def _evaluate_one_encoder(
     return metrics, n_classes
 
 
+def _evaluate_dense(
+    encoder: nn.Module,
+    train_loader: DataLoader,
+    val_loader: DataLoader,
+    device: torch.device,
+    args: argparse.Namespace,
+    num_classes: int | None = None,
+) -> tuple[dict[str, float], int]:
+    """Train and score a `DenseLinearProbe` on frozen patch grids against per-pixel masks."""
+    train_grids, train_masks = extract_patch_grids(
+        encoder, train_loader, device=device, amp=args.amp
+    )
+    val_grids, val_masks = extract_patch_grids(encoder, val_loader, device=device, amp=args.amp)
+    if num_classes is None:
+        labeled = torch.cat([train_masks.flatten(), val_masks.flatten()])
+        labeled = labeled[labeled != args.dense_ignore_index]
+        num_classes = int(labeled.max().item()) + 1
+
+    probe = train_dense_probe(
+        train_grids,
+        train_masks,
+        num_outputs=num_classes,
+        task="classification",
+        norm=args.dense_norm,
+        epochs=args.dense_epochs,
+        lr=args.dense_lr,
+        weight_decay=args.dense_wd,
+        batch_size=args.dense_batch_size,
+        ignore_index=args.dense_ignore_index,
+        seed=args.seed,
+        device=device,
+    )
+    dense = eval_dense_probe(
+        probe,
+        val_grids,
+        val_masks,
+        task="classification",
+        ignore_index=args.dense_ignore_index,
+        batch_size=args.dense_batch_size,
+        device=device,
+    )
+    metrics = {
+        "dense_pixel_acc": float(dense["pixel_acc"]),
+        "dense_miou": float(dense["miou"]),
+        "dense_val_loss": float(dense["val_loss"]),
+    }
+    diag = latent_diagnostics(val_grids.mean(dim=(1, 2)))  # (N, D) pooled patch grids
+    metrics["effective_rank"] = float(diag["eff_rank"].item())
+    metrics["emb_std"] = float(diag["emb_std"].item())
+    metrics["emb_min_std"] = float(diag["emb_min_std"].item())
+    return metrics, num_classes
+
+
 def _format_summary_line(label: str, metrics: Mapping[str, float], prefix: str = "") -> str:
     """Format a concise one-line metric summary for stdout."""
     parts: list[str] = []
@@ -730,13 +823,20 @@ def _format_summary_line(label: str, metrics: Mapping[str, float], prefix: str =
             f"attentive_top5={metrics[f'{prefix}attentive_top5']:.2f}% "
             f"attentive_loss={metrics[f'{prefix}attentive_val_loss']:.4f}"
         )
+    if f"{prefix}dense_miou" in metrics:
+        parts.append(
+            f"dense_pixel_acc={metrics[f'{prefix}dense_pixel_acc']:.2f}% "
+            f"dense_miou={metrics[f'{prefix}dense_miou']:.2f}% "
+            f"dense_loss={metrics[f'{prefix}dense_val_loss']:.4f}"
+        )
     parts.append(f"eff_rank={metrics[f'{prefix}effective_rank']:.2f}")
     return f"{label:6s} | " + " ".join(parts)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Evaluate frozen image/video encoders with kNN, linear, and attentive probes."
+        description="Evaluate frozen image/video encoders with kNN, linear, attentive, and dense "
+        "probes."
     )
     p.add_argument(
         "--ckpt",
@@ -759,9 +859,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument(
         "--probe",
-        choices=["linear", "knn", "attentive", "all"],
+        choices=["linear", "knn", "attentive", "all", "dense"],
         default="all",
-        help="Which frozen evaluation probe(s) to run (default: all).",
+        help="Which frozen evaluation probe(s) to run (default: all). `dense` runs the patch-level "
+        "DenseLinearProbe on per-pixel masks and needs --synthetic or --synthetic-video.",
     )
     p.add_argument("--data", type=str, default=None, help="Dataset path or HF dataset repo ID.")
     p.add_argument("--val-data", type=str, default=None, help="Optional separate validation path.")
@@ -822,6 +923,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--attentive-wd", type=float, default=1e-2)
     p.add_argument("--attentive-batch-size", type=int, default=128)
 
+    p.add_argument("--dense-norm", choices=["batchnorm", "layernorm"], default="batchnorm")
+    p.add_argument("--dense-epochs", type=int, default=20)
+    p.add_argument("--dense-lr", type=float, default=1e-3)
+    p.add_argument("--dense-wd", type=float, default=1e-4)
+    p.add_argument("--dense-batch-size", type=int, default=32)
+    p.add_argument("--dense-ignore-index", type=int, default=255)
+
     p.add_argument("--num-classes", type=int, default=None)
     p.add_argument("--device", type=str, default="auto")
     p.add_argument("--seed", type=int, default=0)
@@ -850,7 +958,7 @@ def main(argv: list[str] | None = None) -> dict[str, object]:
             "depth": args.depth,
             "heads": args.heads,
         }
-        encoder = _build_encoder_from_cfg(enc_cfg).to(device).eval()
+        encoder = build_encoder(enc_cfg).to(device).eval()
     elif args.synthetic:
         enc_cfg = {
             "encoder": "vit",
@@ -861,7 +969,7 @@ def main(argv: list[str] | None = None) -> dict[str, object]:
             "heads": args.heads,
             "use_cls_token": True,
         }
-        encoder = _build_encoder_from_cfg(enc_cfg).to(device).eval()
+        encoder = build_encoder(enc_cfg).to(device).eval()
     else:
         raise SystemExit("--ckpt is required unless --synthetic or --synthetic-video is passed.")
 
@@ -914,8 +1022,14 @@ def main(argv: list[str] | None = None) -> dict[str, object]:
         "attentive_lr": args.attentive_lr,
         "attentive_wd": args.attentive_wd,
         "attentive_batch_size": args.attentive_batch_size,
+        "dense_norm": args.dense_norm,
+        "dense_epochs": args.dense_epochs,
+        "dense_lr": args.dense_lr,
+        "dense_wd": args.dense_wd,
+        "dense_batch_size": args.dense_batch_size,
+        "dense_ignore_index": args.dense_ignore_index,
         "seed": args.seed,
-        "encoder": _json_safe(enc_cfg),
+        "encoder": json_safe(enc_cfg),
     }
     data_meta["num_classes"] = num_classes
     result = make_result(

@@ -43,6 +43,11 @@ ENCODERS: dict[str, EncoderBuilder] = {}
 
 def _as_encoder_mapping(cfg: Mapping[str, object] | EncoderConfig) -> Mapping[str, object]:
     if isinstance(cfg, Mapping):
+        extra = cfg.get("extra")
+        if isinstance(extra, Mapping):
+            merged = dict(extra)
+            merged.update({k: v for k, v in cfg.items() if k != "extra"})
+            return merged
         return cfg
     if dataclasses.is_dataclass(cfg) and not isinstance(cfg, type):
         raw: dict[str, Any] = {f.name: getattr(cfg, f.name) for f in dataclasses.fields(cfg)}
@@ -133,6 +138,7 @@ def _build_vit(cfg: Mapping[str, object]) -> nn.Module:
         use_cls_token=bool(cfg.get("use_cls_token", True)),
         pos_embed_type=str(cfg.get("pos_embed_type", "learned")),
         norm_eps=float(cfg.get("norm_eps", 1e-5)),
+        num_register_tokens=int(cfg.get("num_register_tokens", 0)),
     )
 
 
@@ -157,6 +163,9 @@ def _build_video_vit(cfg: Mapping[str, object]) -> nn.Module:
         pos_embed_type=str(cfg.get("pos_embed_type", "learned")),
         norm_eps=float(cfg.get("norm_eps", 1e-5)),
         uniform_power=bool(cfg.get("uniform_power", False)),
+        rope_theta=float(cfg.get("rope_theta", 10000.0)),
+        num_register_tokens=int(cfg.get("num_register_tokens", 0)),
+        use_triton_rope=bool(cfg.get("use_triton_rope", False)),
     )
 
 

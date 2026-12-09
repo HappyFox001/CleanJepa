@@ -3,6 +3,7 @@
 References:
 - Cosine warmup-decay & weight decay / linear EMA schedules: I-JEPA (Assran et al., 2023) and
   V-JEPA (Bardes et al., 2024).
+- Linear loss-weight warmup: regularizer-weight ramps in large-batch multi-view SSL recipes.
 - Warmup-Stable-Decay (WSD) with stage-2 cooldown: MiniCPM (Hu et al., 2024), Scaling Laws and
   Compute-Optimal Training Beyond Fixed Training Durations (Hagele et al., 2024), and V-JEPA 2
   (Assran et al., 2025).
@@ -167,6 +168,34 @@ def linear_ema_momentum(
     progress = min(max(step / max(1, total_steps), 0.0), 1.0)
     return start + (end - start) * progress
 
+
+def linear_warmup_weight(
+    step: int,
+    warmup_steps: int,
+    target_weight: float,
+    start_weight: float = 0.0,
+) -> float:
+    """Linear warmup of a loss weight (e.g. a SIGReg / RDMReg / VICReg term) to `target_weight`.
+
+    Returns `start_weight` at `step == 0`, rises linearly, and holds `target_weight` for every
+    `step >= warmup_steps`. `warmup_steps == 0` returns `target_weight` from the first step.
+
+    Args:
+        step: 0-based update step.
+        warmup_steps: Number of warmup updates (>= 0).
+        target_weight: Weight reached at `step == warmup_steps`.
+        start_weight: Weight at `step == 0` (default 0.0).
+
+    Returns:
+        Scalar loss weight for `step`.
+    """
+    if step < 0:
+        raise ValueError(f"step must be >= 0, got {step}")
+    if warmup_steps < 0:
+        raise ValueError(f"warmup_steps must be >= 0, got {warmup_steps}")
+    if step >= warmup_steps:
+        return target_weight
+    return start_weight + (target_weight - start_weight) * (step / warmup_steps)
 
 def _extract_schedule_dict(cfg: OptimConfig | Mapping[str, object]) -> dict[str, Any]:
     if isinstance(cfg, OptimConfig):

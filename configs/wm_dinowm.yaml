@@ -1,0 +1,51 @@
+# DINO-WM: frozen DINOv2 patch features, no projector and no regularizer (Zhou et al., 2024;
+# arXiv:2411.04983). The targets cannot collapse, so the prediction loss is the only objective.
+# Run: python recipes/train_wm.py --config configs/wm_dinowm.yaml --data /path/to/pusht_c1.h5
+# The official model also has proprio/action encoders and a VQVAE decoder; this recipe predicts the
+# frozen patch tokens with TokenPredictor and has neither.
+encoder:
+  name: dinov2
+  img_size: 224
+  patch_size: 14
+  embed_dim: 384
+  dinov2_model: dinov2_vits14
+
+predictor:
+  depth: 6
+  heads: 16
+  factorized: false
+
+model:
+  rep: patches
+  pool: 1
+  head: direct
+  no_projector: true
+
+objective:
+  name: none
+  weight: 0.0
+
+optim:
+  lr: 5.0e-5
+  weight_decay: 1.0e-3
+  grad_clip: 1.0
+
+data:
+  batch_size: 128
+  num_workers: 4
+  frameskip: 5
+  history_size: 3
+  val_fraction: 0.1
+  val_split_seed: 0
+  val_batches: 20
+
+system:
+  amp: none
+  compile: none
+  seed: 3072
+  deterministic: false
+
+epochs: 10
+save_dir: runs/wm_dinowm
+log_every: 50
+keep_last: 0

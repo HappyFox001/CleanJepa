@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cleanjepa"
-version = "0.5.0"
+version = "0.6.0"
 description = "Clean, minimal, composable PyTorch implementations of JEPA & latent world models."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -50,9 +50,6 @@ dev = [
     "pytest>=8.0",
     "ruff>=0.4",
 ]
-# Legacy extra names kept as empty aliases now that pyyaml and safetensors are core dependencies.
-configs = []
-export = []
 
 [tool.setuptools.packages.find]
 include = ["cleanjepa*"]

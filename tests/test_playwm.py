@@ -1,231 +1,314 @@
-"""PlayWM: the critic's step formula, the world model's start, action snapping, the planner's choice, checkpoints,
-and recipes/train_playwm.py end to end into a Grid9 evaluation."""
+"""PlayWM critic, proposer, planner, checkpoint/v2 bundle, and train_wm -> eval_plan integration tests."""
 
 import json
 import math
+import sys
 
 import pytest
 import torch
-from helpers import _load_recipe
+from helpers import (
+    TINY_TRAIN_ARGS,
+    _load_recipe,
+    _NormalizedDataset,
+    _placeholder_data,
+    _tiny_encoder,
+)
 from torch import nn
 
-from cleanjepa import PlayWM, PlayWMPlanner
+from cleanjepa import (
+    ActionProposer,
+    GoalValueCritic,
+    JEPAWorldModel,
+    PlayWMPlanner,
+    build_planner,
+    build_world_model,
+    from_pretrained,
+    save_pretrained,
+)
 from cleanjepa.checkpoint import load_world_model, save_world_model
-from cleanjepa.models.playwm import steps_from_value
-from cleanjepa.worlds.grid9 import ACTIONS, Grid9World
+from cleanjepa.models.playwm import (
+    awr_proposer_loss,
+    gcivl_loss,
+    playwm_heads_loss,
+    sample_hindsight_goals,
+    snap_actions,
+    steps_from_value,
+)
+from cleanjepa.worlds.grid9 import ACTIONS
 
-MOVES = ACTIONS.float()  # (5, 2): stay, up, down, left, right as (d_row, d_col)
+MOVES = ACTIONS.float()  # (5, 2): stay, up, down, left, right
 
 
-def _model(**kw):
+def _playwm_model(with_proposer: bool = True, embed_dim: int = 16, action_dim: int = 2) -> JEPAWorldModel:
     torch.manual_seed(0)
-    m = PlayWM(2, 5, img_size=72, phi_dim=32, wm_channels=8, wm_blocks=1, critic_channels=8, critic_hidden=16,
-               prop_hidden=16, prop_layers=1, **kw)  # fmt: skip
-    m.action_set.copy_(MOVES)
-    return m.eval()
+    return JEPAWorldModel(
+        encoder=_tiny_encoder(),
+        action_dim=action_dim,
+        embed_dim=embed_dim,
+        history_size=2,
+        predictor_depth=1,
+        predictor_heads=2,
+        predictor_dim_head=8,
+        predictor_mlp_dim=32,
+        projector_hidden_dim=32,
+        goal_critic=GoalValueCritic(embed_dim, hidden_dim=16, depth=2, gamma=0.99),
+        action_proposer=ActionProposer(embed_dim, action_dim, hidden_dim=16, depth=2) if with_proposer else None,
+    ).eval()
 
 
 @pytest.mark.parametrize("gamma", [0.9, 0.99])
-def test_steps_invert_the_discounted_step_count(gamma):
+def test_steps_from_value_inverts_discounted_step_count(gamma):
     d = torch.tensor([0.0, 1.0, 3.0, 17.0, 60.0])
-    v = -(1 - gamma**d) / (1 - gamma)  # The value of being d steps away with reward -1 per step.
+    v = -(1.0 - gamma**d) / (1.0 - gamma)
     assert torch.allclose(steps_from_value(v, gamma), d, atol=1e-3)
-    assert steps_from_value(torch.tensor([0.5]), gamma).item() == 0.0  # A value above 0 is 0 steps, not negative.
+    assert steps_from_value(torch.tensor([0.5]), gamma).item() == 0.0
 
 
-def test_untrained_world_model_copies_the_current_map():
-    m = _model()
-    prev, cur = torch.rand(3, 32, 9, 9), torch.rand(3, 32, 9, 9)
-    assert torch.equal(m.world(prev, cur, torch.randn(3, 2)), cur)
-
-
-def test_snap_returns_the_nearest_training_action():
-    m = _model()
+def test_snap_actions_returns_nearest_row():
     a = torch.tensor([[0.1, -0.2], [-0.9, 0.3], [0.2, 0.7], [0.6, 0.55]])
-    assert m.snap(a).tolist() == [[0.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [1.0, 0.0]]
+    assert snap_actions(a, MOVES).tolist() == [[0.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [1.0, 0.0]]
 
 
-class _ShiftWorld(nn.Module):
-    """Adds the action's row component to every map entry: M_next = M + a_row."""
+class _ConstTwinCritic(nn.Module):
+    """Deterministic twin critic returning fixed values for known-answer GCIVL checks."""
 
-    def forward(self, prev, cur, action):
-        return cur + action[:, :1, None, None]
+    def __init__(self, v1: torch.Tensor, v2: torch.Tensor, gamma: float = 0.9):
+        super().__init__()
+        self.gamma = gamma
+        self.v1 = nn.Parameter(v1.clone())
+        self.v2 = nn.Parameter(v2.clone())
+
+    def twins(self, z_s: torch.Tensor, z_g: torch.Tensor):
+        # Differentiate by sign of z_s[:, 0]: positive selects slot 0..B-1, negative selects sp values.
+        return self.v1[: z_s.size(0)] + 0.0 * z_s[:, 0], self.v2[: z_s.size(0)] + 0.0 * z_g[:, 0]
 
 
-class _SumCritic(nn.Module):
-    """Steps = the map's mean, so moving up (a_row = -1) every step is the cheapest plan."""
+class _TargetSplitCritic(nn.Module):
+    def __init__(self, s_vals: tuple[torch.Tensor, torch.Tensor], sp_vals: tuple[torch.Tensor, torch.Tensor], gamma=0.9):
+        super().__init__()
+        self.gamma = gamma
+        self.s_vals, self.sp_vals = s_vals, sp_vals
 
-    def forward(self, s, g):
-        return s.mean((1, 2, 3))
+    def twins(self, z_s: torch.Tensor, z_g: torch.Tensor):
+        return self.s_vals if (z_s[:, 0] >= 0).all() else self.sp_vals
+
+
+def test_gcivl_loss_known_expectile_weights_and_clamping():
+    gamma, tau = 0.9, 0.7
+    # Row 0: reached (r=0, m=0 -> q=0); Row 1: unreached with sp below -1/(1-gamma)=-10 (clamped to -10);
+    # Row 2: unreached with positive advantage (w = tau).
+    v1 = torch.tensor([-1.0, -5.0, -3.0])
+    v2 = torch.tensor([-2.0, -6.0, -4.0])
+    critic = _ConstTwinCritic(v1, v2, gamma=gamma)
+    t_s = (torch.tensor([-0.5, -2.0, -8.0]), torch.tensor([-0.5, -2.0, -8.0]))
+    t_sp = (torch.tensor([-3.0, -50.0, -1.0]), torch.tensor([-4.0, 2.0, -2.0]))
+    target = _TargetSplitCritic(t_s, t_sp, gamma=gamma)
+
+    z_s = torch.ones(3, 4)
+    z_sp = -torch.ones(3, 4)
+    z_g = torch.zeros(3, 4)
+    reached = torch.tensor([True, False, False])
+
+    loss = gcivl_loss(critic, target, z_s, z_sp, z_g, reached, tau=tau)
+    # Manual calculation:
+    # nv1 = [-3, -10, -1], nv2 = [-4, 0, -2]; r = [0, -1, -1], m = [0, 1, 1]
+    # q1 = [0, -1 - 9, -1 - 0.9] = [0, -10, -1.9]
+    # q2 = [0, -1 + 0, -1 - 1.8] = [0, -1, -2.8]
+    # adv = [0 - (-0.5), (-1 + 0.9*(-10)) - (-2), (-1 + 0.9*(-2)) - (-8)] = [+0.5, -8.0, +5.2]
+    # w = [0.7, 0.3, 0.7]
+    w = torch.tensor([0.7, 0.3, 0.7])
+    q1 = torch.tensor([0.0, -10.0, -1.9])
+    q2 = torch.tensor([0.0, -1.0, -2.8])
+    expected = (w * (q1 - v1).square()).mean() + (w * (q2 - v2).square()).mean()
+    assert loss.item() == pytest.approx(expected.item(), rel=1e-6)
+    loss.backward()
+    assert critic.v1.grad is not None and critic.v2.grad is not None
+
+
+class _LinearStepCritic(nn.Module):
+    """Steps = z_s[:, 0], so moving along -x gives positive progress."""
+
+    def forward(self, z_s: torch.Tensor, z_g: torch.Tensor) -> torch.Tensor:
+        return z_s[:, 0]
+
+
+class _ZeroProposer(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.bias = nn.Parameter(torch.zeros(2))
+
+    def forward(self, z_prev, z_cur, z_goal):
+        return self.bias.expand(z_cur.size(0), 2)
+
+
+def test_awr_proposer_loss_known_weights_and_clip():
+    critic = _LinearStepCritic()
+    proposer = _ZeroProposer()
+    # Row 0: progress = 10 - 0 = +10 -> beta * adv = 20 > log(10), clipped to weight 10.
+    # Row 1: progress = 0 - 1 = -1 -> weight exp(-2).
+    z_cur = torch.tensor([[10.0, 0.0], [0.0, 0.0]])
+    z_next = torch.tensor([[0.0, 0.0], [1.0, 0.0]])
+    z_goal = torch.zeros(2, 2)
+    actions = torch.tensor([[1.0, 1.0], [2.0, 2.0]])
+    loss = awr_proposer_loss(proposer, critic, z_cur, z_cur, z_next, z_goal, actions, beta=2.0, weight_clip=10.0)
+    raw_w = torch.tensor([10.0, math.exp(-2.0)])
+    w = raw_w / raw_w.mean()
+    expected = (w * torch.tensor([1.0, 4.0])).mean()
+    assert loss.item() == pytest.approx(expected.item(), rel=1e-6)
+
+
+def test_sample_hindsight_goals_and_heads_loss_detach_world_model():
+    torch.manual_seed(0)
+    emb = torch.randn(6, 4, 16, requires_grad=True)
+    actions = torch.randn(6, 3, 2)
+    critic = GoalValueCritic(16, hidden_dim=16, depth=2)
+    target = GoalValueCritic(16, hidden_dim=16, depth=2)
+    proposer = ActionProposer(16, 2, hidden_dim=16, depth=2)
+
+    z_s, z_sp, z_g, reached = sample_hindsight_goals(emb.detach(), p_cur=1.0, p_traj=0.0)
+    assert reached.all() and torch.equal(z_s, z_g)
+
+    loss, stats = playwm_heads_loss(critic, target, proposer, emb, actions, generator=torch.Generator().manual_seed(1))
+    loss.backward()
+    assert emb.grad is None  # World-model embeddings stay detached.
+    assert math.isfinite(loss.item()) and {"playwm_critic_loss", "playwm_proposer_loss", "playwm_pred_steps"} <= set(stats)
+
+
+class _ShiftWorldModel(JEPAWorldModel):
+    """Minimal JEPAWorldModel whose dynamics shift every latent dimension by a[:, 0]."""
+
+    def encode_actions(self, actions: torch.Tensor) -> torch.Tensor:
+        return actions
+
+    def predict(self, emb: torch.Tensor, act_emb: torch.Tensor) -> torch.Tensor:
+        return emb + act_emb[..., :1]
+
+
+class _MeanCritic(nn.Module):
+    """Steps = latent mean, so choosing a[:, 0] = -1 every step minimizes predicted steps."""
+
+    def forward(self, z_s: torch.Tensor, z_g: torch.Tensor) -> torch.Tensor:
+        return z_s.mean(dim=-1)
 
 
 @pytest.mark.parametrize("score", ["final", "min"])
-def test_planner_returns_the_cheapest_candidate_normalized(score):
-    m = _model()
-    m.world, m.critic = _ShiftWorld(), _SumCritic()
-    mean, std = torch.tensor([0.1, -0.2]), torch.tensor([0.5, 2.0])
-    planner = PlayWMPlanner(m, mean, std, horizon=3, num_samples=400, sigma=3.0, score=score, seed=0)
-    px = torch.randn(2, 2, 3, 72, 72)
-    plan = planner.plan(px, torch.randn(2, 1, 3, 72, 72), action_dim=2)
-    up = (torch.tensor([-1.0, 0.0]) - mean) / std
-    assert plan.shape == (2, 3, 2)
-    assert torch.allclose(plan, up.expand(2, 3, 2))
-    # The chosen candidate is the argmin of the recorded costs, and every imagined action is a training action.
-    last = planner.last
-    assert torch.equal(last["pick"], last["cost"].argmin(1))
-    assert torch.isin(last["acts"].reshape(-1, 2), MOVES).all()
+def test_playwm_planner_picks_cheapest_candidate_and_matches_max_batch(score):
+    torch.manual_seed(0)
+    m = _ShiftWorldModel(
+        encoder=_tiny_encoder(), action_dim=2, embed_dim=16, history_size=2,
+        predictor_depth=1, predictor_heads=2, predictor_dim_head=8, predictor_mlp_dim=32, projector_hidden_dim=32,
+        goal_critic=_MeanCritic(), action_proposer=ActionProposer(16, 2, hidden_dim=16, depth=1),
+    ).eval()
+    px = torch.randn(2, 2, 3, 28, 28)
+    goal = torch.randn(2, 1, 3, 28, 28)
+
+    p_full = PlayWMPlanner(m, horizon=3, num_samples=400, sigma=3.0, score=score, action_set=MOVES, seed=0)
+    p_chunk = PlayWMPlanner(
+        m, horizon=3, num_samples=400, sigma=3.0, score=score, action_set=MOVES, max_batch=19, seed=0
+    )
+    plan_full = p_full.plan(px, goal, action_dim=2)
+    plan_chunk = p_chunk.plan(px, goal, action_dim=2)
+    assert plan_full.shape == (2, 3, 2)
+    assert torch.allclose(plan_full, plan_chunk, atol=1e-6)
+    expected_up = torch.tensor([-1.0, 0.0]).expand(2, 3, 2)
+    assert torch.allclose(plan_full, expected_up)
+    assert torch.equal(p_full.last["pick"], p_full.last["cost"].argmin(dim=1))
+    assert torch.isin(p_full.last["acts"].reshape(-1, 2), MOVES).all()
 
 
-def test_planner_candidate_zero_follows_the_proposer():
-    m = _model()
-    planner = PlayWMPlanner(m, torch.zeros(2), torch.ones(2), horizon=2, num_samples=8, sigma=1.0, snap=False)
-    px, goal = torch.randn(1, 2, 3, 72, 72), torch.randn(1, 1, 3, 72, 72)
+def test_playwm_planner_candidate_zero_amp_and_critic_only():
+    m = _playwm_model(with_proposer=True)
+    px, goal = torch.randn(1, 2, 3, 28, 28), torch.randn(1, 1, 3, 28, 28)
+    planner = build_planner("playwm", m, horizon=2, num_samples=8, n_steps=1, playwm_sigma=1.0, seed=0)
     planner.plan(px, goal, action_dim=2)
     with torch.no_grad():
-        phi = [m.encoder(x) for x in (px[:, 0], px[:, 1], goal[:, 0])]
-        expected = m.proposer(*phi)[0]
-    acts = planner.last["acts"][0, :, 0]  # (N, A) first actions
-    assert torch.allclose(acts[0], expected, atol=1e-6)  # Candidate 0 adds no noise.
-    assert not torch.allclose(acts[1], expected)  # The others do.
+        emb = m.encode_pixels(px)
+        g = m.encode_pixels(goal)[:, -1]
+        expected = m.action_proposer(emb[:, 0], emb[:, 1], g)[0]
+    acts = planner.last["acts"][0, :, 0]
+    assert torch.allclose(acts[0], expected, atol=1e-6)
+    assert not torch.allclose(acts[1], expected)
+
+    # bf16 autocast on CPU and standalone critic without proposer both run cleanly.
+    bf16_plan = PlayWMPlanner(m, horizon=2, num_samples=4, amp="bf16", seed=0).plan(px, goal, action_dim=2)
+    assert bf16_plan.shape == (1, 2, 2) and torch.isfinite(bf16_plan).all()
+    m_critic_only = _playwm_model(with_proposer=False)
+    only_plan = PlayWMPlanner(m_critic_only, horizon=2, num_samples=4, max_batch=2, seed=0).plan(px, goal, action_dim=2)
+    assert only_plan.shape == (1, 2, 2) and torch.isfinite(only_plan).all()
 
 
-def test_checkpoint_round_trip(tmp_path):
-    m = _model()
-    for p in m.parameters():
-        nn.init.normal_(p, std=0.1)
-    args = {"arch": "playwm", "frameskip": 1, "n_actions": 5, "enc_channels": [16, 32, 32], "enc_blocks": 2,
-            "phi_dim": 32, "wm_channels": 8, "wm_blocks": 1, "critic_channels": 8, "critic_hidden": 16,
-            "critic_pool": 4, "gamma": 0.99, "prop_hidden": 16, "prop_layers": 1}  # fmt: skip
+def test_playwm_checkpoint_and_v2_bundle_round_trip(tmp_path):
+    args = {
+        "embed_dim": 32, "history_size": 2, "rep": "cls", "head": "direct", "pred_depth": 1, "pred_heads": 2,
+        "enc_depth": 1, "enc_heads": 4, "img_size": 28, "patch_size": 7, "projector_act": "gelu",
+        "playwm": True, "playwm_hidden": 16, "playwm_depth": 2, "playwm_gamma": 0.99,
+    }  # fmt: skip
+    torch.manual_seed(0)
+    m = build_world_model(args, action_dim=2).eval()
     stats = {"mean": torch.zeros(2), "std": torch.ones(2)}
     save_world_model(tmp_path / "m.pt", m, args, stats)
-    loaded, cfg, saved = load_world_model(tmp_path / "m.pt")
-    assert isinstance(loaded, PlayWM) and cfg["img_size"] == 72 and torch.equal(saved["std"], stats["std"])
-    x = torch.randn(2, 3, 72, 72)
+    loaded, cfg, _ = load_world_model(tmp_path / "m.pt")
+    assert cfg["playwm"] and loaded.goal_critic is not None and loaded.action_proposer is not None
+
+    bundle = tmp_path / "bundle"
+    save_pretrained(m, bundle, config=args, kind="world_model")
+    loaded_v2 = from_pretrained(bundle)
+    z = torch.randn(3, 32)
     with torch.no_grad():
-        assert torch.equal(loaded.encoder(x), m.encoder(x))
-        M = m.encoder.map(x)
-        assert torch.equal(loaded.critic(M, M.flip(0)), m.critic(M, M.flip(0)))
-        assert torch.equal(loaded.action_set, MOVES)
+        assert torch.equal(loaded.goal_critic(z, z.flip(0)), m.goal_critic(z, z.flip(0)))
+        assert torch.equal(loaded_v2.goal_critic(z, z.flip(0)), m.goal_critic(z, z.flip(0)))
+        assert torch.equal(loaded_v2.action_proposer(z, z, z.flip(0)), m.action_proposer(z, z, z.flip(0)))
 
 
-def _grid9_h5(path, level="l1", episodes=6, frames=12, seed=0):
-    """Episodes of uniform random moves in a real Grid9 world, in the dataset layout."""
-    import h5py
-    import numpy as np
+def test_train_wm_playwm_resume_and_eval_plan_end_to_end(monkeypatch, tmp_path):
+    train_wm = _load_recipe("train_wm")
+    eval_plan = _load_recipe("eval_plan")
+    monkeypatch.setattr(train_wm, "HDF5TrajectoryDataset", _NormalizedDataset)
+    data = _placeholder_data(tmp_path)
+    base = [
+        *TINY_TRAIN_ARGS, "--data", data, "--frameskip", "1",
+        "--preset", "playwm", "--playwm-hidden", "16", "--playwm-depth", "1",
+        "--history-size", "2", "--val-fraction", "0.2", "--log-every", "1",
+    ]  # fmt: skip
 
-    g = torch.Generator().manual_seed(seed)
-    world = Grid9World(level, episodes, g).reset()
-    px, act = [], []
-    for _ in range(frames):
-        a = torch.randint(0, 5, (episodes,), generator=g)
-        px.append(world.render().permute(0, 2, 3, 1))
-        act.append(ACTIONS[a].float())
-        world.step(a)
-    pixels = torch.stack(px, 1).reshape(-1, 72, 72, 3).numpy()
-    with h5py.File(path, "w") as f:
-        f["pixels"] = pixels
-        f["action"] = torch.stack(act, 1).reshape(-1, 2).numpy()
-        f["ep_len"] = np.full(episodes, frames, dtype=np.int32)
-        f["ep_offset"] = np.arange(episodes, dtype=np.int64) * frames
-    return str(path)
+    def run_train(extra):
+        monkeypatch.setattr(sys, "argv", ["train_wm.py", *base, *extra])
+        train_wm.main()
 
+    full_dir, res_dir = tmp_path / "full", tmp_path / "resumed"
+    run_train(["--epochs", "2", "--save-dir", str(full_dir)])
+    run_train(["--epochs", "2", "--save-dir", str(res_dir), "--resume", str(full_dir / "epoch_01.pt")])
 
-def test_recipe_trains_resumes_and_plans_in_grid9(tmp_path, capsys):
-    train, eval_plan = _load_recipe("train_playwm"), _load_recipe("eval_plan")
-    data = _grid9_h5(tmp_path / "grid.h5")
-    run = tmp_path / "run"
-    tiny = ["--data", data, "--save-dir", str(run), "--device", "cpu", "--val-episodes", "2", "--phi-dim", "32",
-            "--enc-batch", "4", "--phi-batch", "8", "--prop-batch", "8", "--wm-batch", "4", "--wm-unroll", "3",
-            "--critic-batch", "8", "--wm-channels", "8", "--wm-blocks", "1", "--critic-channels", "8",
-            "--critic-hidden", "16", "--prop-hidden", "16", "--prop-layers", "1", "--log-every", "2",
-            "--phi-steps", "2", "--prop-steps", "2", "--wm-steps", "2", "--critic-steps", "2"]  # fmt: skip
-    # Stop after 2 of 4 encoder steps (its resume file is written every --log-every steps), then rerun to the end.
-    train.main([*tiny, "--enc-steps", "2"])
-    assert (run / "encoder.pt").exists()
-    resumed = torch.load(run / "encoder_resume.pt", weights_only=False)["step"]
-    assert resumed == 2
-    (run / "encoder.pt").unlink()
-    train.main([*tiny, "--enc-steps", "4"])
-    assert torch.load(run / "encoder_resume.pt", weights_only=False)["step"] == 4
-    model, cfg, stats = load_world_model(run / "playwm.pt")
-    assert cfg["arch"] == "playwm" and cfg["plan_defaults"]["snap"] is True
-    assert sorted(model.action_set.tolist()) == sorted(MOVES.tolist())
-    assert "critic/val_steps_k0" in cfg["validation"]
+    full_ckpt = torch.load(full_dir / "epoch_02.pt", map_location="cpu")
+    res_ckpt = torch.load(res_dir / "epoch_02.pt", map_location="cpu")
+    for key in full_ckpt["model"]:
+        assert torch.allclose(full_ckpt["model"][key], res_ckpt["model"][key], atol=1e-6), key
+    for key in full_ckpt["playwm_critic_target"]:
+        assert torch.allclose(full_ckpt["playwm_critic_target"][key], res_ckpt["playwm_critic_target"][key], atol=1e-6)
+    with pytest.raises(SystemExit, match="mismatch.*playwm_beta"):
+        run_train(["--epochs", "2", "--playwm-beta", "5.0", "--save-dir", str(tmp_path / "bad"), "--resume", str(full_dir / "epoch_01.pt")])
 
-    out = tmp_path / "plan.json"
-    eval_plan.main(["--env", "grid9-l1", "--ckpt", str(run / "playwm.pt"), "--planner", "playwm", "--num-eval", "2",
-                    "--budget", "2", "--num-samples", "4", "--n-steps", "2", "--device", "cpu",
-                    "--playwm-sigma", "0.3", "--max-batch", "4", "--out", str(out)])  # fmt: skip
-    result = json.loads(out.read_text())
-    assert result["config"]["playwm"] == {"num_samples": 8, "sigma": 0.3, "hold": 1, "score": "final", "snap": True}
-    assert math.isfinite(result["metrics"]["success_rate"])
+    # Evaluate the exact same checkpoint with both --planner playwm (with --max-batch & --amp bf16) and --planner cem.
+    out_pw = tmp_path / "plan_playwm.json"
+    eval_plan.main([
+        "--env", "toy", "--ckpt", str(full_dir / "epoch_02.pt"), "--planner", "playwm",
+        "--num-eval", "3", "--reach-steps", "2", "--num-samples", "6", "--max-batch", "2",
+        "--playwm-sigma", "0.3", "--playwm-hold", "2", "--playwm-score", "min", "--amp", "bf16",
+        "--device", "cpu", "--out", str(out_pw),
+    ])  # fmt: skip
+    res_pw = json.loads(out_pw.read_text())
+    assert res_pw["config"]["playwm"] == {"sigma": 0.3, "hold": 2, "score": "min"}
+    assert math.isfinite(res_pw["metrics"]["success_rate"])
+
+    out_cem = tmp_path / "plan_cem.json"
+    eval_plan.main([
+        "--env", "toy", "--ckpt", str(full_dir / "epoch_02.pt"), "--planner", "cem",
+        "--num-eval", "3", "--reach-steps", "2", "--num-samples", "6", "--n-steps", "2",
+        "--device", "cpu", "--out", str(out_cem),
+    ])  # fmt: skip
+    assert math.isfinite(json.loads(out_cem.read_text())["metrics"]["success_rate"])
+
+    # Invalid combinations fail with clear errors.
     with pytest.raises(SystemExit):
-        eval_plan.main(["--env", "grid9-l1", "--ckpt", str(run / "playwm.pt"), "--planner", "cem", "--num-eval", "2"])
-
-
-def test_fit_steps_scales_every_stage_by_one_factor():
-    train = _load_recipe("train_playwm")
-    a = train.parse_args(["--data", "x", "--save-dir", "y"])
-    speed = {"encoder": 10.0, "phi_value": 1.0, "proposer": 1.0, "world": 5.0, "critic": 2.0, "encode_all_s": 10.0}
-    before = {v: getattr(a, v) for v in train.STEP_KEYS.values()}
-    total = sum(speed[k] * before[v] for k, v in train.STEP_KEYS.items()) / 1000 + 10.0
-    factor = train.fit_steps(a, speed, total / 4)
-    assert 0.2 < factor < 0.25
-    for v, n in before.items():
-        assert getattr(a, v) == max(100, int(n * factor) // 100 * 100)
-    assert train.fit_steps(a, speed, 1e9) == 1.0  # Never scales up.
-
-
-def test_fitted_steps_are_kept_for_a_resumed_run(tmp_path):
-    train = _load_recipe("train_playwm")
-    data = _grid9_h5(tmp_path / "grid.h5")
-    run = tmp_path / "run"
-    tiny = ["--data", data, "--save-dir", str(run), "--device", "cpu", "--val-episodes", "2", "--phi-dim", "32",
-            "--enc-batch", "4", "--phi-batch", "8", "--prop-batch", "8", "--wm-batch", "4", "--wm-unroll", "3",
-            "--critic-batch", "8", "--wm-channels", "8", "--wm-blocks", "1", "--critic-channels", "8",
-            "--critic-hidden", "16", "--prop-hidden", "16", "--prop-layers", "1", "--log-every", "100",
-            "--enc-steps", "5000", "--phi-steps", "5000", "--prop-steps", "5000", "--wm-steps", "5000",
-            "--critic-steps", "5000"]  # fmt: skip
-    with pytest.raises(SystemExit):  # A budget nothing fits: scaled to the floor of 100, still over --max-minutes.
-        train.main([*tiny, "--fit-minutes", "1e-6", "--max-minutes", "1e-6"])
-    assert not (run / "steps.json").exists()  # A stopped run settles nothing.
-    train.main([*tiny, "--fit-minutes", "1e-6"])
-    saved = json.loads((run / "steps.json").read_text())
-    assert saved == {"enc_steps": 100, "phi_steps": 100, "prop_steps": 100, "wm_steps": 100, "critic_steps": 100}
-    _, cfg, _ = load_world_model(run / "playwm.pt")
-    assert cfg["enc_steps"] == 100 and cfg["critic_steps"] == 100
-
-
-def test_map_stats_match_the_full_size_formulas():
-    train = _load_recipe("train_playwm")
-    torch.manual_seed(0)
-    maps = torch.rand(7, 5, 3, 2, 2)  # (E, F, C, h, w)
-    mean, sd, dsd = train.map_stats(maps, n_train=6, chunk=4)  # Chunks of 4 and 2 episodes; episode 7 left out.
-    x = maps[:6].double()
-    flat = x.transpose(0, 2).reshape(3, -1)
-    assert torch.allclose(mean.flatten().double(), flat.mean(1), atol=1e-6)
-    assert torch.allclose(sd.flatten().double() - 1e-6, flat.std(1), atol=1e-6)
-    d = (x[:, 1:] - x[:, :-1]).transpose(0, 2).reshape(3, -1)
-    assert torch.allclose(dsd.flatten().double() - 1e-6, d.pow(2).mean(1).sqrt(), atol=1e-6)
-
-
-def test_encoder_stops_when_phi_collapses(tmp_path, monkeypatch):
-    train = _load_recipe("train_playwm")
-    monkeypatch.setattr(train, "COLLAPSE_AFTER", 2)
-    monkeypatch.setattr(train, "COLLAPSE_SPREAD", 1e9)  # Any spread counts as collapsed.
-    data = _grid9_h5(tmp_path / "grid.h5")
-    with pytest.raises(SystemExit, match="collapsed"):
-        train.main(["--data", data, "--save-dir", str(tmp_path / "run"), "--device", "cpu", "--val-episodes", "2",
-                    "--phi-dim", "32", "--enc-batch", "4", "--enc-steps", "4", "--log-every", "2"])  # fmt: skip
-    assert not (tmp_path / "run" / "encoder.pt").exists()
-
-
-def test_a_truncated_resume_file_restarts_the_stage(tmp_path):
-    train = _load_recipe("train_playwm")
-    good = tmp_path / "critic_resume.pt"
-    torch.save({"step": 3}, good)
-    assert train.load_resume(good, "cpu")["step"] == 3
-    good.write_bytes(good.read_bytes()[:20])  # Cut mid-write.
-    assert train.load_resume(good, "cpu") is None
-    assert not good.exists() and (tmp_path / "critic_resume.pt.corrupt").exists()
-    assert train.load_resume(tmp_path / "missing.pt", "cpu") is None
+        monkeypatch.setattr(sys, "argv", ["train_wm.py", *TINY_TRAIN_ARGS, "--data", data, "--playwm", "--rep", "patches"])
+        train_wm.main()

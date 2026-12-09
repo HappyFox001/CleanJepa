@@ -15,6 +15,7 @@ from cleanjepa.configs import (
     ObjectiveConfig,
     PredictorConfig,
     TrainConfig,
+    WorldModelConfig,
     apply_overrides,
     config_mismatches,
     from_dict,
@@ -84,7 +85,8 @@ def test_config_json_and_yaml_round_trip(tmp_path: Path):
 
 
 def test_starter_yaml_presets_load_and_build():
-    preset_paths = sorted((REPO_ROOT / "configs").glob("*.yaml"))
+    # World-model presets use WorldModelConfig and are covered by test_wm_yaml_presets.
+    preset_paths = sorted(p for p in (REPO_ROOT / "configs").glob("*.yaml") if not p.name.startswith("wm_"))
     assert len(preset_paths) >= 3
 
     for path in preset_paths:
@@ -275,3 +277,75 @@ def test_objective_registry(monkeypatch: pytest.MonkeyPatch):
 def test_configs_package_does_not_import_torch():
     mod = importlib.import_module("cleanjepa.configs.io")
     assert "torch" not in mod.__dict__
+
+
+def test_wm_config_round_trip(tmp_path: Path):
+    cfg = WorldModelConfig(epochs=3, save_dir="runs/wm")
+    cfg.encoder.embed_dim = 64
+    cfg.encoder.modules = ["plugin"]
+    cfg.objective.name = "rdmreg"
+    cfg.objective.weight = 0.5
+    cfg.data.path = "toy.h5"
+    cfg.intact.enabled = True
+    cfg.splitjepa.enabled = True
+    cfg.splitjepa.invariant = 16
+
+    raw = to_dict(cfg)
+    assert raw["objective"]["weight"] == 0.5
+    assert from_dict(WorldModelConfig, raw) == cfg
+    for ext in (".json", ".yaml"):
+        path = save_config(cfg, tmp_path / f"wm{ext}")
+        assert load_config(WorldModelConfig, path) == cfg
+
+
+def test_wm_yaml_presets():
+    paths = sorted((REPO_ROOT / "configs").glob("wm_*.yaml"))
+    assert {path.name for path in paths} == {
+        "wm_dinowm.yaml", "wm_lewm.yaml", "wm_lpwm.yaml", "wm_splitjepa.yaml", "wm_vicreg.yaml",
+    }  # fmt: skip
+    cfg = {path.name: load_config(WorldModelConfig, path) for path in paths}
+    for preset in cfg.values():
+        assert preset.data.path == ""  # The dataset is machine-specific and stays a CLI override.
+        assert preset.epochs > 0 and preset.save_dir.startswith("runs/")
+
+    lewm = cfg["wm_lewm.yaml"]
+    assert (lewm.model.rep, lewm.model.head, lewm.objective.name) == ("cls", "direct", "sigreg")
+    assert lewm.objective.weight == 0.09
+    lpwm = cfg["wm_lpwm.yaml"]
+    assert (lpwm.objective.name, lpwm.objective.weight, lpwm.objective.rdm_p, lpwm.objective.rdm_mu) == (
+        "rdmreg", 0.5, 1.0, 0.0,
+    )  # fmt: skip
+    dinowm = cfg["wm_dinowm.yaml"]
+    assert (dinowm.encoder.name, dinowm.encoder.embed_dim, dinowm.model.rep) == ("dinov2", 384, "patches")
+    assert dinowm.model.pool == 1 and dinowm.model.no_projector
+    assert (dinowm.objective.name, dinowm.objective.weight) == ("none", 0.0)
+    vicreg = cfg["wm_vicreg.yaml"]
+    assert (vicreg.objective.name, vicreg.objective.weight) == ("vicreg", 0.09)
+    assert vicreg.objective.vicreg_std_correction == 1
+    splitjepa = cfg["wm_splitjepa.yaml"]
+    assert (splitjepa.objective.name, splitjepa.objective.weight) == ("vicreg", 0.04)
+    assert splitjepa.splitjepa.enabled and splitjepa.splitjepa.invariant is None
+
+
+def test_wm_config_rejects_unknown_keys():
+    with pytest.raises(ValueError, match="model.bogus"):
+        from_dict(WorldModelConfig, {"model": {"bogus": 1}})
+    with pytest.raises(ValueError, match="bogus_root"):
+        from_dict(WorldModelConfig, {"bogus_root": 1})
+
+
+def test_set_values_is_typed_and_does_not_mutate(tmp_path: Path):
+    from cleanjepa.configs import load_config_mapping, set_values
+
+    cfg = WorldModelConfig()
+    updated = set_values(cfg, {"model.no_projector": True, "objective.weight": 0.25})
+    assert updated.model.no_projector and updated.objective.weight == 0.25
+    assert not cfg.model.no_projector and cfg.objective.weight is None
+
+    empty = tmp_path / "empty.yaml"
+    empty.write_text("", encoding="utf-8")
+    assert load_config_mapping(empty) == {}
+    invalid = tmp_path / "list.yaml"
+    invalid.write_text("- 1\n- 2\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="root must be a mapping"):
+        load_config_mapping(invalid)

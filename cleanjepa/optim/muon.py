@@ -17,6 +17,7 @@ import torch
 from torch import nn
 
 from cleanjepa.configs.schema import OptimConfig
+from cleanjepa.optim.lars import LARS, split_lars_params
 
 _NS_COEFFS: tuple[float, float, float] = (3.4445, -4.7750, 2.0315)
 _DEFAULT_EXCLUDE_NAMES: tuple[str, ...] = (
@@ -422,7 +423,7 @@ def build_optimizer(
     aux_lr: float | None = None,
     eps: float = 1e-8,
 ) -> torch.optim.Optimizer:
-    """Build an optimizer (`"adamw"` or `"muon"`) from an `OptimConfig` or mapping.
+    """Build an optimizer (`"adamw"`, `"muon"`, or `"lars"`) from an `OptimConfig` or mapping.
 
     Args:
         model: Single `nn.Module`, sequence of `nn.Module`s (e.g. `[encoder, predictor]`), or
@@ -431,7 +432,8 @@ def build_optimizer(
             `weight_decay`, and optional `betas` / Muon kwargs.
         device: Optional device hint used to enable CUDA fused AdamW when `optimizer="adamw"`.
             Inferred from the first trainable parameter when omitted.
-        momentum: Muon momentum factor (overridden by `cfg["momentum"]` if present).
+        momentum: Muon momentum factor (overridden by `cfg["momentum"]` if present). LARS uses
+            `cfg["momentum"]` when present and 0.9 otherwise.
         nesterov: Use Nesterov momentum in Muon (overridden by `cfg["nesterov"]` if present).
         ns_steps: Newton-Schulz iteration count (overridden by `cfg["ns_steps"]` if present).
         adjust_lr: Muon update RMS/aspect scaling mode (`"match_rms"`, `"spectral"`, `"none"`).
@@ -439,8 +441,11 @@ def build_optimizer(
             auxiliary groups record `lr_scale = aux_lr / lr` so `apply_lr_wd` keeps the ratio.
         eps: AdamW numerical epsilon.
 
+    LARS reads `cfg["eta"]` (trust coefficient, default 1e-3) and excludes 1D parameters from
+    weight decay and trust-ratio adaptation.
+
     Returns:
-        Configured `torch.optim.AdamW` or `Muon` optimizer whose parameter groups expose
+        Configured `torch.optim.AdamW`, `Muon`, or `LARS` optimizer whose parameter groups expose
         `"decay"` and `"lr_scale"` metadata.
     """
     raw = _extract_optim_dict(cfg)
@@ -547,7 +552,34 @@ def build_optimizer(
             adjust_lr=muon_adjust_lr,
         )
 
-    raise ValueError(f"Unknown optimizer {name!r}; expected 'adamw' or 'muon'.")
+    if name == "lars":
+        adapted, excluded = split_lars_params(_collect_trainable_params(model))
+        if not (adapted or excluded):
+            raise ValueError("build_optimizer received no trainable parameters.")
+        lars_groups: list[dict[str, Any]] = []
+        if adapted:
+            lars_groups.append(
+                {"params": adapted, "decay": True, "lars_adaptation": True, "lr_scale": 1.0}
+            )
+        if excluded:
+            lars_groups.append(
+                {
+                    "params": excluded,
+                    "decay": False,
+                    "lars_adaptation": False,
+                    "weight_decay": 0.0,
+                    "lr_scale": 1.0,
+                }
+            )
+        return LARS(
+            lars_groups,
+            lr=lr,
+            momentum=float(raw.get("momentum", 0.9)),
+            weight_decay=weight_decay,
+            eta=float(raw.get("eta", 1e-3)),
+        )
+
+    raise ValueError(f"Unknown optimizer {name!r}; expected 'adamw', 'muon', or 'lars'.")
 
 
 def apply_lr_wd(

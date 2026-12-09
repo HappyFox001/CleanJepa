@@ -32,6 +32,7 @@ from cleanjepa.configs import (
     PredictorConfig,
     SystemConfig,
     TrainConfig,
+    WorldModelConfig,
     apply_overrides,
     config_mismatches,
     from_dict,
@@ -80,17 +81,25 @@ from cleanjepa.distributed import all_gather_with_grad, cleanup_distributed, ini
 from cleanjepa.evaluation import (
     effective_rank,
     latent_diagnostics,
+    latent_geometry,
+    noise_invariance,
+    rollout_drift,
     rollout_mse,
 )
 
 # Hub & pretrained weights
 from cleanjepa.hub import (
     HUB_FORMAT,
+    PRETRAINED_MODELS,
     convert_official_ijepa_state_dict,
+    convert_official_vjepa2_ac_state_dict,
     convert_official_vjepa_state_dict,
     from_pretrained,
+    list_pretrained_models,
     load_official_ijepa_encoder,
+    load_official_vjepa2_ac_predictor,
     load_official_vjepa_encoder,
+    push_to_hub,
     save_pretrained,
 )
 
@@ -108,13 +117,14 @@ from cleanjepa.masking import (
 from cleanjepa.models import (
     ACPredictor,
     ActionEmbedder,
+    ActionProposer,
     ARPredictor,
     FrozenDINOv2Encoder,
+    GoalValueCritic,
     IntentActionActor,
     JEPAWorldModel,
     LeWAM,
     MLPProjector,
-    PlayWM,
     SplitProjector,
     TokenPredictor,
     VideoViTEncoder,
@@ -162,11 +172,15 @@ from cleanjepa.planners import (
 # Probes
 from cleanjepa.probes import (
     AttentiveProbe,
+    DenseLinearProbe,
     attentive_probe_evaluate,
+    eval_dense_probe,
     extract_features,
+    extract_patch_grids,
     extract_token_features,
     knn_evaluate,
     linear_probe_evaluate,
+    train_dense_probe,
 )
 
 # Provenance
@@ -200,6 +214,9 @@ from cleanjepa.systems import (
     HAS_TRITON,
     apply_activation_checkpointing,
     apply_fsdp2,
+    fused_apply_rope,
+    fused_apply_rope_qk,
+    fused_rdmreg_loss,
     fused_sigreg_epps_pulley,
 )
 
@@ -209,7 +226,7 @@ from cleanjepa.utils import eval_mode
 # Worlds
 from cleanjepa.worlds import Grid9World
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 __all__ = [
     # Acceleration
@@ -235,6 +252,7 @@ __all__ = [
     "PredictorConfig",
     "SystemConfig",
     "TrainConfig",
+    "WorldModelConfig",
     "apply_overrides",
     "config_mismatches",
     "from_dict",
@@ -273,14 +291,22 @@ __all__ = [
     # Evaluation
     "effective_rank",
     "latent_diagnostics",
+    "latent_geometry",
+    "noise_invariance",
+    "rollout_drift",
     "rollout_mse",
     # Hub & pretrained weights
     "HUB_FORMAT",
+    "PRETRAINED_MODELS",
     "convert_official_ijepa_state_dict",
+    "convert_official_vjepa2_ac_state_dict",
     "convert_official_vjepa_state_dict",
     "from_pretrained",
+    "list_pretrained_models",
     "load_official_ijepa_encoder",
+    "load_official_vjepa2_ac_predictor",
     "load_official_vjepa_encoder",
+    "push_to_hub",
     "save_pretrained",
     # Masking
     "MultiBlock2DMasker",
@@ -292,15 +318,16 @@ __all__ = [
     # Models
     "ACPredictor",
     "ActionEmbedder",
+    "ActionProposer",
     "ARPredictor",
     "CrossModalPredictor",
     "FrozenDINOv2Encoder",
+    "GoalValueCritic",
     "IntentActionActor",
     "JEPAWorldModel",
     "LeWAM",
     "MLPProjector",
     "MultimodalJEPA",
-    "PlayWM",
     "SplitProjector",
     "TextTransformerEncoder",
     "TokenPredictor",
@@ -335,11 +362,15 @@ __all__ = [
     "build_planner",
     # Probes
     "AttentiveProbe",
+    "DenseLinearProbe",
     "attentive_probe_evaluate",
+    "eval_dense_probe",
     "extract_features",
+    "extract_patch_grids",
     "extract_token_features",
     "knn_evaluate",
     "linear_probe_evaluate",
+    "train_dense_probe",
     # Provenance
     "file_fingerprint",
     "run_metadata",
@@ -366,6 +397,9 @@ __all__ = [
     "HAS_TRITON",
     "apply_activation_checkpointing",
     "apply_fsdp2",
+    "fused_apply_rope",
+    "fused_apply_rope_qk",
+    "fused_rdmreg_loss",
     "fused_sigreg_epps_pulley",
     # Utilities
     "eval_mode",

@@ -10,6 +10,7 @@ Supports composing any combination of:
   - Disentangling  : optional DSReg rotation head trained alongside the encoder (--dsreg);
                      SplitJEPA's invariant and variant heads on matched pairs (--splitjepa)
   - Policy head    : optional INTACT intent-to-action actor (--intact), planned with eval_plan.py --planner direct
+  - Critic/proposer: optional PlayWM steps-to-goal critic & AWR proposer (--playwm), planned with eval_plan.py --planner playwm
   - Experiment infra: AMP (--amp bf16|fp16), --compile, collapse diagnostics, JSONL / W&B logging, --resume,
                      --keep-last N (prune older epoch checkpoints)
   - Multi-GPU: launch with torchrun; --batch-size is the global batch, split evenly across ranks
@@ -20,8 +21,17 @@ Multi-GPU example (4 GPUs, global batch 128):
 Presets name paper settings and compose left to right; explicit flags override them:
   python recipes/train_wm.py --data CleanJepa/toy-square/toy.h5 --preset toy,lpwm --epochs 30 --save-dir runs/toy_lpwm
 
+`--config` loads a typed `WorldModelConfig` YAML (`configs/wm_*.yaml`). Dotted overrides apply to
+that config, and explicit legacy flags still win, wherever they appear. Precedence: legacy flag >
+dotted override > `--config` > `--preset` > parser default. For example:
+  python recipes/train_wm.py --config configs/wm_lewm.yaml --data /path/to/pusht_c1.h5 \
+      --encoder.embed_dim 384 --system.amp bf16 --no-dsreg.enabled
+
+Each epoch writes the usual `cleanjepa.wm/v1` checkpoint and, next to it, a `cleanjepa/v2` bundle in
+`<save-dir>/pretrained/` that `cleanjepa.from_pretrained` and `push_to_hub` read.
+
 --data is a local HDF5 file or <owner>/<repo>/<file> of a Hugging Face dataset, downloaded on first use
-(`cleanjepa.data.resolve_data`).
+(`cleanjepa.data.resolve_data`). It may also be set as `data.path` in the config.
 
 Examples:
   # Quick run on the toy square world (a 26 MB download)
@@ -54,12 +64,72 @@ Examples:
   python recipes/train_wm.py --data CleanJepa/toy-square/toy.h5 --preset toy,intact --save-dir runs/toy_intact
   python recipes/eval_plan.py --env toy --ckpt runs/toy_intact/epoch_10.pt --planner direct
 
+  # PlayWM: LeWM plus the GCIVL steps-to-goal critic and AWR action proposer
+  python recipes/train_wm.py --data CleanJepa/toy-square/toy.h5 --preset toy,playwm --save-dir runs/toy_playwm
+  python recipes/eval_plan.py --env toy --ckpt runs/toy_playwm/epoch_10.pt --planner playwm
+
 Memory: `--batch-size` and `--img-size` set the training activation footprint, and patch
 representations cost more than CLS. The parser defaults (224 px, batch 128) target a large card.
 When training runs out of memory, lower `--batch-size`, or `--img-size` (for example 112 at patch
 size 14), and use `--amp bf16`, which also lowers activation memory. For example:
   python recipes/train_wm.py --preset lewm --data CleanJepa/grid9-l1-maze/grid_l1.h5 --frameskip 1 \
       --batch-size 32 --amp bf16 --save-dir runs/grid9_l1
+
+Differences from the official code. The presets compose CleanJepa's world-model recipe; the
+official projects mostly train image/video encoders, so some settings have no one-to-one
+counterpart. The main remaining differences are:
+
+LeWM (`lucas-maes/le-wm` at 8edfeb3, `config/train/lewm.yaml`, `jepa.py`, `train.py`):
+  - Data: the official loader reads stable-worldmodel Pusht windows with `frameskip: 5`,
+    `history_size: 3`, and the `proprio`/`state` columns, and splits 90/10 over windows. CleanJepa
+    reads HDF5 `pixels`/`action` only, keeps the same frameskip/history defaults, and holds out 10%
+    of episodes (`--val-fraction 0.1`) instead of windows.
+  - Defaults: the official run is 100 epochs, bf16, batch 128. CleanJepa's parser defaults are 10
+    epochs and `--amp none`; the `lewm` preset sets only the model choices. The shared settings
+    match: AdamW 5e-5 with 1e-3 weight decay, gradient clip 1, and SIGReg weight 0.09 with 17 knots
+    and 1024 projections.
+  - Schedule: the official config uses stable-pretraining's
+    `LinearWarmupCosineAnnealingLR`; CleanJepa warms up for 5% of the steps and cosine-decays
+    (`warmup_cosine(total_steps, total_steps // 20)`).
+  - Checkpointing: the official code uses Lightning object dumps every epoch. CleanJepa writes
+    `epoch_*.pt` files with the resolved args, provenance, validation metrics, and exact resume.
+  - Projector/predictor: the LeWM preset matches the official MLP widths, BatchNorm, predictor
+    depth/heads/dim-head, MLP width, and dropout. CleanJepa additionally exposes residual heads and
+    token predictors, which the `lewm` preset does not use.
+
+DINO-WM (`gaoyuezhou/dino_wm` at 0a9492f, `conf/train.yaml`, `conf/predictor/vit.yaml`,
+`models/visual_world_model.py`):
+  - The official model is a frozen DINOv2 ViT-S/14 patch encoder, a causal ViT predictor (depth 6,
+    heads 16, MLP 2048, dropout 0.1, mean pooling), proprio/action encoders, and a VQVAE decoder
+    trained with reconstruction and latent losses. CleanJepa's `dino-wm` preset freezes the same
+    DINOv2 patch tokens but predicts them with `TokenPredictor` (AdaLN action conditioning, no
+    causal token stream), and has no proprio encoder, action-repeat, decoder, or reconstruction loss.
+  - The official run uses batch 32, predictor/action learning rate 5e-4, decoder learning rate
+    3e-4, and 100 epochs. CleanJepa uses one AdamW (default 5e-5) for the predictor and action
+    encoder, batch 128, and 10 epochs.
+  - `conf/train.yaml` uses `frameskip: 5`, `num_hist: 3`, `num_pred: 1`. CleanJepa matches
+    frameskip and history, but always predicts `history_size` steps per window, so it has no
+    separate `num_pred`.
+
+LpWM (`YilunKuang/rectified-lp-jepa` at 5ae61ab,
+`scripts/pretrain/imagenet-100/rectified_lpjepa_imagenet.yaml`,
+`solo/losses/rectified_lpjepa.py`):
+  - The official recipe is image pretraining: ResNet-50, two 224 crops with RRC/color/blur/
+    solarization/flip, LARS at 0.165, batch 128, 1000 epochs, a 2048-wide projector with 8192
+    projections, invariance weight 25 and RDM weight 125, with p=1, mu=0, and sigma_GN.
+  - CleanJepa's `lpwm` preset is an action-conditioned world model: CLS ViT, direct head, RDMReg
+    with p=1 and mu=0 at weight 0.5, AdamW 5e-5, batch 128, 10 epochs, and HDF5 trajectories. It
+    has no multi-view augmentation, invariance term, or official image-pretraining optimizer.
+
+VICReg (official image recipe, `scripts/pretrain/imagenet-100/vicreg.yaml` and
+`solo/losses/vicreg.py`):
+  - The official run uses ResNet18, LARS at 0.3, batch 128, 400 epochs, two-view augmentations, and
+    VICReg's variance/covariance weights 25/1. CleanJepa's `vicreg` preset applies the same VICReg
+    variance/covariance form (std 25, cov 1, unbiased std) as a world-model regularizer at weight
+    0.09, with AdamW 5e-5, batch 128, and 10 epochs. Its prediction loss and HDF5 trajectory data
+    have no official VICReg counterpart.
+
+The `toy` preset is CleanJepa-only; it has no official counterpart.
 
 SADL (`--sadl-weight`, arXiv:2611.21596) adds `sadl_weight * bridge` to the LeWM loss, where the
 bridge compares the CLS encoder features with the projected embeddings (`cleanjepa.SADL`).
@@ -111,12 +181,23 @@ window as in LeWM instead of every adjacent transition, the world model is Clean
 direct head MLP has BatchNorm where the official pred_proj has none, and its action encoder is
 Linear-SiLU-Linear where the official one adds a 4x-wide hidden layer), and the LR schedule is
 train_wm.py's warmup-cosine (official: constant 5e-4).
+
+PlayWM (`--playwm`, github.com/halcdev/playwm) attaches a twin-MLP steps-to-goal critic
+(`GoalValueCritic`, trained with GCIVL expectile TD against an EMA target) and an advantage-weighted
+regression action proposer (`ActionProposer`) to any CLS `JEPAWorldModel` on detached embeddings, so
+world-model gradients are unchanged. Both heads are saved inside the standard `JEPAWorldModel`
+checkpoint (`goal_critic`, `action_proposer`) and planned with `eval_plan.py --planner playwm`.
+Differences from the standalone PlayWM repository are listed in `cleanjepa/models/playwm.py`.
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
+import sys
 import time
+from collections.abc import Mapping, Sequence
+from operator import attrgetter
 from pathlib import Path
 
 import torch
@@ -128,7 +209,9 @@ from torch.utils.data import DataLoader, Dataset, DistributedSampler, RandomSamp
 
 from cleanjepa import (
     SADL,
+    ActionProposer,
     DSReg,
+    GoalValueCritic,
     IntentActionActor,
     JEPAWorldModel,
     RDMReg,
@@ -151,6 +234,14 @@ from cleanjepa import (
     run_metadata,
 )
 from cleanjepa.checkpoint import check_format, save_world_model
+from cleanjepa.configs import (
+    WorldModelConfig,
+    apply_overrides,
+    from_dict,
+    load_config_mapping,
+    set_values,
+    to_dict,
+)
 from cleanjepa.data import (
     HDF5PairDataset,
     HDF5TrajectoryDataset,
@@ -158,9 +249,10 @@ from cleanjepa.data import (
     resolve_data,
     split_episodes,
 )
-from cleanjepa.models import intent_action_loss
+from cleanjepa.models import intent_action_loss, playwm_heads_loss
 from cleanjepa.training import (
     append_jsonl,
+    export_pretrained_bundle,
     prepare_save_dir,
     prune_epoch_checkpoints,
     resolve_amp,
@@ -173,7 +265,7 @@ from cleanjepa.training import (
 # may move; its action statistics and number of steps per epoch are compared instead.
 RESUME_FREE_ARGS = {
     "data", "num_workers", "compile", "save_dir", "resume", "log_every", "wandb", "wandb_project", "run_name",
-    "deterministic", "val_batches", "preset", "keep_last",
+    "deterministic", "val_batches", "preset", "config", "keep_last",
 }  # fmt: skip
 # Values that checkpoints saved before these flags existed were trained with.
 LEGACY_ARGS = {
@@ -183,7 +275,8 @@ LEGACY_ARGS = {
     "intact_depth": 3, "dsreg": False, "dsreg_lr": 1e-2, "dsreg_k": 32, "dsreg_ridge": 1e-3, "dsreg_anchors": 256,
     "dsreg_obs_size": 16, "dsreg_momentum": 0.99, "dsreg_refit": 512, "dsreg_refit_steps": 1000, "dsreg_refit_restarts": 4,
     "splitjepa": False, "split_invariant": 0, "split_inv_weight": 1.0, "split_pair_key": "pos", "split_pair_axis": 0,
-    "split_pair_bins": 0,
+    "split_pair_bins": 0, "playwm": False, "playwm_gamma": 0.99, "playwm_tau": 0.5, "playwm_ema": 0.005,
+    "playwm_beta": 10.0, "playwm_hidden": 512, "playwm_depth": 3, "playwm_lr": 3e-4,
 }  # fmt: skip
 # Settings that only matter for one regularizer.
 REG_ARGS = {
@@ -199,6 +292,7 @@ PRESETS: dict[str, dict[str, object]] = {
     "lpwm": {"rep": "cls", "head": "direct", "reg": "rdmreg", "rdm_p": 1.0, "rdm_mu": 0.0},
     "vicreg": {"rep": "cls", "head": "direct", "reg": "vicreg"},
     "intact": {"rep": "cls", "head": "direct", "reg": "sigreg", "intact": True},
+    "playwm": {"rep": "cls", "head": "direct", "reg": "sigreg", "playwm": True},
     # SplitJEPA's official representation loss uses VICReg with variance 1.0 and covariance 0.04.
     "splitjepa": {"rep": "cls", "head": "direct", "reg": "vicreg", "reg_weight": 0.04, "splitjepa": True},
     # DINO-WM predicts raw frozen DINOv2 patch features, which cannot collapse: no projector or regularizer.
@@ -213,6 +307,104 @@ PRESETS: dict[str, dict[str, object]] = {
 }  # fmt: skip
 
 
+# Choice fields are validated after parsing too: YAML and dotted overrides produce defaults, which
+# argparse does not check against `choices`, and an unknown regularizer would silently disable it.
+WM_CHOICES: dict[str, tuple[object, ...]] = {
+    "rep": ("cls", "patches"),
+    "head": ("direct", "residual"),
+    "projector_act": ("gelu", "silu"),
+    "reg": ("sigreg", "rdmreg", "vicreg", "none"),
+    "sigreg_token_mode": ("framemean", "per_position"),
+    "sigreg_quadrature": ("trapezoid", "hermite"),
+    "vicreg_std_correction": (0, 1),
+    "amp": ("none", "bf16", "fp16"),
+    "compile": ("none", "default", "reduce-overhead"),
+    "intact_mode": ("goal_displacement", "waypoint"),
+}
+
+# Dotted `WorldModelConfig` paths for the legacy flat flags. The flat names stay because
+# `cleanjepa.wm/v1` checkpoints, every eval recipe, and the documented commands read them.
+WM_LEGACY_FIELDS: dict[str, str] = {
+    "encoder.name": "encoder",
+    "encoder.img_size": "img_size",
+    "encoder.patch_size": "patch_size",
+    "encoder.embed_dim": "embed_dim",
+    "encoder.depth": "enc_depth",
+    "encoder.heads": "enc_heads",
+    "encoder.dinov2_model": "dinov2_model",
+    "encoder.modules": "encoder_module",
+    "predictor.depth": "pred_depth",
+    "predictor.heads": "pred_heads",
+    "predictor.factorized": "factorized",
+    "model.rep": "rep",
+    "model.pool": "pool",
+    "model.head": "head",
+    "model.projector_act": "projector_act",
+    "model.no_projector": "no_projector",
+    "objective.name": "reg",
+    "objective.weight": "reg_weight",
+    "objective.sigreg_token_mode": "sigreg_token_mode",
+    "objective.sigreg_quadrature": "sigreg_quadrature",
+    "objective.rdm_p": "rdm_p",
+    "objective.rdm_mu": "rdm_mu",
+    "objective.vicreg_std_correction": "vicreg_std_correction",
+    "optim.lr": "lr",
+    "optim.weight_decay": "weight_decay",
+    "optim.grad_clip": "grad_clip",
+    "data.path": "data",
+    "data.batch_size": "batch_size",
+    "data.num_workers": "num_workers",
+    "data.frameskip": "frameskip",
+    "data.history_size": "history_size",
+    "data.val_fraction": "val_fraction",
+    "data.val_split_seed": "val_split_seed",
+    "data.val_batches": "val_batches",
+    "system.amp": "amp",
+    "system.compile": "compile",
+    "system.seed": "seed",
+    "system.deterministic": "deterministic",
+    "intact.enabled": "intact",
+    "intact.local_weight": "intact_local_weight",
+    "intact.goal_weight": "intact_goal_weight",
+    "intact.mode": "intact_mode",
+    "intact.hidden": "intact_hidden",
+    "intact.depth": "intact_depth",
+    "dsreg.enabled": "dsreg",
+    "dsreg.lr": "dsreg_lr",
+    "dsreg.k": "dsreg_k",
+    "dsreg.ridge": "dsreg_ridge",
+    "dsreg.anchors": "dsreg_anchors",
+    "dsreg.obs_size": "dsreg_obs_size",
+    "dsreg.momentum": "dsreg_momentum",
+    "dsreg.refit": "dsreg_refit",
+    "dsreg.refit_steps": "dsreg_refit_steps",
+    "dsreg.refit_restarts": "dsreg_refit_restarts",
+    "splitjepa.enabled": "splitjepa",
+    "splitjepa.invariant": "split_invariant",
+    "splitjepa.inv_weight": "split_inv_weight",
+    "splitjepa.pair_key": "split_pair_key",
+    "splitjepa.pair_axis": "split_pair_axis",
+    "splitjepa.pair_bins": "split_pair_bins",
+    "playwm.enabled": "playwm",
+    "playwm.gamma": "playwm_gamma",
+    "playwm.tau": "playwm_tau",
+    "playwm.ema": "playwm_ema",
+    "playwm.beta": "playwm_beta",
+    "playwm.hidden": "playwm_hidden",
+    "playwm.depth": "playwm_depth",
+    "playwm.lr": "playwm_lr",
+    "sadl_weight": "sadl_weight",
+    "epochs": "epochs",
+    "save_dir": "save_dir",
+    "resume": "resume",
+    "log_every": "log_every",
+    "keep_last": "keep_last",
+    "wandb": "wandb",
+    "wandb_project": "wandb_project",
+    "run_name": "run_name",
+}
+
+
 def resolve_presets(names: str) -> dict[str, object]:
     """Merge the comma-separated presets in `names`, later presets overriding earlier ones."""
     merged: dict[str, object] = {}
@@ -223,11 +415,122 @@ def resolve_presets(names: str) -> dict[str, object]:
     return merged
 
 
-def parse_args() -> argparse.Namespace:
+def legacy_args(cfg: WorldModelConfig) -> dict[str, object]:
+    """Flat train_wm flag dict of a typed config (the command line and v1 checkpoint shape)."""
+    return {flag: copy.deepcopy(attrgetter(path)(cfg)) for path, flag in WM_LEGACY_FIELDS.items()}
+
+
+def apply_legacy_args(cfg: WorldModelConfig, flat: Mapping[str, object]) -> WorldModelConfig:
+    """Set the legacy flat flags present in `flat` on a copy of `cfg`, rejecting unknown names."""
+    unknown = sorted(set(flat) - set(WM_LEGACY_FIELDS.values()))
+    if unknown:
+        raise ValueError(
+            f"Unknown world-model setting(s): {', '.join(unknown)}. "
+            f"Valid settings: {', '.join(sorted(WM_LEGACY_FIELDS.values()))}."
+        )
+    values = {path: flat[flag] for path, flag in WM_LEGACY_FIELDS.items() if flag in flat}
+    return set_values(cfg, values)
+
+
+def _merge_mapping(base: Mapping[str, object], override: Mapping[str, object]) -> dict[str, object]:
+    """Deep-merge a YAML mapping over a config dict, keeping unmentioned keys from `base`."""
+    merged = dict(base)
+    for key, value in override.items():
+        current = merged.get(key)
+        if isinstance(current, Mapping) and isinstance(value, Mapping):
+            merged[key] = _merge_mapping(current, value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def _split_config_args(tokens: Sequence[str]) -> tuple[str | None, str | None, list[str], list[str]]:
+    """Separate `--config`, `--preset`, and dotted overrides from the legacy flags.
+
+    Dotted overrides are `--objective.name rdmreg`, `--objective.name=rdmreg`, `--set
+    objective.name=rdmreg`, or `--no-dsreg.enabled`; they go to the typed config, while every
+    non-dotted flag stays for argparse so existing commands keep working.
+    """
+    config_path = preset = None
+    overrides: list[str] = []
+    rest: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--config" or tok.startswith("--config="):
+            if tok == "--config":
+                if i + 1 >= len(tokens):
+                    raise ValueError("--config requires a file path")
+                config_path = tokens[i + 1]
+                rest.extend(tokens[i : i + 2])
+                i += 2
+            else:
+                config_path = tok.split("=", 1)[1]
+                rest.append(tok)
+                i += 1
+            continue
+        if tok == "--preset" or tok.startswith("--preset="):
+            if tok == "--preset":
+                if i + 1 < len(tokens):
+                    preset = tokens[i + 1]
+                rest.extend(tokens[i : i + 2])
+                i += 2
+            else:
+                preset = tok.split("=", 1)[1]
+                rest.append(tok)
+                i += 1
+            continue
+        if tok == "--set" or tok.startswith("--set="):
+            if tok == "--set":
+                if i + 1 >= len(tokens):
+                    raise ValueError("--set requires a key=value argument")
+                overrides.append(tokens[i + 1])
+                i += 2
+            else:
+                overrides.append(tok.split("=", 1)[1])
+                i += 1
+            continue
+        if tok.startswith("--no-") and "." in tok[5:]:
+            overrides.append(f"{tok[5:].replace('-', '_')}=false")
+            i += 1
+            continue
+        if tok.startswith("--") and "." in tok[2:].split("=", 1)[0]:
+            body = tok[2:]
+            if "=" in body:
+                key, value = body.split("=", 1)
+                overrides.append(f"{key.replace('-', '_')}={value}")
+                i += 1
+            elif i + 1 >= len(tokens) or tokens[i + 1].startswith("--"):
+                overrides.append(f"{body.replace('-', '_')}=true")
+                i += 1
+            else:
+                overrides.append(f"{body.replace('-', '_')}={tokens[i + 1]}")
+                i += 2
+            continue
+        rest.append(tok)
+        i += 1
+    return config_path, preset, overrides, rest
+
+
+def _typed_config(config_path: str | None, preset: str | None, overrides: Sequence[str]) -> WorldModelConfig:
+    """Build the typed config: defaults, then presets, then YAML, then dotted overrides."""
+    flat = legacy_args(WorldModelConfig())
+    if preset:
+        flat.update(resolve_presets(preset))
+    cfg = apply_legacy_args(WorldModelConfig(), flat)
+    if config_path:
+        cfg = from_dict(WorldModelConfig, _merge_mapping(to_dict(cfg), load_config_mapping(config_path)))
+    return apply_overrides(cfg, overrides) if overrides else cfg
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    tokens = list(sys.argv[1:] if argv is None else argv)
     p = argparse.ArgumentParser(description="Train a composable JEPA World Model.")
+    p.add_argument("--config", type=str, default=None,
+                   help="YAML/JSON WorldModelConfig preset; dotted flags override it and --preset.")  # fmt: skip
     p.add_argument("--preset", type=str, default=None, help=f"Comma-separated flag presets: {', '.join(PRESETS)}.")
     # Data
-    p.add_argument("--data", type=str, required=True,
+    p.add_argument("--data", type=str,
                    help="HDF5 trajectory file: a local path or <owner>/<repo>/<file> of a Hugging Face dataset.")
     p.add_argument("--img-size", type=int, default=224)
     p.add_argument("--patch-size", type=int, default=14)
@@ -247,11 +550,11 @@ def parse_args() -> argparse.Namespace:
         help="Import MODULE before building the model, for an encoder it registers with register_encoder (repeatable).",
     )  # fmt: skip
     p.add_argument("--dinov2-model", type=str, default="dinov2_vits14")
-    p.add_argument("--rep", choices=["cls", "patches"], default="cls")
+    p.add_argument("--rep", choices=WM_CHOICES["rep"], default="cls")
     p.add_argument("--pool", type=int, default=2, help="Spatial avg-pool factor when --rep patches.")
-    p.add_argument("--head", choices=["direct", "residual"], default="direct")
+    p.add_argument("--head", choices=WM_CHOICES["head"], default="direct")
     p.add_argument("--embed-dim", type=int, default=192)
-    p.add_argument("--projector-act", choices=["gelu", "silu"], default="gelu", help="Projector MLP activation (LeWM: gelu).")
+    p.add_argument("--projector-act", choices=WM_CHOICES["projector_act"], default="gelu", help="Projector MLP activation (LeWM: gelu).")
     p.add_argument("--no-projector", action="store_true", help="Predict raw encoder features (needs --embed-dim to match the encoder).")
     p.add_argument("--enc-depth", type=int, default=12)
     p.add_argument("--enc-heads", type=int, default=3)
@@ -259,20 +562,20 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--pred-heads", type=int, default=16)
     p.add_argument("--factorized", action="store_true", help="Use factorized space-time attention in TokenPredictor.")
     # Regularizers
-    p.add_argument("--reg", choices=["sigreg", "rdmreg", "vicreg", "none"], default="sigreg")
+    p.add_argument("--reg", choices=WM_CHOICES["reg"], default="sigreg")
     p.add_argument("--reg-weight", type=float, default=None, help=f"Default per regularizer: {DEFAULT_REG_WEIGHT}.")
-    p.add_argument("--sigreg-token-mode", choices=["framemean", "per_position"], default="framemean")
-    p.add_argument("--sigreg-quadrature", choices=["trapezoid", "hermite"], default="trapezoid")
+    p.add_argument("--sigreg-token-mode", choices=WM_CHOICES["sigreg_token_mode"], default="framemean")
+    p.add_argument("--sigreg-quadrature", choices=WM_CHOICES["sigreg_quadrature"], default="trapezoid")
     p.add_argument("--rdm-p", type=float, default=1.0, help="RDMReg target shape: 1 = rectified Laplace (LpWM), 2 = Gaussian.")
     p.add_argument("--rdm-mu", type=float, default=0.0, help="RDMReg target mean before rectification.")
-    p.add_argument("--vicreg-std-correction", type=int, choices=[0, 1], default=1, help="VICReg std: 1 = unbiased (official), 0 = biased.")
+    p.add_argument("--vicreg-std-correction", type=int, choices=WM_CHOICES["vicreg_std_correction"], default=1, help="VICReg std: 1 = unbiased (official), 0 = biased.")
     p.add_argument("--sadl-weight", type=float, default=0.0,
                    help="Weight of the SADL bridge on the encoder features (0 = off; official 0.01). Needs --reg sigreg, --rep cls, and a projector.")
     # INTACT actor
     p.add_argument("--intact", action="store_true", help="Train INTACT's intent-to-action actor with the world model.")
     p.add_argument("--intact-local-weight", type=float, default=0.1, help="Weight of the local (observed) intent NLL.")
     p.add_argument("--intact-goal-weight", type=float, default=0.05, help="Weight of the goal intent NLL.")
-    p.add_argument("--intact-mode", choices=["goal_displacement", "waypoint"], default="goal_displacement")
+    p.add_argument("--intact-mode", choices=WM_CHOICES["intact_mode"], default="goal_displacement")
     p.add_argument("--intact-hidden", type=int, default=1024, help="Actor MLP width.")
     p.add_argument("--intact-depth", type=int, default=3, help="Actor hidden layers.")
     # DSReg rotation head
@@ -294,14 +597,23 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--split-pair-key", type=str, default="pos", help="Per-frame label in the data file that pairs share.")
     p.add_argument("--split-pair-axis", type=int, default=0, help="Label column the pairs share (toy: 0 = column x, 1 = row y).")
     p.add_argument("--split-pair-bins", type=int, default=0, help="Label bins over [0, 1] (0 = the toy file's size/square attributes, or integer labels by value).")
+    # PlayWM critic and proposer heads
+    p.add_argument("--playwm", action="store_true", help="Train PlayWM's GCIVL steps-to-goal critic and AWR proposer on detached latents.")
+    p.add_argument("--playwm-gamma", type=float, default=0.99, help="GCIVL discount factor in (0, 1).")
+    p.add_argument("--playwm-tau", type=float, default=0.5, help="GCIVL expectile parameter in (0, 1).")
+    p.add_argument("--playwm-ema", type=float, default=0.005, help="EMA target update rate for the critic in (0, 1].")
+    p.add_argument("--playwm-beta", type=float, default=10.0, help="AWR inverse temperature for the action proposer.")
+    p.add_argument("--playwm-hidden", type=int, default=512, help="Critic and proposer MLP width.")
+    p.add_argument("--playwm-depth", type=int, default=3, help="Critic and proposer MLP hidden layers.")
+    p.add_argument("--playwm-lr", type=float, default=3e-4, help="Adam learning rate for the critic and proposer heads.")
     # Optimization & runtime
     p.add_argument("--epochs", type=int, default=10)
     p.add_argument("--batch-size", type=int, default=128)
     p.add_argument("--lr", type=float, default=5e-5)
     p.add_argument("--weight-decay", type=float, default=1e-3)
     p.add_argument("--grad-clip", type=float, default=1.0)
-    p.add_argument("--amp", choices=["none", "bf16", "fp16"], default="none", help="Mixed-precision mode.")
-    p.add_argument("--compile", choices=["none", "default", "reduce-overhead"], default="none", help="Optional torch.compile mode.")
+    p.add_argument("--amp", choices=WM_CHOICES["amp"], default="none", help="Mixed-precision mode.")
+    p.add_argument("--compile", choices=WM_CHOICES["compile"], default="none", help="Optional torch.compile mode.")
     p.add_argument("--seed", type=int, default=3072)
     p.add_argument("--deterministic", action="store_true", help="Bit-reproducible GPU runs where possible (slower).")
     p.add_argument("--num-workers", type=int, default=4)
@@ -318,14 +630,21 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--wandb", action="store_true", help="Log metrics to Weights & Biases (requires `wandb`).")
     p.add_argument("--wandb-project", type=str, default="cleanjepa")
     p.add_argument("--run-name", type=str, default=None)
-    args = p.parse_args()
-    if args.preset:
-        # Presets replace the parser defaults, so a flag given explicitly still wins on the re-parse.
-        try:
-            p.set_defaults(**resolve_presets(args.preset))
-        except ValueError as e:
-            p.error(str(e))
-        args = p.parse_args()
+    try:
+        config_path, preset, overrides, tokens = _split_config_args(tokens)
+        # Presets and the YAML config replace the parser defaults, so a flag given explicitly still
+        # wins when argparse parses the remaining legacy flags.
+        cfg = _typed_config(config_path, preset, overrides)
+    except (ValueError, OSError) as exc:
+        p.error(str(exc))
+    p.set_defaults(**legacy_args(cfg))
+    args = p.parse_args(tokens)
+    if not args.data:
+        p.error("--data is required: pass an HDF5 trajectory file or set data.path in --config.")
+    for name, choices in WM_CHOICES.items():
+        value = getattr(args, name)
+        if value not in choices:
+            p.error(f"--{name.replace('_', '-')} must be one of {list(choices)}, got {value!r}.")
 
     # Resolve defaults here so that checkpoints record the values that were actually used.
     if args.reg_weight is None:
@@ -357,6 +676,13 @@ def parse_args() -> argparse.Namespace:
             p.error("--split-inv-weight and --split-pair-bins must be non-negative.")
     else:
         args.split_invariant = 0
+    if args.playwm:
+        if args.rep != "cls":
+            p.error("--playwm needs --rep cls: the critic and proposer act on one latent per frame.")
+        if not (0.0 < args.playwm_gamma < 1.0) or not (0.0 < args.playwm_tau < 1.0) or not (0.0 < args.playwm_ema <= 1.0):
+            p.error("--playwm-gamma and --playwm-tau must be in (0, 1), and --playwm-ema in (0, 1].")
+        if args.playwm_beta <= 0.0 or args.playwm_lr <= 0.0 or min(args.playwm_hidden, args.playwm_depth) < 1:
+            p.error("--playwm-beta and --playwm-lr must be > 0, and --playwm-hidden / --playwm-depth >= 1.")
     return args
 
 
@@ -632,6 +958,16 @@ def main() -> None:
             if args.dsreg
             else None
         ),
+        goal_critic=(
+            GoalValueCritic(args.embed_dim, hidden_dim=args.playwm_hidden, depth=args.playwm_depth, gamma=args.playwm_gamma)
+            if args.playwm
+            else None
+        ),
+        action_proposer=(
+            ActionProposer(args.embed_dim, action_dim, hidden_dim=args.playwm_hidden, depth=args.playwm_depth)
+            if args.playwm
+            else None
+        ),
         split_invariant=args.split_invariant,
     ).to(device)
 
@@ -647,12 +983,22 @@ def main() -> None:
             print("[CleanJepa] WARNING: --reg none with trainable targets is expected to collapse (ablation only).")
     sadl_fn = SADL(reg_fn) if args.sadl_weight > 0 else None
 
-    # The DSReg head has its own optimizer: it learns from detached embeddings, and AdamW's weight
-    # decay would pull its rotation generator back toward the start.
-    trainable_params = [p for n, p in model.named_parameters() if p.requires_grad and not n.startswith("dsreg_head.")]
+    # Detached auxiliary heads (DSReg, PlayWM) have their own Adam optimizers so world-model weight
+    # decay and gradients stay untouched.
+    _aux_prefixes = ("dsreg_head.", "goal_critic.", "action_proposer.")
+    trainable_params = [p for n, p in model.named_parameters() if p.requires_grad and not n.startswith(_aux_prefixes)]
     optimizer = make_adamw(trainable_params, lr=args.lr, weight_decay=args.weight_decay, device=device)
     dsreg_head = model.dsreg_head
     dsreg_optimizer = torch.optim.Adam(dsreg_head.parameters(), lr=args.dsreg_lr) if dsreg_head is not None else None
+    playwm_params = (
+        [*model.goal_critic.parameters(), *model.action_proposer.parameters()]
+        if model.goal_critic is not None and model.action_proposer is not None
+        else []
+    )
+    playwm_optimizer = torch.optim.Adam(playwm_params, lr=args.playwm_lr) if playwm_params else None
+    playwm_critic_target = copy.deepcopy(model.goal_critic).eval() if model.goal_critic is not None else None
+    if playwm_critic_target is not None:
+        playwm_critic_target.requires_grad_(False)
     total_steps = args.epochs * len(loader)
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, warmup_cosine(total_steps, max(1, total_steps // 20)))
     scaler = (
@@ -685,6 +1031,9 @@ def main() -> None:
             scaler.load_state_dict(ckpt["scaler"])
         if dsreg_optimizer is not None:
             dsreg_optimizer.load_state_dict(ckpt["dsreg_optimizer"])
+        if playwm_optimizer is not None:
+            playwm_optimizer.load_state_dict(ckpt["playwm_optimizer"])
+            playwm_critic_target.load_state_dict(ckpt["playwm_critic_target"])
         start_epoch = int(ckpt.get("epoch", 0)) + 1
         global_step = int(ckpt.get("global_step", (start_epoch - 1) * len(loader)))
         if main_rank:
@@ -702,13 +1051,16 @@ def main() -> None:
         else None
     )
     step_module: nn.Module = WorldModelStep(model, args.history_size, intact_cfg)
-    if world_size > 1 and dsreg_head is not None:
-        # The head never takes part in the forward pass, so DDP must not wait for its gradients;
-        # every rank updates it from the same gathered batch, with gradients averaged by hand.
-        DistributedDataParallel._set_params_and_buffers_to_ignore_for_model(
-            step_module, [f"model.dsreg_head.{n}" for n, _ in dsreg_head.named_parameters()]
-            + [f"model.dsreg_head.{n}" for n, _ in dsreg_head.named_buffers()],
-        )  # fmt: skip
+    if world_size > 1:
+        ignored: list[str] = []
+        for attr in ("dsreg_head", "goal_critic", "action_proposer"):
+            sub = getattr(model, attr, None)
+            if sub is not None:
+                ignored += [f"model.{attr}.{n}" for n, _ in sub.named_parameters()]
+                ignored += [f"model.{attr}.{n}" for n, _ in sub.named_buffers()]
+        if ignored:
+            # Auxiliary heads learn from detached gathered batches outside DDP's forward().
+            DistributedDataParallel._set_params_and_buffers_to_ignore_for_model(step_module, ignored)
     if world_size > 1:
         if device.type == "cuda":
             # Projector BatchNorm statistics over the global batch, as in single-GPU training.
@@ -819,6 +1171,26 @@ def main() -> None:
                 torch.nn.utils.clip_grad_norm_(dsreg_head.parameters(), 10.0)
                 dsreg_optimizer.step()
                 reg_stats = {**reg_stats, **dsreg_stats}
+            if playwm_optimizer is not None:
+                # One GCIVL + AWR step on the detached gathered windows; seed per step so resume is exact.
+                pw_gen = torch.Generator().manual_seed(args.seed * 1_000_003 + global_step + 1)
+                pw_loss, pw_stats = playwm_heads_loss(
+                    model.goal_critic, playwm_critic_target, model.action_proposer,
+                    all_gather_with_grad(emb.detach()), all_gather_with_grad(actions[:, :-1].detach()),
+                    tau=args.playwm_tau, beta=args.playwm_beta, generator=pw_gen,
+                )  # fmt: skip
+                playwm_optimizer.zero_grad(set_to_none=True)
+                pw_loss.backward()
+                if world_size > 1:
+                    for p in playwm_params:
+                        if p.grad is not None:
+                            dist.all_reduce(p.grad)
+                            p.grad /= world_size
+                playwm_optimizer.step()
+                with torch.no_grad():
+                    for p_o, p_t in zip(model.goal_critic.parameters(), playwm_critic_target.parameters(), strict=True):
+                        p_t.lerp_(p_o, args.playwm_ema)
+                reg_stats = {**reg_stats, **pw_stats}
             lr_used = scheduler.get_last_lr()[0]  # Read before scheduler.step() moves to the next step's LR.
             scheduler.step()
             global_step += 1
@@ -903,10 +1275,25 @@ def main() -> None:
                 extra["scaler"] = scaler.state_dict()
             if dsreg_optimizer is not None:
                 extra["dsreg_optimizer"] = dsreg_optimizer.state_dict()
+            if playwm_optimizer is not None:
+                extra["playwm_optimizer"] = playwm_optimizer.state_dict()
+                extra["playwm_critic_target"] = playwm_critic_target.state_dict()
             # Writes the cleanjepa.wm/v1 payload atomically, so a crash cannot truncate a resume point.
             save_world_model(
                 out / f"epoch_{epoch:02d}.pt", model, vars(args), action_stats, optimizer=optimizer, epoch=epoch,
                 global_step=global_step, provenance=provenance, data_fingerprint=data_fingerprint, extra=extra,
+            )  # fmt: skip
+            # The same weights in the Hub format, so from_pretrained() and push_to_hub() work without
+            # the optimizer state. The flat args are what build_world_model() reads.
+            export_pretrained_bundle(
+                model, out, vars(args), kind="world_model", rank=rank, subdir="pretrained",
+                metadata={
+                    "epoch": epoch,
+                    "global_step": global_step,
+                    "checkpoint_format": "cleanjepa.wm/v1",
+                    # Planners undo action normalization with these (A_raw,) statistics.
+                    "action_stats": action_stats,
+                },
             )  # fmt: skip
             prune_epoch_checkpoints(out, args.keep_last)
         if world_size > 1:
