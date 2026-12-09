@@ -10,7 +10,14 @@ import pytest
 import torch
 from helpers import _load_recipe
 
-from cleanjepa import VideoViTEncoder, from_pretrained
+from cleanjepa import (
+    MultimodalJEPA,
+    SIGReg,
+    TextTransformerEncoder,
+    VideoViTEncoder,
+    ViTEncoder,
+    from_pretrained,
+)
 from cleanjepa.configs import TrainConfig, load_config
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -92,6 +99,66 @@ def _tiny_vljepa_args(
     return args
 
 
+def test_cross_modal_alignment_loss_known_answers() -> None:
+    mod = _load_recipe("pretrain_multimodal")
+    eye = torch.eye(4)
+
+    # Four orthogonal pairs: every diagonal logit is 1/temperature and every off-diagonal is 0.
+    expected = -math.log(math.e / (math.e + 3))
+    loss = mod.cross_modal_alignment_loss(eye, eye, temperature=1.0)
+    assert loss.item() == pytest.approx(expected)
+    # A one-step row permutation puts every true pair against a zero logit and one wrong pair
+    # against e; the symmetric loss is log(e + 3).
+    rolled = eye[[1, 2, 3, 0]]
+    assert mod.cross_modal_alignment_loss(eye, rolled, 1.0).item() == pytest.approx(
+        math.log(math.e + 3)
+    )
+    assert mod.cross_modal_alignment_loss(eye, eye, 1.0) == loss
+    with pytest.raises(ValueError, match="same batch size"):
+        mod.cross_modal_alignment_loss(eye, eye[:3], 1.0)
+    with pytest.raises(ValueError, match="temperature"):
+        mod.cross_modal_alignment_loss(eye, eye, 0.0)
+
+
+def test_multimodal_forward_loss_alignment_term_and_gradients() -> None:
+    mod = _load_recipe("pretrain_multimodal")
+    torch.manual_seed(0)
+    model = MultimodalJEPA(
+        ViTEncoder(img_size=16, patch_size=8, embed_dim=16, depth=1, heads=4),
+        TextTransformerEncoder(vocab_size=64, max_seq_len=8, embed_dim=16, depth=1, heads=4),
+        latent_dim=16,
+        pred_dim=16,
+        pred_depth=1,
+        pred_heads=4,
+        projector_hidden=32,
+    )
+    pixels = torch.randn(4, 3, 16, 16)
+    input_ids = torch.randint(1, 64, (4, 8))
+    attention_mask = torch.ones_like(input_ids)
+    common = {
+        "pixels": pixels,
+        "input_ids": input_ids,
+        "attention_mask": attention_mask,
+        "model_run": model,
+        "ema": None,
+        "objective": SIGReg(num_proj=8),
+        "bidirectional": True,
+        "device": torch.device("cpu"),
+        "amp_dtype": torch.bfloat16,
+        "use_amp": False,
+        "reg_weight": 0.09,
+    }
+    loss0, _, _, _, _, _, stats0 = mod.multimodal_forward_loss(align_weight=0.0, **common)
+    assert "align_loss" not in stats0
+    model.zero_grad(set_to_none=True)
+    loss1, _, _, _, _, _, stats1 = mod.multimodal_forward_loss(align_weight=0.5, **common)
+    assert "align_loss" in stats1 and float(stats1["align_loss"]) > 0
+    assert loss1.item() > loss0.item()
+    loss1.backward()
+    for encoder in (model.vision_encoder, model.text_encoder):
+        assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in encoder.parameters())
+
+
 def test_retrieval_r1_known_answers() -> None:
     mod = _load_recipe("pretrain_multimodal")
 
@@ -127,6 +194,8 @@ def test_vljepa_preset_loads_and_validates() -> None:
     assert cfg.predictor.extra["text_vocab_size"] == 8192
     assert cfg.predictor.extra["bidirectional"] is True
     assert cfg.encoder.extra["grad_checkpointing"] is False
+    assert cfg.objective.extra["align_weight"] == 0.0
+    assert cfg.objective.extra["align_temp"] == 0.07
 
     bad_obj = TrainConfig()
     bad_obj.objective.name = "dsreg"
@@ -160,6 +229,7 @@ def test_pretrain_multimodal_sigreg_muon_wsd_and_keep_last(tmp_path: Path) -> No
     train_rows = [r for r in rows if "loss" in r]
     val_rows = [r for r in rows if "val_loss" in r]
     assert len(train_rows) >= 2 and len(val_rows) == 2
+    assert "align_loss" not in train_rows[0]
     for row in train_rows:
         assert math.isfinite(float(row["loss"]))
         assert math.isfinite(float(row["pred_loss"]))
@@ -183,6 +253,7 @@ def test_pretrain_multimodal_ema_adamw_end_to_end(tmp_path: Path) -> None:
             **{
                 "objective.name": "ema",
                 "objective.ema_start": "0.99",
+                "objective.extra.align_weight": "0.1",
                 "optim.optimizer": "adamw",
                 "optim.schedule": "cosine",
             },
@@ -204,6 +275,7 @@ def test_pretrain_multimodal_ema_adamw_end_to_end(tmp_path: Path) -> None:
         )
     rows = [r for r in _read_jsonl(save_dir / "metrics.jsonl") if "loss" in r]
     assert rows and all(0.99 <= float(r["momentum"]) <= 1.0 for r in rows)
+    assert all(math.isfinite(float(r["align_loss"])) for r in rows)
 
 
 def test_pretrain_multimodal_activation_checkpointing_parity(tmp_path: Path) -> None:
@@ -384,6 +456,8 @@ def test_vljepa_video_preset_loads_and_validates() -> None:
     assert cfg.encoder.name == "video_vit"
     assert (cfg.encoder.num_frames, cfg.encoder.tubelet_size) == (16, 2)
     assert cfg.data.source == "video_jsonl"
+    assert cfg.objective.extra["align_weight"] == 0.10
+    assert cfg.objective.extra["align_temp"] == 0.07
 
     image_model = load_config(TrainConfig, REPO_ROOT / "configs" / "vljepa_base.yaml")
     image_model.data.source = "synthetic_video"
@@ -403,6 +477,7 @@ def test_pretrain_multimodal_video_end_to_end_and_export(tmp_path: Path) -> None
 
     ckpt = torch.load(save_dir / "epoch_02.pt", map_location="cpu")
     assert ckpt["config"]["encoder"]["name"] == "video_vit"
+    assert ckpt["config"]["objective"]["extra"]["align_weight"] == 0.10
     assert ckpt["tokenizer"]["type"] == "simple_hash"
     rows = _read_jsonl(save_dir / "metrics.jsonl")
     train_rows = [row for row in rows if "loss" in row]
@@ -410,6 +485,7 @@ def test_pretrain_multimodal_video_end_to_end_and_export(tmp_path: Path) -> None
     assert len(train_rows) >= 2 and len(val_rows) == 2
     for row in train_rows:
         assert math.isfinite(float(row["loss"]))
+        assert math.isfinite(float(row["align_loss"]))
         assert 0.0 <= float(row["i2t_r1"]) <= 100.0
         assert 0.0 <= float(row["t2i_r1"]) <= 100.0
     for row in val_rows:
@@ -492,3 +568,47 @@ def test_pretrain_and_retrieve_from_a_video_jsonl_manifest(tmp_path: Path) -> No
     assert result["data"]["video"] is True and result["data"]["num_frames"] == 4
     assert math.isfinite(result["metrics"]["i2t_r1"])
     assert math.isfinite(result["metrics"]["t2i_medr"])
+
+
+def test_pretrain_multimodal_rejects_bad_alignment_config() -> None:
+    mod = _load_recipe("pretrain_multimodal")
+    base = REPO_ROOT / "configs" / "vljepa_base.yaml"
+
+    negative = load_config(TrainConfig, base)
+    negative.objective.extra["align_weight"] = -0.1
+    with pytest.raises(ValueError, match="align_weight"):
+        mod.resolve_config(negative)
+
+    zero_temp = load_config(TrainConfig, base)
+    zero_temp.objective.extra["align_temp"] = 0.0
+    with pytest.raises(ValueError, match="align_temp"):
+        mod.resolve_config(zero_temp)
+
+
+def test_pretrain_multimodal_resume_treats_old_alignment_defaults_as_off(
+    tmp_path: Path,
+) -> None:
+    mod = _load_recipe("pretrain_multimodal")
+    old_dir = tmp_path / "old"
+    mod.main(_tiny_vljepa_args(old_dir, epochs=2))
+    old_ckpt = old_dir / "epoch_01.pt"
+    payload = torch.load(old_ckpt, map_location="cpu")
+    del payload["config"]["objective"]["extra"]["align_weight"]
+    del payload["config"]["objective"]["extra"]["align_temp"]
+    torch.save(payload, old_ckpt)
+
+    # A checkpoint from before the option existed trained with alignment off: resume is allowed.
+    new_dir = tmp_path / "new"
+    mod.main(_tiny_vljepa_args(new_dir, epochs=2, resume=str(old_ckpt)))
+    assert (new_dir / "epoch_02.pt").exists()
+
+    # Changing alignment on resume is still a real experiment change and is refused.
+    with pytest.raises(SystemExit, match="align_weight"):
+        mod.main(
+            _tiny_vljepa_args(
+                tmp_path / "changed",
+                epochs=2,
+                resume=str(old_ckpt),
+                **{"objective.extra.align_weight": "0.1"},
+            )
+        )

@@ -49,6 +49,10 @@ objective:
   extra:
     wsd_decay_frac: 0.2
     wsd_decay_type: cosine
+    # Direct global alignment from X-JEPA (AACL-IJCNLP 2026, DOI 10.18653/2026.aacl-long.232,
+    # Eq. 7-8): symmetric InfoNCE on pooled video/text latents. 0 disables it.
+    align_weight: 0.10
+    align_temp: 0.07
 
 optim:
   optimizer: muon
