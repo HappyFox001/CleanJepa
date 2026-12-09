@@ -50,9 +50,6 @@ dev = [
     "pytest>=8.0",
     "ruff>=0.4",
 ]
-# Legacy extra names kept as empty aliases now that pyyaml and safetensors are core dependencies.
-configs = []
-export = []
 
 [tool.setuptools.packages.find]
 include = ["cleanjepa*"]

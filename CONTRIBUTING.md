@@ -15,30 +15,38 @@ in `pyproject.toml`.
 
 ## Guidelines
 
-1. **Two-layer dependency policy**: The modeling core (`models/`, `masking/`, `optim/`,
-   `regularizers/`, `planners/`, `probes.py`, `retrieval.py`) must remain strictly pure PyTorch
-   (`torch` only — no `einops`, no third-party ML frameworks). Lightweight universal infrastructure
-   (`safetensors`, `huggingface_hub`, `pyyaml`, `numpy`) ships in core package dependencies; heavy
-   or modality-specific dependencies belong in `pyproject.toml` optional extras and must be
-   imported lazily.
-2. **Minimal effective change & prompt pruning**: Make the minimal effective change for every task;
-   do not add speculative abstractions or duplicate helpers. When a unified module or recipe
-   supersedes an older script or code path, prune the redundant code and update tests and CI
-   promptly.
-3. **Keep recipes readable**: Files in `recipes/` should remain flat, explicit PyTorch scripts
+1. **Don't hand-roll solved libraries (two-layer dependency policy)**: Only write custom code
+   where CleanJepa adds genuine JEPA, world-model, or systems value. Keep the modeling math
+   (`models/`, `masking/`, `optim/`, `regularizers/`, `planners/`, `probes.py`, `retrieval.py`)
+   readable, explicit PyTorch without black-box frameworks (no `Lightning`, `Hydra`, or `Trainer`
+   wrappers). For solved non-core utilities (YAML/config I/O, safetensors/Hub, image/video codecs
+   and transforms, tokenizers, logging), **use mature standard/ecosystem libraries** (`pyyaml`,
+   `safetensors`, `huggingface_hub`, `numpy`, `pillow`, `torchvision`, `av`, `transformers`,
+   `datasets`, etc.) rather than hand-writing custom reimplementations; put heavy or
+   modality-specific packages in `pyproject.toml` optional extras behind lazy imports.
+2. **Minimal effective change, zero redundancy & prompt pruning**: Keep PRs lean and focused.
+   Do not add speculative abstractions, dead fallback stubs, or copy-pasted helpers across recipes
+   (reuse shared plain functions in `cleanjepa/training.py` and `cleanjepa/hub/`). While evolving
+   toward `v1.0`, prefer one clean code path over legacy compatibility bridges or dual-CLI shims,
+   keep modules concise (split before files grow past ~800 lines), and prune superseded scripts or
+   code paths in the same PR.
+3. **Localized, composable methods only**: New methods should plug directly into CleanJepa's
+   existing encoders, predictors, world models, or planners rather than introducing a standalone
+   parallel stack with its own encoder, checkpoint format, and multi-stage trainer.
+4. **Keep recipes readable**: Files in `recipes/` should remain flat, explicit PyTorch scripts
    without hidden Trainer abstractions, using typed dataclass configs + YAML presets (`configs/`)
    for new recipes.
-4. **Add tests**: Every new module or recipe should come with a fast CPU test in `tests/`, in the
+5. **Add tests**: Every new module or recipe should come with a fast CPU test in `tests/`, in the
    file for its area (`test_models.py`, `test_masking.py`, `test_optim.py`, `test_regularizers.py`,
    `test_eval_probe.py`, ...). Shared helpers live in `tests/helpers.py`. Prefer known-answer tests
    (closed forms, exact dynamics, hand-computed values) over shape checks.
-5. **Lint & test before opening a PR**:
+6. **Lint & test before opening a PR**:
    ```bash
    ruff check .
    pytest -v
    git diff --check
    ```
-6. **Commit messages**: Follow [Conventional Commits](https://www.conventionalcommits.org/)
+7. **Commit messages**: Follow [Conventional Commits](https://www.conventionalcommits.org/)
    (`feat(reg): add ...`, `fix(models): ...`, `docs: ...`), imperative subject ≤ 72 chars.
 
 ## Adding a method

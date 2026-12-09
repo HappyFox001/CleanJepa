@@ -43,7 +43,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import inspect
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -53,8 +52,6 @@ from torch import nn
 from torch.utils.data import DataLoader, Dataset
 
 from cleanjepa import (
-    VideoViTEncoder,
-    ViTEncoder,
     build_encoder,
     import_encoder_modules,
     latent_diagnostics,
@@ -72,6 +69,7 @@ from cleanjepa.probes import (
     train_dense_probe,
 )
 from cleanjepa.results import make_result, write_result
+from cleanjepa.training import json_safe, strip_compile_prefix
 
 
 class SyntheticClusterDataset(Dataset):
@@ -243,71 +241,6 @@ class SyntheticDenseDataset(Dataset):
         return image, self.masks[index]
 
 
-def _strip_compile_prefix(state: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    """Strip `torch.compile` `_orig_mod.` prefixes from state dict keys."""
-    return {
-        k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v for k, v in state.items()
-    }
-
-
-def _json_safe(value: Any) -> Any:
-    """Recursively convert Path/Tensor/tuple values into JSON-serializable Python types."""
-    if isinstance(value, Path):
-        return str(value)
-    if isinstance(value, torch.Tensor):
-        return value.detach().cpu().tolist()
-    if isinstance(value, Mapping):
-        return {str(k): _json_safe(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(v) for v in value]
-    return value
-
-
-def _build_encoder_from_cfg(cfg: Mapping[str, object]) -> nn.Module:
-    """Build a `ViTEncoder`, `VideoViTEncoder`, or registered encoder from a config mapping."""
-    enc_name = str(cfg.get("encoder", cfg.get("name", "vit")))
-    if enc_name == "video_vit":
-        kwargs: dict[str, Any] = {
-            "num_frames": int(cfg["num_frames"]),
-            "img_size": int(cfg["img_size"]),
-            "patch_size": int(cfg["patch_size"]),
-            "tubelet_size": int(cfg.get("tubelet_size", 2)),
-            "in_chans": int(cfg.get("in_chans", 3)),
-            "embed_dim": int(cfg["embed_dim"]),
-            "depth": int(cfg["enc_depth"] if "enc_depth" in cfg else cfg["depth"]),
-            "heads": int(cfg["enc_heads"] if "enc_heads" in cfg else cfg["heads"]),
-            "mlp_ratio": float(cfg.get("mlp_ratio", 4.0)),
-            "dropout": float(cfg.get("dropout", 0.0)),
-        }
-        sig_params = inspect.signature(VideoViTEncoder.__init__).parameters
-        for opt_key in ("pos_embed_type", "norm_eps", "uniform_power"):
-            if opt_key in cfg and opt_key in sig_params:
-                kwargs[opt_key] = cfg[opt_key]
-        return VideoViTEncoder(**kwargs)
-
-    if enc_name != "vit":
-        return build_encoder(cfg)
-
-    kwargs = {
-        "img_size": int(cfg["img_size"]),
-        "patch_size": int(cfg["patch_size"]),
-        "in_chans": int(cfg.get("in_chans", 3)),
-        "embed_dim": int(cfg["embed_dim"]),
-        "depth": int(cfg["enc_depth"] if "enc_depth" in cfg else cfg["depth"]),
-        "heads": int(cfg["enc_heads"] if "enc_heads" in cfg else cfg["heads"]),
-        "mlp_ratio": float(cfg.get("mlp_ratio", 4.0)),
-        "dropout": float(cfg.get("dropout", 0.0)),
-    }
-    if "use_cls_token" in cfg:
-        kwargs["use_cls_token"] = bool(cfg["use_cls_token"])
-    # Forward optional official I-JEPA architecture flags if supported by this ViTEncoder version.
-    sig_params = inspect.signature(ViTEncoder.__init__).parameters
-    for opt_key in ("pos_embed_type", "norm_eps"):
-        if opt_key in cfg and opt_key in sig_params:
-            kwargs[opt_key] = cfg[opt_key]
-    return ViTEncoder(**kwargs)
-
-
 def _extract_encoder_module(model: nn.Module, which: str = "auto") -> nn.Module:
     """Unwrap a world model or JEPA container (`nn.ModuleDict`) to its visual encoder."""
     if isinstance(model, nn.ModuleDict):
@@ -433,13 +366,13 @@ def load_encoder_checkpoint(
         extra = enc_cfg.pop("extra", None)
         if isinstance(extra, Mapping):
             enc_cfg = {**extra, **enc_cfg}
-        state = _strip_compile_prefix(_select_encoder_state(payload, which))
+        state = strip_compile_prefix(_select_encoder_state(payload, which))
         if fmt == "cleanjepa.pretrain_video/v1" or "tubelet_embed.weight" in state:
             enc_cfg.setdefault("encoder", "video_vit")
         enc_name = str(enc_cfg.get("encoder", enc_cfg.get("name", "vit")))
         if "cls_token" not in state and enc_name == "vit":
             enc_cfg.setdefault("use_cls_token", False)
-        encoder = _build_encoder_from_cfg(enc_cfg).to(device)
+        encoder = build_encoder(enc_cfg).to(device)
         encoder.load_state_dict(state)
         encoder.eval()
         return encoder, enc_cfg
@@ -447,13 +380,13 @@ def load_encoder_checkpoint(
     # 2. train_ijepa.py / train_vjepa.py checkpoints: {"encoder": ..., "target": ..., "args": {...}}
     if "encoder" in payload and "args" in payload:
         args_cfg = dict(payload["args"])
-        state = _strip_compile_prefix(_select_encoder_state(payload, which))
+        state = strip_compile_prefix(_select_encoder_state(payload, which))
         if "tubelet_embed.weight" in state or "tubelet_size" in args_cfg:
             args_cfg.setdefault("encoder", "video_vit")
         else:
             args_cfg.setdefault("encoder", "vit")
             args_cfg.setdefault("use_cls_token", "cls_token" in state)
-        encoder = _build_encoder_from_cfg(args_cfg).to(device)
+        encoder = build_encoder(args_cfg).to(device)
         encoder.load_state_dict(state)
         encoder.eval()
         return encoder, args_cfg
@@ -499,7 +432,7 @@ def make_random_baseline_encoder(
         torch.manual_seed(seed)
         if enc_cfg and any(k in enc_cfg for k in ("embed_dim", "encoder", "name")):
             try:
-                rand_enc = _build_encoder_from_cfg(enc_cfg).to(device)
+                rand_enc = build_encoder(enc_cfg).to(device)
                 rand_enc.eval()
                 return rand_enc
             except (KeyError, ValueError, TypeError):
@@ -1025,7 +958,7 @@ def main(argv: list[str] | None = None) -> dict[str, object]:
             "depth": args.depth,
             "heads": args.heads,
         }
-        encoder = _build_encoder_from_cfg(enc_cfg).to(device).eval()
+        encoder = build_encoder(enc_cfg).to(device).eval()
     elif args.synthetic:
         enc_cfg = {
             "encoder": "vit",
@@ -1036,7 +969,7 @@ def main(argv: list[str] | None = None) -> dict[str, object]:
             "heads": args.heads,
             "use_cls_token": True,
         }
-        encoder = _build_encoder_from_cfg(enc_cfg).to(device).eval()
+        encoder = build_encoder(enc_cfg).to(device).eval()
     else:
         raise SystemExit("--ckpt is required unless --synthetic or --synthetic-video is passed.")
 
@@ -1096,7 +1029,7 @@ def main(argv: list[str] | None = None) -> dict[str, object]:
         "dense_batch_size": args.dense_batch_size,
         "dense_ignore_index": args.dense_ignore_index,
         "seed": args.seed,
-        "encoder": _json_safe(enc_cfg),
+        "encoder": json_safe(enc_cfg),
     }
     data_meta["num_classes"] = num_classes
     result = make_result(

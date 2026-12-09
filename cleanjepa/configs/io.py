@@ -23,8 +23,8 @@ def _import_yaml() -> Any:
         import yaml
     except ImportError as exc:
         raise ImportError(
-            "Loading or saving YAML configs requires PyYAML. Install it with `pip install pyyaml` "
-            "or `pip install 'cleanjepa[configs]'`, or use a .json config file."
+            "Loading or saving YAML configs requires PyYAML (`pip install pyyaml`), "
+            "or use a .json config file."
         ) from exc
     return yaml
 

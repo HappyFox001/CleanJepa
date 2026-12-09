@@ -295,20 +295,10 @@ def export_world_model_safetensors(src: str | Path, dst: str | Path) -> None:
     - ``config.json``: format, training args, resolved sizes, action statistics, provenance and
       the tensor names, so a non-PyTorch loader can rebuild the model without torch.
 
-    ``safetensors`` is an optional dependency; install ``cleanjepa[export]`` or ``pip install
-    safetensors``.
-
     Raises:
         ValueError: `src` is not a known checkpoint format.
-        ImportError: `safetensors` is not installed.
     """
-    try:
-        from safetensors.torch import save_file
-    except ImportError as error:  # pragma: no cover - exercised by the optional-deps path
-        raise ImportError(
-            "export_world_model_safetensors needs the optional 'safetensors' package; "
-            "install cleanjepa[export] or pip install safetensors"
-        ) from error
+    from safetensors.torch import save_file
 
     out = _inference_payload(src)
     state = {key: value.detach().contiguous() for key, value in out["model"].items()}

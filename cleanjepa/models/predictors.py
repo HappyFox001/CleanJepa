@@ -27,6 +27,21 @@ PREDICTORS: dict[str, PredictorBuilder] = {}
 
 def _as_predictor_mapping(cfg: Mapping[str, object] | PredictorConfig) -> Mapping[str, object]:
     if isinstance(cfg, Mapping):
+        extra = cfg.get("extra")
+        if isinstance(extra, Mapping):
+            merged: dict[str, Any] = dict(extra)
+            merged.update({k: v for k, v in cfg.items() if k != "extra"})
+            if str(merged.get("predictor", merged.get("name", "masked"))) == "masked":
+                if "grid_size" in extra:
+                    merged["grid_size"] = extra["grid_size"]
+                elif (
+                    merged.get("grid_size") == PredictorConfig.grid_size
+                    and "num_tokens" in merged
+                    and PredictorConfig.grid_size * PredictorConfig.grid_size
+                    != int(merged["num_tokens"])
+                ):
+                    merged["grid_size"] = None
+            return merged
         return cfg
     if dataclasses.is_dataclass(cfg) and not isinstance(cfg, type):
         raw: dict[str, Any] = {f.name: getattr(cfg, f.name) for f in dataclasses.fields(cfg)}

@@ -43,6 +43,11 @@ ENCODERS: dict[str, EncoderBuilder] = {}
 
 def _as_encoder_mapping(cfg: Mapping[str, object] | EncoderConfig) -> Mapping[str, object]:
     if isinstance(cfg, Mapping):
+        extra = cfg.get("extra")
+        if isinstance(extra, Mapping):
+            merged = dict(extra)
+            merged.update({k: v for k, v in cfg.items() if k != "extra"})
+            return merged
         return cfg
     if dataclasses.is_dataclass(cfg) and not isinstance(cfg, type):
         raw: dict[str, Any] = {f.name: getattr(cfg, f.name) for f in dataclasses.fields(cfg)}

@@ -12,7 +12,6 @@ constructors and loaders so core CleanJepa stays torch-only.
 
 from __future__ import annotations
 
-import dataclasses
 import hashlib
 import json
 import re
@@ -25,6 +24,7 @@ from torch.utils.data import Dataset, IterableDataset
 
 from cleanjepa.configs.schema import DataConfig
 from cleanjepa.data.vision import (
+    _as_data_mapping,
     _import_pil,
     _pil_to_chw_uint8,
     _tensor_to_chw_uint8,
@@ -653,23 +653,6 @@ class SyntheticMultimodalDataset(Dataset):
             self._attention_mask[index],
             int(self._labels[index].item()),
         )
-
-
-def _as_data_mapping(
-    cfg: DataConfig | Mapping[str, object],
-    overrides: Mapping[str, object],
-) -> dict[str, Any]:
-    if isinstance(cfg, Mapping):
-        mapped: dict[str, Any] = dict(cfg)
-    elif dataclasses.is_dataclass(cfg) and not isinstance(cfg, type):
-        mapped = {f.name: getattr(cfg, f.name) for f in dataclasses.fields(cfg)}
-        extra = mapped.pop("extra", None)
-        if isinstance(extra, Mapping):
-            mapped = {**extra, **mapped}
-    else:
-        raise TypeError(f"Expected Mapping or DataConfig, got {type(cfg).__name__}")
-    mapped.update(overrides)
-    return mapped
 
 
 def build_multimodal_dataset(

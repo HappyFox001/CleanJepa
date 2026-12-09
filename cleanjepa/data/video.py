@@ -11,7 +11,6 @@ inside constructors and loaders so core CleanJepa stays torch-only.
 
 from __future__ import annotations
 
-import dataclasses
 import math
 from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
@@ -23,6 +22,7 @@ from torch.utils.data import Dataset
 
 from cleanjepa.configs.schema import DataConfig
 from cleanjepa.data.hub import resolve_data
+from cleanjepa.data.vision import _as_data_mapping
 
 _VIDEO_EXTENSIONS = frozenset({".mp4", ".avi", ".mov", ".mkv", ".webm", ".m4v"})
 _TENSOR_CLIP_EXTENSIONS = frozenset({".pt", ".pth", ".npy"})
@@ -609,23 +609,6 @@ class SyntheticVideoDataset(Dataset):
         if self.transform is not None:
             clip = self.transform(clip)
         return clip, int(self._labels[index].item())
-
-
-def _as_data_mapping(
-    cfg: DataConfig | Mapping[str, object],
-    overrides: Mapping[str, object],
-) -> dict[str, Any]:
-    if isinstance(cfg, Mapping):
-        mapped: dict[str, Any] = dict(cfg)
-    elif dataclasses.is_dataclass(cfg) and not isinstance(cfg, type):
-        mapped = {f.name: getattr(cfg, f.name) for f in dataclasses.fields(cfg)}
-        extra = mapped.pop("extra", None)
-        if isinstance(extra, Mapping):
-            mapped = {**extra, **mapped}
-    else:
-        raise TypeError(f"Expected Mapping or DataConfig, got {type(cfg).__name__}")
-    mapped.update(overrides)
-    return mapped
 
 
 def _resolve_video_folder_root(path: str | Path, split: str | None) -> Path:

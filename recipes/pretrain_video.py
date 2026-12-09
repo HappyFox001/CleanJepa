@@ -90,7 +90,6 @@ from cleanjepa import (
     synchronize,
 )
 from cleanjepa.configs import (
-    OptimConfig,
     TrainConfig,
     config_mismatches,
     parse_config_cli,
@@ -102,12 +101,14 @@ from cleanjepa.masking import build_masker
 from cleanjepa.optim import (
     apply_lr_wd,
     build_optimizer,
-    cosine_weight_decay,
     linear_ema_momentum,
 )
 from cleanjepa.training import (
+    PRETRAIN_RESUME_FREE_KEYS,
+    WSD_COOLDOWN_FREE_KEYS,
     append_jsonl,
     call_regularizer,
+    compute_wd,
     dataset_fingerprint,
     export_pretrained_bundle,
     full_optimizer_state_dict,
@@ -118,35 +119,13 @@ from cleanjepa.training import (
     resolve_amp,
     seed_epoch,
     unwrap_model,
+    update_ema,
+    validate_pretrain_config,
     wrap_distributed,
 )
 
 CHECKPOINT_FORMAT = "cleanjepa.pretrain_video/v1"
-
-# Dotted config keys that do not change experiment semantics across resume.
-RESUME_FREE_KEYS = {
-    "resume",
-    "save_dir",
-    "log_every",
-    "eval_every",
-    "keep_last",
-    "data.path",
-    "data.num_workers",
-    "system.compile",
-    "system.device",
-    "encoder.extra.grad_checkpointing",
-    "encoder.extra.dist_strategy",
-}
-
-# Additional config keys allowed to change on WSD stage-1 -> stage-2 cooldown resume.
-WSD_COOLDOWN_FREE_KEYS = {
-    "epochs",
-    "optim.min_lr",
-    "objective.extra.wsd_cooldown",
-    "objective.extra.wsd_decay_frac",
-    "objective.extra.wsd_decay_type",
-}
-
+RESUME_FREE_KEYS = PRETRAIN_RESUME_FREE_KEYS
 MAX_VAL_BATCHES = 20
 
 
@@ -175,37 +154,11 @@ def default_fixed_mask_lens_3d(
 
 def resolve_config(cfg: TrainConfig) -> TrainConfig:
     """Validate and resolve derived 3D video architecture, masking, and WSD defaults."""
-    if cfg.epochs < 1:
-        raise ValueError(f"epochs must be >= 1, got {cfg.epochs}")
-    if cfg.data.batch_size < 1:
-        raise ValueError(f"data.batch_size must be >= 1, got {cfg.data.batch_size}")
-    if cfg.optim.lr <= 0:
-        raise ValueError(f"optim.lr must be > 0, got {cfg.optim.lr}")
-    if cfg.optim.optimizer not in ("adamw", "muon", "lars"):
-        raise ValueError(
-            f"Unsupported optimizer {cfg.optim.optimizer!r}; expected 'adamw', 'muon', or 'lars'."
-        )
-    if cfg.optim.schedule not in ("cosine", "wsd", "constant"):
-        raise ValueError(
-            f"Unsupported schedule {cfg.optim.schedule!r}; expected 'cosine', 'wsd', or 'constant'."
-        )
+    validate_pretrain_config(cfg)
     if cfg.masking.name != "multiblock_3d":
         raise ValueError(
             f"pretrain_video.py requires masking.name='multiblock_3d', got {cfg.masking.name!r}."
         )
-    if cfg.optim.schedule == "wsd":
-        decay_frac = float(cfg.objective.extra.get("wsd_decay_frac", 0.2))
-        if not 0.0 <= decay_frac <= 1.0:
-            raise ValueError(f"objective.extra.wsd_decay_frac must be in [0, 1], got {decay_frac}")
-        decay_type = str(cfg.objective.extra.get("wsd_decay_type", "cosine"))
-        if decay_type not in ("cosine", "linear", "sqrt"):
-            raise ValueError(
-                f"Unsupported wsd_decay_type {decay_type!r}; use 'cosine', 'linear', or 'sqrt'."
-            )
-        if bool(cfg.objective.extra.get("wsd_cooldown", False)) and cfg.resume is None:
-            raise ValueError("objective.extra.wsd_cooldown=true requires --resume <checkpoint>.")
-    elif bool(cfg.objective.extra.get("wsd_cooldown", False)):
-        raise ValueError("objective.extra.wsd_cooldown=true requires optim.schedule='wsd'.")
 
     if cfg.encoder.name == "video_vit":
         if cfg.encoder.num_frames % cfg.encoder.tubelet_size != 0:
@@ -257,26 +210,6 @@ def resolve_config(cfg: TrainConfig) -> TrainConfig:
         cfg.objective.extra["proj_hidden_dim"] = proj_hidden
 
     return cfg
-
-
-def compute_wd(step: int, total_steps: int, optim: OptimConfig) -> float:
-    """Compute cosine-scheduled weight decay from `weight_decay` to `weight_decay_end`."""
-    return cosine_weight_decay(step, total_steps, optim.weight_decay, optim.weight_decay_end)
-
-
-def _update_ema(ema: EMAEncoder, online: nn.Module, momentum: float) -> None:
-    """Update EMA target weights, gathering FSDP2 DTensors when sharded."""
-    raw = unwrap_model(online)
-    if any(hasattr(p, "full_tensor") for p in raw.parameters()):
-        with torch.no_grad():
-            for p_t, p_o in zip(ema.target.parameters(), raw.parameters(), strict=True):
-                src = p_o.full_tensor() if hasattr(p_o, "full_tensor") else p_o.data
-                p_t.data.mul_(momentum).add_(src.to(p_t.device, p_t.dtype), alpha=1.0 - momentum)
-            for b_t, b_o in zip(ema.target.buffers(), raw.buffers(), strict=True):
-                src = b_o.full_tensor() if hasattr(b_o, "full_tensor") else b_o
-                b_t.copy_(src.to(b_t.device, b_t.dtype))
-    else:
-        ema.update(raw, momentum=momentum)
 
 
 def make_datasets(cfg: TrainConfig) -> tuple[Dataset[Any], Dataset[Any] | None]:
@@ -779,7 +712,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                         start=cfg.objective.ema_start,
                         end=cfg.objective.ema_end,
                     )
-                    _update_ema(ema, encoder, momentum)
+                    update_ema(ema, encoder, momentum)
 
                 global_step += 1
                 step_in_epoch += 1

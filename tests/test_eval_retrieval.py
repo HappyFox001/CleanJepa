@@ -344,11 +344,13 @@ def test_eval_retrieval_loads_checkpoint_and_dispatches_build_multimodal_dataset
     fake_mm_mod.MultimodalJEPA = _FakeMultimodalJEPA
     monkeypatch.setitem(sys.modules, "cleanjepa.models.multimodal", fake_mm_mod)
 
+    from cleanjepa.data.multimodal import SimpleHashTokenizer, SyntheticMultimodalDataset
+
     seen_cfgs: list[dict[str, object]] = []
 
     def fake_build_multimodal_dataset(cfg):
         seen_cfgs.append(dict(cfg))
-        return eval_retrieval._FallbackSyntheticMultimodalDataset(
+        return SyntheticMultimodalDataset(
             num_samples=16,
             img_size=int(cfg["img_size"]),
             num_classes=4,
@@ -358,8 +360,8 @@ def test_eval_retrieval_loads_checkpoint_and_dispatches_build_multimodal_dataset
         )
 
     fake_mm_data = types.ModuleType("cleanjepa.data.multimodal")
-    fake_mm_data.SimpleHashTokenizer = eval_retrieval._FallbackHashTokenizer
-    fake_mm_data.HFTokenizerAdapter = eval_retrieval._FallbackHashTokenizer
+    fake_mm_data.SimpleHashTokenizer = SimpleHashTokenizer
+    fake_mm_data.HFTokenizerAdapter = SimpleHashTokenizer
     fake_mm_data.build_multimodal_dataset = fake_build_multimodal_dataset
     monkeypatch.setitem(sys.modules, "cleanjepa.data.multimodal", fake_mm_data)
 

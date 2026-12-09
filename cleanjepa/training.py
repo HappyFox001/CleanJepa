@@ -21,6 +21,108 @@ from cleanjepa.provenance import file_fingerprint
 
 NOT_RECORDED = "<not recorded>"
 
+# Dotted config keys that do not change experiment semantics across resume in pretrain recipes.
+PRETRAIN_RESUME_FREE_KEYS: frozenset[str] = frozenset(
+    {
+        "resume",
+        "save_dir",
+        "log_every",
+        "eval_every",
+        "keep_last",
+        "data.path",
+        "data.num_workers",
+        "system.compile",
+        "system.device",
+        "encoder.extra.grad_checkpointing",
+        "encoder.extra.grad_checkpointing_every_n",
+        "encoder.extra.dist_strategy",
+    }
+)
+
+# Additional dotted keys allowed to change on WSD stage-1 -> stage-2 cooldown resume.
+WSD_COOLDOWN_FREE_KEYS: frozenset[str] = frozenset(
+    {
+        "epochs",
+        "optim.min_lr",
+        "objective.extra.wsd_cooldown",
+        "objective.extra.wsd_decay_frac",
+        "objective.extra.wsd_decay_type",
+    }
+)
+
+
+def strip_compile_prefix(state: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Strip `torch.compile` `_orig_mod.` prefixes from state dict keys."""
+    return {
+        k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v for k, v in state.items()
+    }
+
+
+def json_safe(value: Any) -> Any:
+    """Recursively convert `Path`, `Tensor`, and tuple values into JSON-serializable Python types."""
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, torch.Tensor):
+        return value.detach().cpu().tolist()
+    if isinstance(value, Mapping):
+        return {str(k): json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_safe(v) for v in value]
+    return value
+
+
+def validate_pretrain_config(cfg: Any) -> None:
+    """Validate common pretraining hyperparameters (epochs, batch size, optimizer, LR/WSD schedule)."""
+    if cfg.epochs < 1:
+        raise ValueError(f"epochs must be >= 1, got {cfg.epochs}")
+    if cfg.data.batch_size < 1:
+        raise ValueError(f"data.batch_size must be >= 1, got {cfg.data.batch_size}")
+    if cfg.optim.lr <= 0:
+        raise ValueError(f"optim.lr must be > 0, got {cfg.optim.lr}")
+    if cfg.optim.optimizer not in ("adamw", "muon", "lars"):
+        raise ValueError(
+            f"Unsupported optimizer {cfg.optim.optimizer!r}; expected 'adamw', 'muon', or 'lars'."
+        )
+    if cfg.optim.schedule not in ("cosine", "wsd", "constant"):
+        raise ValueError(
+            f"Unsupported schedule {cfg.optim.schedule!r}; expected 'cosine', 'wsd', or 'constant'."
+        )
+    if cfg.optim.schedule == "wsd":
+        decay_frac = float(cfg.objective.extra.get("wsd_decay_frac", 0.2))
+        if not 0.0 <= decay_frac <= 1.0:
+            raise ValueError(f"objective.extra.wsd_decay_frac must be in [0, 1], got {decay_frac}")
+        decay_type = str(cfg.objective.extra.get("wsd_decay_type", "cosine"))
+        if decay_type not in ("cosine", "linear", "sqrt"):
+            raise ValueError(
+                f"Unsupported wsd_decay_type {decay_type!r}; use 'cosine', 'linear', or 'sqrt'."
+            )
+        if bool(cfg.objective.extra.get("wsd_cooldown", False)) and cfg.resume is None:
+            raise ValueError("objective.extra.wsd_cooldown=true requires --resume <checkpoint>.")
+    elif bool(cfg.objective.extra.get("wsd_cooldown", False)):
+        raise ValueError("objective.extra.wsd_cooldown=true requires optim.schedule='wsd'.")
+
+
+def compute_wd(step: int, total_steps: int, optim: Any) -> float:
+    """Compute cosine-scheduled weight decay from `optim.weight_decay` to `optim.weight_decay_end`."""
+    from cleanjepa.optim import cosine_weight_decay
+
+    return cosine_weight_decay(step, total_steps, optim.weight_decay, optim.weight_decay_end)
+
+
+def update_ema(ema: Any, online: nn.Module, momentum: float) -> None:
+    """Update EMA target weights from `online`, gathering FSDP2 DTensors when sharded."""
+    raw = unwrap_model(online)
+    if _has_dtensor(raw):
+        with torch.no_grad():
+            for p_t, p_o in zip(ema.target.parameters(), raw.parameters(), strict=True):
+                src = p_o.full_tensor() if hasattr(p_o, "full_tensor") else p_o.data
+                p_t.data.mul_(momentum).add_(src.to(p_t.device, p_t.dtype), alpha=1.0 - momentum)
+            for b_t, b_o in zip(ema.target.buffers(), raw.buffers(), strict=True):
+                src = b_o.full_tensor() if hasattr(b_o, "full_tensor") else b_o
+                b_t.copy_(src.to(b_t.device, b_t.dtype))
+    else:
+        ema.update(raw, momentum=momentum)
+
 
 def resume_mismatches(
     saved: Mapping[str, object],
@@ -503,7 +605,7 @@ def export_pretrained_bundle(
 
     if sharded and gathered is not None:
         # Preserve config inference from the real unwrapped module while saving full CPU weights.
-        from cleanjepa.hub import _infer_kind, _resolve_config_for_save
+        from cleanjepa.hub.bundle import _infer_kind, _resolve_config_for_save
 
         resolved_kind = _infer_kind(unwrapped, config, kind)
         resolved_cfg = _resolve_config_for_save(unwrapped, config, resolved_kind)
