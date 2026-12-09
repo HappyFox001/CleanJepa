@@ -223,7 +223,7 @@ from cleanjepa.utils import eval_mode
 # Worlds
 from cleanjepa.worlds import Grid9World
 
-__version__ = "0.5.1"
+__version__ = "0.6.0"
 
 __all__ = [
     # Acceleration
