@@ -1,0 +1,213 @@
+"""Frozen Eyes adapter, frozen-backbone, checkpoint, and train_wm integration tests."""
+
+from __future__ import annotations
+
+import json
+import math
+import sys
+from pathlib import Path
+
+import pytest
+import torch
+from helpers import (
+    _load_recipe,
+    _NormalizedDataset,
+    _placeholder_data,
+    _toy_args,
+    _train,
+)
+
+from cleanjepa import FrozenEyesAdapter, JEPAWorldModel, ViTEncoder, from_pretrained
+from cleanjepa.checkpoint import load_world_model, save_world_model
+from cleanjepa.configs import WorldModelConfig, load_config
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _model(state_dim: int = 16, **kwargs) -> JEPAWorldModel:
+    torch.manual_seed(0)
+    return JEPAWorldModel(
+        ViTEncoder(img_size=28, patch_size=7, embed_dim=32, depth=1, heads=4),
+        action_dim=2,
+        embed_dim=state_dim,
+        history_size=3,
+        representation="cls",
+        frozen_eyes=True,
+        frozen_readout="grid",
+        frozen_grid=2,
+        frozen_adapter="mlp",
+        frozen_adapter_hidden=32,
+        predictor_depth=1,
+        predictor_heads=4,
+        projector_hidden_dim=32,
+        predictor_head="linear",
+        **kwargs,
+    )
+
+
+def test_frozen_eyes_grid_readout_known_values():
+    # 4x4 patch tokens valued by row-major index; 2x2 pooling averages each quadrant.
+    values = torch.arange(16, dtype=torch.float32).reshape(16, 1)
+    grid = FrozenEyesAdapter(1, 2, readout="grid", grid=2, mode="linear")
+    expected = torch.tensor([[2.5, 4.5, 10.5, 12.5]])  # TL, TR, BL, BR
+    assert torch.allclose(grid.read(values[None]), expected)
+    mean = FrozenEyesAdapter(1, 2, readout="mean", mode="linear")
+    assert torch.allclose(mean.read(values[None]), values.mean(dim=0, keepdim=True))
+    # A 1x1 grid is global average pooling, so grid and mean agree there.
+    one = FrozenEyesAdapter(1, 2, readout="grid", grid=1, mode="linear")
+    assert torch.allclose(one.read(values[None]), mean.read(values[None]))
+    # The encoder's known grid size avoids inferring it from a symbolic token count.
+    known = FrozenEyesAdapter(1, 2, readout="grid", grid=2, mode="linear", input_grid=4)
+    assert torch.allclose(known.read(values[None]), expected)
+    with pytest.raises(ValueError, match="square patch grid"):
+        FrozenEyesAdapter(1, 2, readout="grid", grid=2, mode="linear", input_grid=3).read(values[None])
+
+
+def test_frozen_eyes_adapter_readouts_and_zero_initialized_mlp():
+    features = torch.randn(5, 16, 8)
+    grid = FrozenEyesAdapter(8, 4, readout="grid", grid=2, mode="linear")
+    mean = FrozenEyesAdapter(8, 4, readout="mean", mode="linear")
+    cls = FrozenEyesAdapter(8, 4, readout="cls", mode="linear")
+    assert grid.feature_dim == 32 and mean.feature_dim == 8 and cls.feature_dim == 8
+    assert grid(features).shape == (5, 4)
+    assert mean(features).shape == (5, 4)
+    assert cls(torch.randn(5, 8)).shape == (5, 4)
+
+    mlp = FrozenEyesAdapter(8, 4, readout="grid", grid=2, mode="mlp", hidden=12)
+    x = mlp.read(features)
+    # The residual MLP output starts at zero, so the initial map is exactly the affine map.
+    assert torch.equal(mlp(features), mlp.linear(mlp.norm(x)))
+    with pytest.raises(ValueError, match="Unsupported readout"):
+        FrozenEyesAdapter(8, 4, readout="bogus")
+    with pytest.raises(ValueError, match="square patch grid"):
+        grid(torch.randn(2, 15, 8))
+
+
+def test_frozen_eyes_model_keeps_encoder_frozen_and_trains_adapter():
+    model = _model()
+    assert model.frozen_eyes and isinstance(model.projector, FrozenEyesAdapter)
+    assert all(not p.requires_grad for p in model.encoder.parameters())
+    assert not model.encoder.training
+    model.train()
+    assert not model.encoder.training
+
+    pixels = torch.randn(2, 5, 3, 28, 28)
+    actions = torch.randn(2, 5, 2)
+    feat, emb = model.encode_features(pixels)
+    assert feat.shape == (2, 5, 16, 32) and emb.shape == (2, 5, 16)
+    pred = model.predict(emb[:, :3], model.encode_actions(actions[:, :3]))
+    assert pred.shape == (2, 3, 16)
+    rollout = model.rollout(emb[:, :3], actions[:, :4])
+    assert rollout.shape == (2, 5, 16)
+
+    loss = (pred - emb[:, 1:4]).pow(2).mean() + rollout[:, 3:].pow(2).mean()
+    loss.backward()
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.projector.parameters())
+    assert not any(p.grad is not None for p in model.encoder.parameters())
+
+    # An optimizer step updates the adapter but leaves every frozen encoder tensor bit-identical.
+    encoder_before = {key: value.clone() for key, value in model.encoder.state_dict().items()}
+    torch.optim.AdamW(model.parameters(), lr=0.01).step()
+    assert all(torch.equal(value, model.encoder.state_dict()[key]) for key, value in encoder_before.items())
+
+
+def test_frozen_eyes_checkpoint_round_trip_and_v2(tmp_path):
+    model = _model()
+    args = {
+        "arch": "jepa", "encoder": "vit", "img_size": 28, "patch_size": 7, "embed_dim": 32,
+        "enc_depth": 1, "enc_heads": 4, "state_dim": 16, "history_size": 3, "rep": "cls",
+        "head": "direct", "pred_depth": 1, "pred_heads": 4, "reg": "sigreg", "frozen_eyes": True,
+        "frozen_readout": "grid", "frozen_grid": 2, "frozen_adapter": "mlp",
+        "frozen_adapter_hidden": 32, "predictor_head": "linear",
+    }  # fmt: skip
+    stats = {"mean": torch.zeros(2), "std": torch.ones(2)}
+    path = tmp_path / "frozen.pt"
+    save_world_model(path, model, args, stats)
+    loaded, cfg, saved = load_world_model(path)
+    assert isinstance(loaded.projector, FrozenEyesAdapter) and loaded.embed_dim == 16
+    assert saved is not None and torch.equal(saved["std"], stats["std"])
+    assert all(torch.equal(v, loaded.state_dict()[k]) for k, v in model.state_dict().items())
+
+    # from_pretrained reads the v2 bundle exported by train_wm.
+    from cleanjepa.training import export_pretrained_bundle
+
+    run = tmp_path / "run"
+    run.mkdir()
+    export_pretrained_bundle(model, run, args, kind="world_model", subdir="pretrained")
+    reloaded, bundle = from_pretrained(run / "pretrained", return_config=True)
+    assert isinstance(reloaded, JEPAWorldModel) and isinstance(reloaded.projector, FrozenEyesAdapter)
+    assert bundle["kind"] == "world_model" and bundle["config"]["state_dim"] == 16
+    assert all(torch.equal(v, reloaded.state_dict()[k]) for k, v in model.state_dict().items())
+
+
+def test_frozen_eyes_preset_and_config_parse(monkeypatch):
+    train_wm = _load_recipe("train_wm")
+
+    def parse(*argv):
+        monkeypatch.setattr(sys, "argv", ["train_wm.py", "--data", "x.h5", *argv])
+        return train_wm.parse_args()
+
+    preset = parse("--preset", "frozen-eyes")
+    assert preset.frozen_eyes and preset.encoder == "dinov2"
+    assert (preset.frozen_readout, preset.frozen_grid, preset.frozen_adapter) == ("grid", 2, "mlp")
+    assert (preset.predictor_head, preset.rollout_steps) == ("linear", 5)
+    cfg = load_config(WorldModelConfig, REPO_ROOT / "configs" / "wm_frozen_eyes.yaml")
+    assert cfg.model.frozen_eyes and cfg.model.state_dim == 192
+    assert cfg.model.rollout_steps == 5
+    with pytest.raises(SystemExit):
+        parse("--frozen-eyes", "--rep", "patches")
+    with pytest.raises(SystemExit):
+        parse("--frozen-eyes", "--no-projector")
+    with pytest.raises(SystemExit):
+        parse("--frozen-eyes", "--sadl-weight", "0.01")
+
+
+def test_frozen_eyes_train_wm_rollout_resume_and_v2(monkeypatch, tmp_path):
+    train_wm = _load_recipe("train_wm")
+    monkeypatch.setattr(train_wm, "HDF5TrajectoryDataset", _NormalizedDataset)
+    common = [
+        "--data", _placeholder_data(tmp_path),
+        "--frozen-eyes", "--state-dim", "16", "--frozen-adapter-hidden", "32",
+        "--predictor-head", "linear", "--rollout-steps", "2", "--epochs", "3",
+    ]  # fmt: skip
+    _train(monkeypatch, train_wm, *common, "--save-dir", str(tmp_path / "full"))
+    ckpt = torch.load(tmp_path / "full" / "epoch_02.pt", map_location="cpu")
+    assert ckpt["args"]["frozen_eyes"] is True
+    assert ckpt["args"]["state_dim"] == 16 and ckpt["args"]["rollout_steps"] == 2
+    rows = [json.loads(line) for line in (tmp_path / "full" / "metrics.jsonl").read_text().splitlines()]
+    assert any("rollout_loss" in row and math.isfinite(row["rollout_loss"]) for row in rows)
+
+    _train(monkeypatch, train_wm, *common, "--resume", str(tmp_path / "full" / "epoch_02.pt"),
+           "--save-dir", str(tmp_path / "resumed"))  # fmt: skip
+    full, resumed = (
+        torch.load(tmp_path / name / "epoch_03.pt", map_location="cpu")["model"]
+        for name in ("full", "resumed")
+    )
+    assert all(torch.equal(full[key], resumed[key]) for key in full)
+
+    exported, bundle = from_pretrained(tmp_path / "full" / "pretrained", return_config=True)
+    assert isinstance(exported.projector, FrozenEyesAdapter)
+    assert bundle["config"]["frozen_eyes"] is True
+    assert all(torch.equal(v, exported.state_dict()[k]) for k, v in exported.state_dict().items())
+
+
+def test_frozen_eyes_planning_rollout_with_eval_plan(monkeypatch, tmp_path):
+    eval_plan = _load_recipe("eval_plan")
+    train_wm = _load_recipe("train_wm")
+    monkeypatch.setattr(train_wm, "HDF5TrajectoryDataset", _NormalizedDataset)
+    run = tmp_path / "run"
+    _train(
+        monkeypatch, train_wm, *_toy_args(tmp_path),
+        "--frozen-eyes", "--state-dim", "16", "--frozen-adapter-hidden", "32",
+        "--predictor-head", "linear", "--rollout-steps", "2", "--epochs", "1",
+        "--save-dir", str(run),
+    )  # fmt: skip
+    out = tmp_path / "plan.json"
+    eval_plan.main(
+        ["--env", "toy", "--ckpt", str(run / "epoch_01.pt"), "--planner", "cem",
+         "--num-eval", "2", "--horizon", "2", "--budget", "2", "--num-samples", "4",
+         "--n-steps", "2", "--device", "cpu", "--out", str(out)]
+    )  # fmt: skip
+    result = json.loads(out.read_text())
+    assert result["metrics"]["success_rate"] >= 0.0
+    assert result["config"]["env"] == "toy"

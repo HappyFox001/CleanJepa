@@ -301,7 +301,8 @@ def test_wm_config_round_trip(tmp_path: Path):
 def test_wm_yaml_presets():
     paths = sorted((REPO_ROOT / "configs").glob("wm_*.yaml"))
     assert {path.name for path in paths} == {
-        "wm_dinowm.yaml", "wm_lewm.yaml", "wm_lpwm.yaml", "wm_splitjepa.yaml", "wm_vicreg.yaml",
+        "wm_dinowm.yaml", "wm_frozen_eyes.yaml", "wm_lewm.yaml", "wm_lpwm.yaml",
+        "wm_splitjepa.yaml", "wm_vicreg.yaml",
     }  # fmt: skip
     cfg = {path.name: load_config(WorldModelConfig, path) for path in paths}
     for preset in cfg.values():
@@ -325,6 +326,11 @@ def test_wm_yaml_presets():
     splitjepa = cfg["wm_splitjepa.yaml"]
     assert (splitjepa.objective.name, splitjepa.objective.weight) == ("vicreg", 0.04)
     assert splitjepa.splitjepa.enabled and splitjepa.splitjepa.invariant is None
+    frozen = cfg["wm_frozen_eyes.yaml"]
+    assert frozen.encoder.name == "dinov2" and frozen.model.state_dim == 192
+    assert frozen.model.frozen_eyes and frozen.model.frozen_readout == "grid"
+    assert frozen.model.frozen_grid == 2 and frozen.model.predictor_head == "linear"
+    assert frozen.model.rollout_steps == 5
 
 
 def test_wm_config_rejects_unknown_keys():

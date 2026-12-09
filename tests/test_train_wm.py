@@ -891,7 +891,7 @@ def test_splitjepa_matched_frames_share_the_window_batchnorm():
     ).train()  # fmt: skip
     step = train_wm.WorldModelStep(model, 3)
     pixels, actions = torch.randn(6, 4, 3, 28, 28), torch.randn(6, 4, 2)
-    _, emb, _, _, pair_emb = step(pixels, actions, None, pixels[:, 0])
+    _, emb, _, _, pair_emb, _ = step(pixels, actions, None, pixels[:, 0])
     assert emb.shape == (6, 4, 32) and pair_emb.shape == (6, 1, 32)
     assert train_wm.splitjepa_invariance(emb, pair_emb, 16).item() < 1e-10
 
@@ -924,7 +924,8 @@ def test_legacy_flags_cover_every_world_model_config_field():
 
 
 @pytest.mark.parametrize(
-    "name", ["wm_lewm.yaml", "wm_lpwm.yaml", "wm_dinowm.yaml", "wm_vicreg.yaml", "wm_splitjepa.yaml"]
+    "name", ["wm_lewm.yaml", "wm_lpwm.yaml", "wm_dinowm.yaml", "wm_vicreg.yaml", "wm_splitjepa.yaml",
+             "wm_frozen_eyes.yaml"]
 )
 def test_config_yaml_parses_to_the_equivalent_legacy_flags(monkeypatch, name):
     train_wm = _load_recipe("train_wm")
@@ -933,6 +934,7 @@ def test_config_yaml_parses_to_the_equivalent_legacy_flags(monkeypatch, name):
     expected = train_wm.legacy_args(cfg)
     expected["data"] = "x.h5"
     expected["split_invariant"] = cfg.encoder.embed_dim // 2 if cfg.splitjepa.enabled else 0
+    expected["state_dim"] = cfg.model.state_dim or cfg.encoder.embed_dim
     monkeypatch.setattr(sys, "argv", ["train_wm.py", "--config", str(path), "--data", "x.h5"])
     args = vars(train_wm.parse_args())
     assert {key: args[key] for key in expected} == expected

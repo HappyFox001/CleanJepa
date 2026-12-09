@@ -127,7 +127,7 @@ def build_world_model(
     return JEPAWorldModel(
         encoder=encoder,
         action_dim=action_dim,
-        embed_dim=cfg["embed_dim"],
+        embed_dim=cfg.get("state_dim", cfg["embed_dim"]),
         history_size=cfg["history_size"],
         representation=cfg["rep"],
         pool=cfg.get("pool", 2),
@@ -147,6 +147,13 @@ def build_world_model(
         action_proposer=action_proposer,
         # Checkpoints from before SplitJEPA training have one projector.
         split_invariant=cfg.get("split_invariant", 0),
+        # Checkpoints from before Frozen Eyes have no compact adapter.
+        frozen_eyes=cfg.get("frozen_eyes", False),
+        frozen_readout=cfg.get("frozen_readout", "grid"),
+        frozen_grid=cfg.get("frozen_grid", 2),
+        frozen_adapter=cfg.get("frozen_adapter", "mlp"),
+        frozen_adapter_hidden=cfg.get("frozen_adapter_hidden", 2048),
+        predictor_head=cfg.get("predictor_head", "mlp"),
     ).to(device)
 
 

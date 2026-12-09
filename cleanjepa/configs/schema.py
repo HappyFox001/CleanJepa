@@ -174,10 +174,19 @@ class WMModelConfig:
     """Representation, pooling, and prediction-head choices of a world-model run."""
 
     rep: str = "cls"
+    state_dim: int | None = None  # Compact state width; None = encoder embed_dim.
     pool: int = 2
     head: str = "direct"
     projector_act: str = "gelu"
     no_projector: bool = False
+    frozen_eyes: bool = False
+    frozen_readout: str = "grid"
+    frozen_grid: int = 2
+    frozen_adapter: str = "mlp"
+    frozen_adapter_hidden: int = 2048
+    predictor_head: str = "mlp"
+    rollout_steps: int = 0
+    rollout_weight: float = 1.0
 
 
 @dataclass

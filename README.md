@@ -51,7 +51,7 @@ python recipes/eval_probe.py --ckpt runs/lejepa/pretrained --data /path/to/image
 ```
 
 World models use the same config layer (`configs/wm_lewm.yaml`, `wm_lpwm`, `wm_dinowm`,
-`wm_vicreg`, `wm_splitjepa`) and also keep the legacy `--preset` commands:
+`wm_vicreg`, `wm_splitjepa`, `wm_frozen_eyes`) and also keep the legacy `--preset` commands:
 
 ```bash
 python recipes/train_wm.py --config configs/wm_lewm.yaml \
@@ -86,7 +86,7 @@ Optional extras: `[vision]`, `[video]`, `[multimodal]`, `[wm]`, `[kernels]`. Mul
 <td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2105.04906">VICReg WM</a></b><br><code>train_wm.py --preset vicreg</code><br><sub><code>VICReg</code></sub></td>
 </tr>
 <tr>
-<td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2411.04983">DINO-WM</a></b><br><code>train_wm.py --preset dino-wm</code><br><sub><code>FrozenDINOv2Encoder</code></sub></td>
+<td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2411.04983">DINO-WM</a></b><br><code>train_wm.py --preset dino-wm</code><br><sub><code>FrozenDINOv2Encoder</code></sub><br><br><b><a href="https://arxiv.org/abs/2612.06637">Frozen Eyes</a></b><br><code>configs/wm_frozen_eyes.yaml</code><br><sub><code>FrozenEyesAdapter</code> · compact 192-d states</sub></td>
 <td width="33%" valign="top"><b>Token WM</b><br><code>train_wm.py --rep patches</code><br><sub><code>TokenPredictor</code> (joint / factorized)</sub></td>
 <td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2506.09985">V-JEPA 2-AC</a></b><br><code>train_vjepa2_ac.py</code><br><sub><code>ACPredictor</code> · <code>VJEPA2ACWorldModel</code></sub></td>
 </tr>

@@ -1,0 +1,65 @@
+# Frozen Eyes: frozen DINOv2 + compact 2x2-grid adapter + linear predictor head + 5-step rollout
+# (Fang et al., "Efficient Latent Planning with Pretrained Encoders", arXiv:2612.06637).
+# Run: python recipes/train_wm.py --config configs/wm_frozen_eyes.yaml --data /path/to/pusht_c1.h5
+# The adapter and predictor train; the DINOv2 backbone stays frozen. The compact state is 192-d,
+# while the encoder width is 384-d; the adapter is the only trainable vision-side module.
+encoder:
+  name: dinov2
+  img_size: 224
+  patch_size: 14
+  embed_dim: 384
+  depth: 12
+  heads: 3
+  dinov2_model: dinov2_vits14
+
+predictor:
+  depth: 6
+  heads: 16
+  factorized: false
+
+model:
+  rep: cls
+  state_dim: 192
+  pool: 2
+  head: direct
+  projector_act: gelu
+  no_projector: false
+  frozen_eyes: true
+  frozen_readout: grid
+  frozen_grid: 2
+  frozen_adapter: mlp
+  frozen_adapter_hidden: 2048
+  predictor_head: linear
+  rollout_steps: 5
+  rollout_weight: 1.0
+
+objective:
+  name: sigreg
+  weight: 0.09
+  sigreg_token_mode: framemean
+  sigreg_quadrature: trapezoid
+
+optim:
+  lr: 1.0e-4
+  weight_decay: 1.0e-3
+  grad_clip: 1.0
+
+data:
+  batch_size: 128
+  num_workers: 4
+  frameskip: 5
+  history_size: 3
+  val_fraction: 0.1
+  val_split_seed: 0
+  val_batches: 20
+
+system:
+  amp: none
+  compile: none
+  seed: 3072
+  deterministic: false
+
+epochs: 10
+save_dir: runs/wm_frozen_eyes
+log_every: 50
+keep_last: 0

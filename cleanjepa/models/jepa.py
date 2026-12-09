@@ -5,6 +5,7 @@ from __future__ import annotations
 import torch
 from torch import nn
 
+from cleanjepa.models.frozen_eyes import FrozenEyesAdapter
 from cleanjepa.models.predictor import (
     ActionEmbedder,
     ARPredictor,
@@ -51,6 +52,16 @@ class JEPAWorldModel(nn.Module):
             embeddings; `PlayWMPlanner` scores imagined rollouts with it.
         action_proposer: Optional PlayWM goal-conditioned action proposer (`ActionProposer`)
             trained on detached embeddings; `PlayWMPlanner` guides candidates with it.
+        frozen_eyes: Replace the projector with Frozen Eyes' compact frozen-feature adapter
+            (arXiv:2612.06637). Requires `representation="cls"` and a frozen encoder; the adapter
+            maps the selected readout to one state per frame, and the predictor gains a linear
+            input projection.
+        frozen_readout: `"cls"`, `"mean"`, or `"grid"` readout of the frozen encoder.
+        frozen_grid: `g` for the `"grid"` readout (default 2).
+        frozen_adapter: `"linear"` or `"mlp"` (affine plus residual MLP) adapter.
+        frozen_adapter_hidden: Width of the residual MLP hidden layers.
+        predictor_head: `"mlp"` (the existing BatchNorm head) or `"linear"` (Frozen Eyes uses
+            linear input/output projections).
     """
 
     def __init__(
@@ -77,12 +88,31 @@ class JEPAWorldModel(nn.Module):
         goal_critic: nn.Module | None = None,
         action_proposer: nn.Module | None = None,
         split_invariant: int = 0,
+        frozen_eyes: bool = False,
+        frozen_readout: str = "grid",
+        frozen_grid: int = 2,
+        frozen_adapter: str = "mlp",
+        frozen_adapter_hidden: int = 2048,
+        predictor_head: str = "mlp",
     ):
         super().__init__()
         if representation not in ("cls", "patches"):
             raise ValueError(f"Unsupported representation={representation!r}")
         if head_mode not in ("direct", "residual"):
             raise ValueError(f"Unsupported head_mode={head_mode!r}")
+        if predictor_head not in ("mlp", "linear"):
+            raise ValueError(f"Unsupported predictor_head={predictor_head!r}")
+        if frozen_eyes:
+            if representation != "cls":
+                raise ValueError("frozen_eyes=True needs representation='cls'")
+            if not use_projector:
+                raise ValueError("frozen_eyes=True needs use_projector=True (the adapter is the projector)")
+            if relu_out:
+                raise ValueError("frozen_eyes=True is incompatible with relu_out")
+            if split_invariant:
+                raise ValueError("frozen_eyes=True is incompatible with split_invariant")
+        self.frozen_eyes = bool(frozen_eyes)
+        self.frozen_readout = frozen_readout
         if representation == "patches" and (pool < 1 or encoder.grid_size % pool != 0):
             raise ValueError(f"pool={pool} must divide the encoder grid size {encoder.grid_size}")
         if not use_projector and embed_dim != encoder.embed_dim:
@@ -102,10 +132,27 @@ class JEPAWorldModel(nn.Module):
         self.head_mode = head_mode
         self.history_size = history_size
         self.embed_dim = embed_dim
+        if self.frozen_eyes:
+            for parameter in self.encoder.parameters():
+                parameter.requires_grad_(False)
+            self.encoder.eval()
+        # Frozen Eyes uses a linear predictor input projection; the default predictor consumes the
+        # state directly (LeWM).
+        self.pred_input: nn.Module | None = nn.Linear(embed_dim, embed_dim) if self.frozen_eyes else None
 
         self.split_invariant = split_invariant
-        if split_invariant:
-            self.projector: nn.Module = SplitProjector(
+        if frozen_eyes:
+            self.projector: nn.Module = FrozenEyesAdapter(
+                encoder.embed_dim,
+                embed_dim,
+                readout=frozen_readout,
+                grid=frozen_grid,
+                mode=frozen_adapter,
+                hidden=frozen_adapter_hidden,
+                input_grid=getattr(encoder, "grid_size", None),
+            )
+        elif split_invariant:
+            self.projector = SplitProjector(
                 encoder.embed_dim, split_invariant, embed_dim - split_invariant, projector_hidden_dim, act=projector_act
             )
         elif use_projector:
@@ -142,7 +189,7 @@ class JEPAWorldModel(nn.Module):
                 factorized=factorized_predictor,
             )
 
-        if head_mode == "direct":
+        if head_mode == "direct" and predictor_head == "mlp":
             self.pred_head: nn.Module = MLPProjector(
                 embed_dim, embed_dim, projector_hidden_dim, relu_out=relu_out, act=projector_act
             )
@@ -151,6 +198,13 @@ class JEPAWorldModel(nn.Module):
             nn.init.zeros_(head.weight)
             nn.init.zeros_(head.bias)
             self.pred_head = head
+
+    def train(self, mode: bool = True):
+        """Keep a Frozen Eyes encoder frozen in eval mode while the adapter/predictor train."""
+        super().train(mode)
+        if self.frozen_eyes:
+            self.encoder.eval()
+        return self
 
     def encode_pixels(self, pixels: torch.Tensor) -> torch.Tensor:
         """pixels: (B, T, C, H, W) -> (B, T, D) for cls or (B, T, N, D) for patches."""
@@ -164,10 +218,18 @@ class JEPAWorldModel(nn.Module):
 
         Returns:
             feat: (B, T, De) for cls or (B, T, N, De) for patches, where De is the encoder width.
+                With Frozen Eyes, `feat` keeps the readout's encoder shape (CLS or patch tokens)
+                while `emb` is always the compact (B, T, D) state.
             emb: (B, T, D) for cls or (B, T, N, D) for patches.
         """
         B, T = pixels.shape[:2]
         flat = pixels.reshape(B * T, *pixels.shape[2:])
+        if self.frozen_eyes:
+            tokens = "cls" if self.frozen_readout == "cls" else "patches"
+            feat = self.encoder(flat, return_tokens=tokens, pool=1)
+            emb = self.projector(feat)
+            feat = feat.reshape(B, T, *feat.shape[1:]) if feat.ndim > 1 else feat.reshape(B, T, feat.size(-1))
+            return feat, emb.reshape(B, T, self.embed_dim)
         feat = self.encoder(flat, return_tokens=self.representation, pool=self.pool)
         emb = self.projector(feat)
         if self.representation == "cls":
@@ -180,7 +242,7 @@ class JEPAWorldModel(nn.Module):
 
     def predict(self, emb: torch.Tensor, act_emb: torch.Tensor) -> torch.Tensor:
         """Predict next latent state(s) given context emb and action embeddings."""
-        h = self.predictor(emb, act_emb)
+        h = self.predictor(self.pred_input(emb) if self.pred_input is not None else emb, act_emb)
         if self.head_mode == "direct":
             return self.pred_head(h)
         return emb + self.pred_head(h)

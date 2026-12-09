@@ -9,6 +9,7 @@ from cleanjepa.models.encoders import (
     list_encoders,
     register_encoder,
 )
+from cleanjepa.models.frozen_eyes import FrozenEyesAdapter
 from cleanjepa.models.intact import IntentActionActor, construct_intents, intent_action_loss
 from cleanjepa.models.jepa import JEPAWorldModel
 from cleanjepa.models.lewam import LeWAM
@@ -46,6 +47,7 @@ __all__ = [
     "ARPredictor",
     "ENCODERS",
     "FrozenDINOv2Encoder",
+    "FrozenEyesAdapter",
     "GoalValueCritic",
     "IntentActionActor",
     "JEPAWorldModel",

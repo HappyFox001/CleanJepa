@@ -250,6 +250,7 @@ from cleanjepa.data import (
     split_episodes,
 )
 from cleanjepa.models import intent_action_loss, playwm_heads_loss
+from cleanjepa.models.jepa import autoregressive_rollout
 from cleanjepa.training import (
     append_jsonl,
     export_pretrained_bundle,
@@ -277,6 +278,8 @@ LEGACY_ARGS = {
     "splitjepa": False, "split_invariant": 0, "split_inv_weight": 1.0, "split_pair_key": "pos", "split_pair_axis": 0,
     "split_pair_bins": 0, "playwm": False, "playwm_gamma": 0.99, "playwm_tau": 0.5, "playwm_ema": 0.005,
     "playwm_beta": 10.0, "playwm_hidden": 512, "playwm_depth": 3, "playwm_lr": 3e-4,
+    "frozen_eyes": False, "frozen_readout": "grid", "frozen_grid": 2, "frozen_adapter": "mlp",
+    "frozen_adapter_hidden": 2048, "predictor_head": "mlp", "rollout_steps": 0, "rollout_weight": 1.0,
 }  # fmt: skip
 # Settings that only matter for one regularizer.
 REG_ARGS = {
@@ -295,6 +298,13 @@ PRESETS: dict[str, dict[str, object]] = {
     "playwm": {"rep": "cls", "head": "direct", "reg": "sigreg", "playwm": True},
     # SplitJEPA's official representation loss uses VICReg with variance 1.0 and covariance 0.04.
     "splitjepa": {"rep": "cls", "head": "direct", "reg": "vicreg", "reg_weight": 0.04, "splitjepa": True},
+    # Frozen Eyes: frozen DINOv2 + compact 2x2-grid adapter + linear predictor head + 5-step rollout.
+    "frozen-eyes": {
+        "encoder": "dinov2", "rep": "cls", "head": "direct", "frozen_eyes": True,
+        "frozen_readout": "grid", "frozen_grid": 2, "frozen_adapter": "mlp",
+        "predictor_head": "linear", "rollout_steps": 5, "reg": "sigreg",
+        "embed_dim": 192, "img_size": 224, "patch_size": 14,
+    },
     # DINO-WM predicts raw frozen DINOv2 patch features, which cannot collapse: no projector or regularizer.
     "dino-wm": {
         "encoder": "dinov2", "rep": "patches", "pool": 1, "no_projector": True, "embed_dim": 384, "reg": "none",
@@ -320,6 +330,9 @@ WM_CHOICES: dict[str, tuple[object, ...]] = {
     "amp": ("none", "bf16", "fp16"),
     "compile": ("none", "default", "reduce-overhead"),
     "intact_mode": ("goal_displacement", "waypoint"),
+    "frozen_readout": ("cls", "mean", "grid"),
+    "frozen_adapter": ("linear", "mlp"),
+    "predictor_head": ("mlp", "linear"),
 }
 
 # Dotted `WorldModelConfig` paths for the legacy flat flags. The flat names stay because
@@ -337,10 +350,19 @@ WM_LEGACY_FIELDS: dict[str, str] = {
     "predictor.heads": "pred_heads",
     "predictor.factorized": "factorized",
     "model.rep": "rep",
+    "model.state_dim": "state_dim",
     "model.pool": "pool",
     "model.head": "head",
     "model.projector_act": "projector_act",
     "model.no_projector": "no_projector",
+    "model.frozen_eyes": "frozen_eyes",
+    "model.frozen_readout": "frozen_readout",
+    "model.frozen_grid": "frozen_grid",
+    "model.frozen_adapter": "frozen_adapter",
+    "model.frozen_adapter_hidden": "frozen_adapter_hidden",
+    "model.predictor_head": "predictor_head",
+    "model.rollout_steps": "rollout_steps",
+    "model.rollout_weight": "rollout_weight",
     "objective.name": "reg",
     "objective.weight": "reg_weight",
     "objective.sigreg_token_mode": "sigreg_token_mode",
@@ -551,6 +573,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )  # fmt: skip
     p.add_argument("--dinov2-model", type=str, default="dinov2_vits14")
     p.add_argument("--rep", choices=WM_CHOICES["rep"], default="cls")
+    p.add_argument("--state-dim", type=int, default=None,
+                   help="Compact world-model state width (default: --embed-dim; Frozen Eyes uses 192).")  # fmt: skip
     p.add_argument("--pool", type=int, default=2, help="Spatial avg-pool factor when --rep patches.")
     p.add_argument("--head", choices=WM_CHOICES["head"], default="direct")
     p.add_argument("--embed-dim", type=int, default=192)
@@ -561,6 +585,19 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--pred-depth", type=int, default=6)
     p.add_argument("--pred-heads", type=int, default=16)
     p.add_argument("--factorized", action="store_true", help="Use factorized space-time attention in TokenPredictor.")
+    p.add_argument("--frozen-eyes", action="store_true",
+                   help="Frozen Eyes compact adapter over a frozen encoder (arXiv:2612.06637).")  # fmt: skip
+    p.add_argument("--frozen-readout", choices=WM_CHOICES["frozen_readout"], default="grid",
+                   help="Frozen-eyes readout: CLS, mean patch tokens, or a g x g grid.")  # fmt: skip
+    p.add_argument("--frozen-grid", type=int, default=2, help="g for the --frozen-readout grid (default 2).")
+    p.add_argument("--frozen-adapter", choices=WM_CHOICES["frozen_adapter"], default="mlp",
+                   help="Frozen-eyes adapter: linear affine map or affine + residual MLP.")  # fmt: skip
+    p.add_argument("--frozen-adapter-hidden", type=int, default=2048, help="Residual MLP hidden width.")
+    p.add_argument("--predictor-head", choices=WM_CHOICES["predictor_head"], default="mlp",
+                   help="Predictor output head: MLP (default) or linear (Frozen Eyes).")  # fmt: skip
+    p.add_argument("--rollout-steps", type=int, default=0,
+                   help="Autoregressive rollout loss steps (0 disables; Frozen Eyes uses 5).")  # fmt: skip
+    p.add_argument("--rollout-weight", type=float, default=1.0, help="Weight of the rollout loss.")
     # Regularizers
     p.add_argument("--reg", choices=WM_CHOICES["reg"], default="sigreg")
     p.add_argument("--reg-weight", type=float, default=None, help=f"Default per regularizer: {DEFAULT_REG_WEIGHT}.")
@@ -647,6 +684,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             p.error(f"--{name.replace('_', '-')} must be one of {list(choices)}, got {value!r}.")
 
     # Resolve defaults here so that checkpoints record the values that were actually used.
+    if args.state_dim is None:
+        args.state_dim = args.embed_dim
+    if args.state_dim < 1:
+        p.error("--state-dim must be >= 1.")
     if args.reg_weight is None:
         args.reg_weight = DEFAULT_REG_WEIGHT[args.reg]
     if args.sadl_weight < 0:
@@ -683,15 +724,33 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             p.error("--playwm-gamma and --playwm-tau must be in (0, 1), and --playwm-ema in (0, 1].")
         if args.playwm_beta <= 0.0 or args.playwm_lr <= 0.0 or min(args.playwm_hidden, args.playwm_depth) < 1:
             p.error("--playwm-beta and --playwm-lr must be > 0, and --playwm-hidden / --playwm-depth >= 1.")
+    if args.rollout_steps < 0 or args.rollout_weight < 0:
+        p.error("--rollout-steps and --rollout-weight must be non-negative.")
+    if args.frozen_eyes:
+        if args.rep != "cls" or args.no_projector:
+            p.error("--frozen-eyes needs --rep cls and a projector: the adapter produces one compact state per frame.")
+        if args.sadl_weight > 0:
+            p.error("--frozen-eyes cannot be combined with --sadl-weight: SADL expects token features.")
+        if args.splitjepa:
+            p.error("--frozen-eyes cannot be combined with --splitjepa.")
+        if args.frozen_grid < 1 or args.frozen_adapter_hidden < 1:
+            p.error("--frozen-grid and --frozen-adapter-hidden must be >= 1.")
     return args
 
 
 class WorldModelStep(nn.Module):
     """One training forward pass. DDP synchronizes gradients only through a module's forward()."""
 
-    def __init__(self, model: JEPAWorldModel, history_size: int, intact: dict | None = None):
+    def __init__(
+        self,
+        model: JEPAWorldModel,
+        history_size: int,
+        intact: dict | None = None,
+        rollout_steps: int = 0,
+    ):
         super().__init__()
         self.model, self.history_size, self.intact = model, history_size, intact
+        self.rollout_steps = rollout_steps
 
     def forward(
         self,
@@ -700,14 +759,20 @@ class WorldModelStep(nn.Module):
         prev_action: torch.Tensor | None = None,
         pair_pixels: torch.Tensor | None = None,
     ) -> tuple[
-        torch.Tensor, torch.Tensor, torch.Tensor, tuple[torch.Tensor, dict[str, torch.Tensor]] | None, torch.Tensor | None
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        tuple[torch.Tensor, dict[str, torch.Tensor]] | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
     ]:
         """(B, T, C, H, W), (B, T, A), optional (B, A), optional (B, C, H, W) -> encoder features
         (B, T, ...), embeddings (B, T, ...), predictions (B, history_size, ...), the INTACT loss and
-        stats (or None), and the embeddings (B, 1, D) of SplitJEPA's matched frames (or None).
+        stats (or None), the embeddings (B, 1, D) of SplitJEPA's matched frames (or None), and the
+        autoregressive rollout (B, 1 + rollout_steps, D) or None.
 
-        The actor and the matched frames run here, inside forward, so that DDP synchronizes their
-        gradients too."""
+        The actor, rollout, and matched frames run here, inside forward, so that DDP synchronizes
+        their gradients too."""
         pair_emb = None
         if pair_pixels is None:
             feat, emb = self.model.encode_features(pixels)
@@ -719,6 +784,12 @@ class WorldModelStep(nn.Module):
             feat, emb, pair_emb = feat[:, :T], emb[:, :T], emb[:, T:]
         act = self.model.encode_actions(actions)
         pred = self.model.predict(emb[:, : self.history_size], act[:, : self.history_size])
+        rollout = None
+        if self.rollout_steps:
+            # Frozen Eyes Eq. 4: start from the first observed state and grow the context as predicted
+            # states are fed back. Keep gradients through every unrolled step (model.rollout is the
+            # no-grad planner path).
+            rollout = autoregressive_rollout(self.model, emb[:, :1], actions[:, : self.rollout_steps])
         intact = None
         if self.intact is not None:
             # Transition t goes from frame t to t + 1 with action t, after action t - 1 (the block
@@ -727,7 +798,7 @@ class WorldModelStep(nn.Module):
             intact = intent_action_loss(
                 self.model.intent_actor, self.model.encode_actions, emb, prev, actions[:, :-1], **self.intact
             )
-        return feat, emb, pred, intact, pair_emb
+        return feat, emb, pred, intact, pair_emb, rollout
 
 
 def splitjepa_invariance(emb: torch.Tensor, pair_emb: torch.Tensor, d_h: int) -> torch.Tensor:
@@ -834,7 +905,7 @@ def validate(
             with torch.amp.autocast(device_type=device.type, dtype=amp[1], enabled=amp[0]):
                 emb = model.encode_pixels(pixels)
                 pred = model.predict(emb[:, :history_size], model.encode_actions(actions)[:, :history_size])
-                values = {"val_pred_loss": (pred.float() - emb[:, 1:].float()).pow(2).mean().item()}
+                values = {"val_pred_loss": (pred.float() - emb[:, 1 : history_size + 1].float()).pow(2).mean().item()}
                 values.update({f"val_{k}": v.item() for k, v in rollout_mse(model, pixels, actions).items()})
             for k, v in values.items():
                 totals[k] = totals.get(k, 0.0) + v * pixels.size(0)
@@ -851,10 +922,13 @@ def check_resume(
     data_fingerprint: dict[str, object] | None = None,
 ) -> None:
     """Refuse to resume if any setting or dataset property would change the experiment."""
-    mismatches = resume_mismatches(ckpt["args"], vars(args), RESUME_FREE_ARGS, LEGACY_ARGS, REG_ARGS, args.reg)
+    saved_args = dict(ckpt["args"])
+    # Checkpoints from before --state-dim existed used the encoder/state width for both.
+    saved_args.setdefault("state_dim", saved_args.get("embed_dim", args.state_dim))
+    mismatches = resume_mismatches(saved_args, vars(args), RESUME_FREE_ARGS, LEGACY_ARGS, REG_ARGS, args.reg)
     if mismatches:
-        key, saved, current = mismatches[0]
-        raise SystemExit(f"--resume mismatch: checkpoint has {key}={saved!r}, but this run has {key}={current!r}.")
+        key, saved_value, current = mismatches[0]
+        raise SystemExit(f"--resume mismatch: checkpoint has {key}={saved_value!r}, but this run has {key}={current!r}.")
 
     saved_steps = ckpt.get("steps_per_epoch", steps_per_epoch)
     if saved_steps != steps_per_epoch:
@@ -888,7 +962,9 @@ def main() -> None:
     val_dataset = None
     data_path, data_source = resolve_data(args.data)
     hdf5 = {
-        "num_steps": args.history_size + 1, "frameskip": args.frameskip, "img_size": img_size,
+        # One-step supervision needs history_size + 1 states; the rollout needs rollout_steps + 1.
+        "num_steps": max(args.history_size + 1, args.rollout_steps + 1),
+        "frameskip": args.frameskip, "img_size": img_size,
         "return_uint8": device.type == "cuda", **({"prev_action": True} if args.intact else {}),
     }  # fmt: skip
     dataset = HDF5TrajectoryDataset(data_path, **hdf5)
@@ -937,7 +1013,7 @@ def main() -> None:
     model = JEPAWorldModel(
         encoder=encoder,
         action_dim=action_dim,
-        embed_dim=args.embed_dim,
+        embed_dim=args.state_dim,
         history_size=args.history_size,
         representation=args.rep,
         pool=args.pool,
@@ -969,6 +1045,12 @@ def main() -> None:
             else None
         ),
         split_invariant=args.split_invariant,
+        frozen_eyes=args.frozen_eyes,
+        frozen_readout=args.frozen_readout,
+        frozen_grid=args.frozen_grid,
+        frozen_adapter=args.frozen_adapter,
+        frozen_adapter_hidden=args.frozen_adapter_hidden,
+        predictor_head=args.predictor_head,
     ).to(device)
 
     if args.reg == "sigreg":
@@ -1050,7 +1132,7 @@ def main() -> None:
         if args.intact
         else None
     )
-    step_module: nn.Module = WorldModelStep(model, args.history_size, intact_cfg)
+    step_module: nn.Module = WorldModelStep(model, args.history_size, intact_cfg, args.rollout_steps)
     if world_size > 1:
         ignored: list[str] = []
         for attr in ("dsreg_head", "goal_critic", "action_proposer"):
@@ -1120,8 +1202,8 @@ def main() -> None:
                     pair_pixels = batch["pair_pixels"].to(device, non_blocking=True)
                     if pair_pixels.dtype == torch.uint8:
                         pair_pixels = gpu_normalize_pixels(pair_pixels, img_size=img_size)
-                feat, emb, pred_emb, intact, pair_emb = step_module(pixels, actions, prev_action, pair_pixels)
-                pred_loss = (pred_emb.float() - emb[:, 1:].float()).pow(2).mean()
+                feat, emb, pred_emb, intact, pair_emb, rollout = step_module(pixels, actions, prev_action, pair_pixels)
+                pred_loss = (pred_emb.float() - emb[:, 1 : args.history_size + 1].float()).pow(2).mean()
                 # Regularizers measure spread across the batch, so they see the global batch: with
                 # all_gather_with_grad and DDP's gradient averaging this matches single-GPU training.
                 # SplitJEPA's matched frames join the regularized batch as one more frame position.
@@ -1135,6 +1217,12 @@ def main() -> None:
                     reg_loss, reg_stats = reg_fn(emb_all)
 
                 loss = pred_loss + args.reg_weight * reg_loss
+                if rollout is not None:
+                    rollout_loss = (
+                        rollout[:, 1:].float() - emb[:, 1 : args.rollout_steps + 1].float()
+                    ).pow(2).mean()
+                    reg_stats = {**reg_stats, "rollout_loss": rollout_loss.detach()}
+                    loss = loss + args.rollout_weight * rollout_loss
                 if sadl_fn is not None:
                     sadl_loss, sadl_stats = sadl_fn(all_gather_with_grad(feat), emb_all, reg_loss)
                     reg_stats = {**reg_stats, "sadl_loss": sadl_loss.detach(), **sadl_stats}
