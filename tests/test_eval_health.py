@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 
+import pytest
 import torch
 from helpers import _load_recipe, _tiny_encoder
 
@@ -13,11 +14,12 @@ from cleanjepa.hub import save_pretrained
 
 
 def test_latent_geometry_known_answers():
+    torch.manual_seed(0)
     collapsed = torch.randn(128, 1) @ torch.ones(1, 8)
     ranked = latent_geometry(collapsed)
-    assert ranked["effective_rank"].item() == 1.0
-    assert ranked["top1_energy"].item() == 1.0
-    assert ranked["top10_energy"].item() == 1.0
+    assert ranked["effective_rank"].item() == pytest.approx(1.0, abs=1e-5)
+    assert ranked["top1_energy"].item() == pytest.approx(1.0, abs=1e-5)
+    assert ranked["top10_energy"].item() == pytest.approx(1.0, abs=1e-5)
     assert ranked["isotropy"].item() < 0.1
 
     torch.manual_seed(0)
@@ -28,9 +30,11 @@ def test_latent_geometry_known_answers():
 
 
 def test_noise_invariance_known_answers():
+    torch.manual_seed(0)
     x = torch.randn(16, 4)
     same = noise_invariance(x, x.clone())
-    assert same["cosine"].item() == 1.0 and same["mse"].item() == 0.0
+    assert same["cosine"].item() == pytest.approx(1.0, abs=1e-6)
+    assert same["mse"].item() == pytest.approx(0.0, abs=1e-7)
     different = noise_invariance(x, x + 1.0)
     assert different["cosine"].item() < 1.0 and different["mse"].item() > 0.0
 
@@ -39,8 +43,8 @@ def test_rollout_drift_known_answers():
     gt = torch.zeros(1, 4, 2)
     gt[0, :, 0] = torch.arange(4.0)
     same = rollout_drift(gt.clone(), gt, init_steps=1)
-    assert same["mse_mean"].item() == 0.0
-    assert same["cosine_step_1"].item() == 1.0
+    assert same["mse_mean"].item() == pytest.approx(0.0, abs=1e-7)
+    assert same["cosine_step_1"].item() == pytest.approx(1.0, abs=1e-6)
     assert same["identity_mse_mean"].item() > 0.0
     assert "identity_mse_step_3" in same
 

@@ -18,6 +18,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch.utils.data import Dataset, IterableDataset
@@ -119,7 +120,7 @@ def _tensor_to_chw_uint8(tensor: torch.Tensor, img_size: int | None = None) -> t
 
 
 def _pil_to_chw_uint8(pil_img: Any, img_size: int | None = None) -> torch.Tensor:
-    """Convert a PIL Image to a contiguous (3, H, W) uint8 tensor without requiring NumPy."""
+    """Convert a PIL Image to a contiguous (3, H, W) uint8 tensor."""
     rgb = pil_img.convert("RGB")
     if img_size is not None and rgb.size != (img_size, img_size):
         resample = getattr(getattr(rgb, "Resampling", None), "BILINEAR", None)
@@ -127,9 +128,22 @@ def _pil_to_chw_uint8(pil_img: Any, img_size: int | None = None) -> torch.Tensor
             Image = _import_pil()
             resample = getattr(Image, "Resampling", Image).BILINEAR
         rgb = rgb.resize((img_size, img_size), resample=resample)
-    w, h = rgb.size
-    buf = bytearray(rgb.tobytes())
-    return torch.frombuffer(buf, dtype=torch.uint8).reshape(h, w, 3).permute(2, 0, 1).contiguous()
+    return torch.from_numpy(np.array(rgb, dtype=np.uint8, copy=True)).permute(2, 0, 1).contiguous()
+
+
+def _load_image_file(path: Path, img_size: int | None = None) -> torch.Tensor:
+    """Load an image or tensor file (`.pt`/`.pth`, `.npy`, or Pillow image) as `(3, H, W)` uint8."""
+    ext = path.suffix.lower()
+    if ext in {".pt", ".pth"}:
+        tensor = torch.load(path, map_location="cpu", weights_only=True)
+        if not isinstance(tensor, torch.Tensor):
+            raise TypeError(f"Expected a torch.Tensor in {path}, got {type(tensor).__name__}.")
+        return _tensor_to_chw_uint8(tensor, img_size=img_size)
+    if ext == ".npy":
+        return _tensor_to_chw_uint8(torch.from_numpy(np.load(path)), img_size=img_size)
+    Image = _import_pil()
+    with Image.open(path) as pil_img:
+        return _pil_to_chw_uint8(pil_img, img_size=img_size)
 
 
 def _to_chw_uint8(image: Any, img_size: int | None = None) -> torch.Tensor:
@@ -237,24 +251,7 @@ class ImageFolderDataset(Dataset):
         return len(self.samples)
 
     def _load_file(self, path: Path) -> torch.Tensor:
-        ext = path.suffix.lower()
-        if ext in {".pt", ".pth"}:
-            tensor = torch.load(path, map_location="cpu", weights_only=True)
-            if not isinstance(tensor, torch.Tensor):
-                raise TypeError(f"Expected a torch.Tensor in {path}, got {type(tensor).__name__}.")
-            return _tensor_to_chw_uint8(tensor, img_size=self.img_size)
-        if ext == ".npy":
-            try:
-                import numpy as np
-            except ImportError as exc:
-                raise ImportError(
-                    "NumPy is required to load `.npy` files. Install with: pip install numpy"
-                ) from exc
-            arr = np.load(path)
-            return _tensor_to_chw_uint8(torch.from_numpy(arr), img_size=self.img_size)
-        Image = _import_pil()
-        with Image.open(path) as pil_img:
-            return _pil_to_chw_uint8(pil_img, img_size=self.img_size)
+        return _load_image_file(path, img_size=self.img_size)
 
     def __getitem__(self, index: int) -> tuple[Any, int] | Any:
         """Load item `index` as `((3, H, W) uint8 tensor, label)` (or tensor if `return_labels=False`)."""

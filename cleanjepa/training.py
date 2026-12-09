@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -420,6 +421,17 @@ def resolve_amp(amp: str, device: torch.device) -> tuple[bool, torch.dtype, bool
             return True, torch.bfloat16, False
         return True, torch.float16, True
     raise ValueError(f"Unsupported --amp {amp!r}; expected one of 'none', 'bf16', 'fp16'.")
+
+
+def autocast_context(device: torch.device, amp: str) -> AbstractContextManager[Any]:
+    """Return a PyTorch 2.1+ compatible autocast context for CPU/CUDA/MPS evaluation."""
+    if amp not in ("none", "bf16", "fp16"):
+        raise ValueError(f"Unknown amp={amp!r}; expected one of ('none', 'bf16', 'fp16')")
+    if amp == "none" or device.type not in ("cuda", "cpu"):
+        return nullcontext()
+    # PyTorch 2.1 only allows bfloat16 for CPU autocast.
+    amp_dtype = torch.float16 if (amp == "fp16" and device.type == "cuda") else torch.bfloat16
+    return torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=True)
 
 
 def unwrap_model(model: nn.Module) -> nn.Module:

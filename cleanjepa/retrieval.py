@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Iterable, Mapping, Sequence
-from contextlib import AbstractContextManager, nullcontext
 from typing import Any
 
 import torch
@@ -22,24 +21,13 @@ import torch.nn.functional as F
 from torch import nn
 
 from cleanjepa.accel import disable_autocast, gpu_normalize_pixels
+from cleanjepa.training import autocast_context
 from cleanjepa.utils import eval_mode
 
-_VALID_AMPS = ("none", "bf16", "fp16")
 _VISION_KEYS = ("pixels", "image", "images", "pixel_values", "video", "videos", "clip", "clips")
 _TEXT_KEYS = ("input_ids", "text_ids", "tokens")
 _MASK_KEYS = ("attention_mask", "text_mask", "mask")
 _LABEL_KEYS = ("label", "labels", "target", "targets")
-
-
-def _autocast_context(device: torch.device, amp: str) -> AbstractContextManager[Any]:
-    """Return an autocast context compatible with PyTorch 2.1 CPU/CUDA/MPS."""
-    if amp not in _VALID_AMPS:
-        raise ValueError(f"Unknown amp={amp!r}; expected one of {_VALID_AMPS}")
-    if amp == "none" or device.type not in ("cuda", "cpu"):
-        return nullcontext()
-    # PyTorch 2.1 only allows bfloat16 for CPU autocast.
-    amp_dtype = torch.float16 if (amp == "fp16" and device.type == "cuda") else torch.bfloat16
-    return torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=True)
 
 
 def _unpack_multimodal_batch(
@@ -200,12 +188,11 @@ def encode_text_features(
     Returns:
         `(B, D)` float32 tensor on CPU.
     """
-    if amp not in _VALID_AMPS:
-        raise ValueError(f"Unknown amp={amp!r}; expected one of {_VALID_AMPS}")
     dev = torch.device(device)
+    autocast_context(dev, amp)
     ids_in = input_ids.to(device=dev, dtype=torch.long)
     mask_in = attention_mask.to(device=dev) if attention_mask is not None else None
-    with eval_mode(model), torch.no_grad(), _autocast_context(dev, amp):
+    with eval_mode(model), torch.no_grad(), autocast_context(dev, amp):
         feats = _encode_text_latent(model, ids_in, mask_in)
     return feats.detach().float().cpu()
 
@@ -241,10 +228,8 @@ def extract_multimodal_features(
             - `txt_feats`: `(N, D)` float32 tensor.
             - `labels`: `(N,)` int64 tensor (`-1` when the dataloader omits labels).
     """
-    if amp not in _VALID_AMPS:
-        raise ValueError(f"Unknown amp={amp!r}; expected one of {_VALID_AMPS}")
-
     dev = torch.device(device)
+    autocast_context(dev, amp)
     img_size = _vision_img_size(model)
     vis_chunks: list[torch.Tensor] = []
     txt_chunks: list[torch.Tensor] = []
@@ -257,7 +242,7 @@ def extract_multimodal_features(
             ids_in = input_ids.to(device=dev, dtype=torch.long)
             mask_in = attention_mask.to(device=dev) if attention_mask is not None else None
 
-            with _autocast_context(dev, amp):
+            with autocast_context(dev, amp):
                 v_feat = _encode_vision_latent(model, vis_in, use_predictor=use_predictor)
                 t_feat = _encode_text_latent(model, ids_in, mask_in)
 

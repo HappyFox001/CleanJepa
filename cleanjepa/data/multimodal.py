@@ -25,9 +25,7 @@ from torch.utils.data import Dataset, IterableDataset
 from cleanjepa.configs.schema import DataConfig
 from cleanjepa.data.vision import (
     _as_data_mapping,
-    _import_pil,
-    _pil_to_chw_uint8,
-    _tensor_to_chw_uint8,
+    _load_image_file,
     _to_chw_uint8,
 )
 
@@ -309,23 +307,7 @@ def _load_image_entry(entry: Any, *, image_root: Path | None, img_size: int | No
             path = image_root / path
         if not path.is_file():
             raise FileNotFoundError(f"Image file referenced by manifest does not exist: {path}")
-        ext = path.suffix.lower()
-        if ext in {".pt", ".pth"}:
-            tensor = torch.load(path, map_location="cpu", weights_only=True)
-            if not isinstance(tensor, torch.Tensor):
-                raise TypeError(f"Expected a torch.Tensor in {path}, got {type(tensor).__name__}.")
-            return _tensor_to_chw_uint8(tensor, img_size=img_size)
-        if ext == ".npy":
-            try:
-                import numpy as np
-            except ImportError as exc:
-                raise ImportError(
-                    "NumPy is required to load `.npy` files. Install with: pip install numpy"
-                ) from exc
-            return _tensor_to_chw_uint8(torch.from_numpy(np.load(path)), img_size=img_size)
-        Image = _import_pil()
-        with Image.open(path) as pil_img:
-            return _pil_to_chw_uint8(pil_img, img_size=img_size)
+        return _load_image_file(path, img_size=img_size)
     return _to_chw_uint8(entry, img_size=img_size)
 
 

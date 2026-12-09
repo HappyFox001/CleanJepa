@@ -16,6 +16,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch.utils.data import Dataset
@@ -23,6 +24,7 @@ from torch.utils.data import Dataset
 from cleanjepa.configs.schema import DataConfig
 from cleanjepa.data.hub import resolve_data
 from cleanjepa.data.vision import _as_data_mapping
+from cleanjepa.masking.multiview import random_resized_crop_batch
 
 _VIDEO_EXTENSIONS = frozenset({".mp4", ".avi", ".mov", ".mkv", ".webm", ".m4v"})
 _TENSOR_CLIP_EXTENSIONS = frozenset({".pt", ".pth", ".npy"})
@@ -30,29 +32,6 @@ _SUPPORTED_CLIP_EXTENSIONS = _VIDEO_EXTENSIONS | _TENSOR_CLIP_EXTENSIONS
 _VALID_VIDEO_SOURCES = ("hdf5", "video_folder", "synthetic")
 _VALID_BACKENDS = ("auto", "av", "decord", "torchvision")
 _VALID_SAMPLINGS = ("uniform", "center", "start")
-
-
-def _parse_size(size: int | tuple[int, int]) -> tuple[int, int]:
-    if isinstance(size, int):
-        h, w = size, size
-    elif isinstance(size, (tuple, list)) and len(size) == 2:
-        h, w = int(size[0]), int(size[1])
-    else:
-        raise ValueError(f"Expected int or (H, W) tuple for size, got {size!r}.")
-    if h < 1 or w < 1:
-        raise ValueError(f"Output size must be positive, got ({h}, {w}).")
-    return h, w
-
-
-def _validate_bounds(
-    name: str, bounds: tuple[float, float], *, upper: float | None = None
-) -> tuple[float, float]:
-    if len(bounds) != 2:
-        raise ValueError(f"{name} must be a 2-tuple (min, max), got {bounds!r}.")
-    lo, hi = float(bounds[0]), float(bounds[1])
-    if lo <= 0.0 or lo > hi or (upper is not None and hi > upper):
-        raise ValueError(f"Invalid {name}={bounds!r}.")
-    return lo, hi
 
 
 def _sample_frame_indices(
@@ -352,15 +331,8 @@ class VideoClipDataset(Dataset):
                 img_size=self.img_size,
             )
         if ext == ".npy":
-            try:
-                import numpy as np
-            except ImportError as exc:
-                raise ImportError(
-                    "NumPy is required to load `.npy` clip files. Install with: pip install numpy"
-                ) from exc
-            arr = np.load(path)
             return _normalize_clip_tensor(
-                torch.from_numpy(arr),
+                torch.from_numpy(np.load(path)),
                 num_frames=self.num_frames,
                 frame_stride=self.frame_stride,
                 sampling=self.sampling,
@@ -434,7 +406,6 @@ class HDF5VideoClipDataset(Dataset):
                 "`h5py` and `hdf5plugin` are required for HDF5VideoClipDataset. "
                 "Install with: pip install 'cleanjepa[wm]'"
             ) from exc
-        import numpy as np
 
         self.path = str(path)
         self.num_frames = int(num_frames)
@@ -747,65 +718,11 @@ def gpu_video_random_resized_crop(
         )
     if layout not in ("btchw", "bcthw"):
         raise ValueError(f"Unknown layout={layout!r}; expected 'btchw' or 'bcthw'.")
-    if not 0.0 <= hflip_prob <= 1.0:
-        raise ValueError(f"hflip_prob must be in [0, 1], got {hflip_prob}.")
-
-    out_h, out_w = _parse_size(size)
-    s_lo, s_hi = _validate_bounds("scale", scale, upper=1.0)
-    r_lo, r_hi = _validate_bounds("ratio", ratio)
 
     B, d1, d2, H, W = clips.shape
-    device = clips.device
-
-    if clips.dtype == torch.uint8:
-        x = clips.to(dtype=torch.float32).mul_(1.0 / 255.0)
-        out_dtype = torch.float32
-    elif clips.is_floating_point():
-        x = clips
-        out_dtype = clips.dtype
-    else:
-        x = clips.to(dtype=torch.float32)
-        out_dtype = torch.float32
-
-    gen_dev = generator.device if generator is not None else device
-    u = torch.rand((5, B), dtype=torch.float32, device=gen_dev, generator=generator)
-    if u.device != device:
-        u = u.to(device=device)
-    u_scale, u_ratio, u_x, u_y, u_flip = u.unbind(0)
-
-    area = (s_lo + u_scale * (s_hi - s_lo)) * float(H * W)
-    log_r_lo, log_r_hi = math.log(r_lo), math.log(r_hi)
-    aspect = torch.exp(log_r_lo + u_ratio * (log_r_hi - log_r_lo))
-
-    cw = torch.sqrt(area * aspect).clamp(min=1.0, max=float(W))
-    ch = torch.sqrt(area / aspect).clamp(min=1.0, max=float(H))
-
-    sx = cw / float(W)
-    sy = ch / float(H)
-    tx = 2.0 * u_x * (1.0 - sx) + sx - 1.0
-    ty = 2.0 * u_y * (1.0 - sy) + sy - 1.0
-    sx_signed = torch.where(u_flip < hflip_prob, -sx, sx)
-
-    base_x = torch.linspace(
-        -1.0 + 1.0 / out_w, 1.0 - 1.0 / out_w, out_w, device=device, dtype=torch.float32
-    )
-    base_y = torch.linspace(
-        -1.0 + 1.0 / out_h, 1.0 - 1.0 / out_h, out_h, device=device, dtype=torch.float32
-    )
-
-    gx = sx_signed.view(B, 1, 1) * base_x.view(1, 1, out_w) + tx.view(B, 1, 1)
-    gy = sy.view(B, 1, 1) * base_y.view(1, out_h, 1) + ty.view(B, 1, 1)
-    grid = torch.stack((gx.expand(B, out_h, out_w), gy.expand(B, out_h, out_w)), dim=-1)
-
     # Fold (T, C) or (C, T) into channels: preserves exact memory order in both layouts.
-    flat = x.reshape(B, d1 * d2, H, W)
-    needs_fp32_sample = flat.dtype not in (torch.float32, torch.float64) and device.type == "cpu"
-    x_sample = flat.to(dtype=torch.float32) if needs_fp32_sample else flat
-    if grid.dtype != x_sample.dtype:
-        grid = grid.to(dtype=x_sample.dtype)
-
-    sampled = F.grid_sample(
-        x_sample, grid, mode="bilinear", padding_mode="border", align_corners=False
+    flat = clips.reshape(B, d1 * d2, H, W)
+    cropped = random_resized_crop_batch(
+        flat, size, scale=scale, ratio=ratio, hflip_prob=hflip_prob, generator=generator
     )
-    out = sampled.reshape(B, d1, d2, out_h, out_w)
-    return out.to(dtype=out_dtype) if out.dtype != out_dtype else out
+    return cropped.reshape(B, d1, d2, cropped.shape[-2], cropped.shape[-1])

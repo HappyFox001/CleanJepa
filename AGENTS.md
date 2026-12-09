@@ -26,7 +26,7 @@ cleanjepa/            # Library: clean PyTorch modeling core + lightweight unive
   accel.py            # Fast math, determinism, compile, fused AdamW, GPU pixel normalization
   checkpoint.py       # Legacy v1 world-model checkpoints: build_world_model, load_world_model
   hub/                # cleanjepa/v2 safetensors Hub format (bundle.py) and official Meta loaders (official.py)
-  probes.py           # Frozen feature/token extraction, kNN, linear, attentive, and dense probes
+  probes/             # Frozen feature/token/grid extraction, kNN, linear, attentive, and dense probes
   retrieval.py        # Multimodal retrieval (R@k, MedR) and zero-shot classification evaluation
   disentangle.py      # Post-hoc rotations of a frozen representation (DSReg, SplitJEPA), recovery scores
   distributed.py      # DDP setup and the differentiable all-gather
