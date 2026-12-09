@@ -83,7 +83,9 @@ LeWM (`lucas-maes/le-wm` at 8edfeb3, `config/train/lewm.yaml`, `jepa.py`, `train
   - Data: the official loader reads stable-worldmodel Pusht windows with `frameskip: 5`,
     `history_size: 3`, and the `proprio`/`state` columns, and splits 90/10 over windows. CleanJepa
     reads HDF5 `pixels`/`action` only, keeps the same frameskip/history defaults, and holds out 10%
-    of episodes (`--val-fraction 0.1`) instead of windows.
+    of episodes (`--val-fraction 0.1`) instead of windows. The Push-T file replays each
+    demonstration many times with different noise, from the same start `state`; `--val-group-key
+    state` holds out whole demonstrations, so that no replay of a validation episode is trained on.
   - Defaults: the official run is 100 epochs, bf16, batch 128. CleanJepa's parser defaults are 10
     epochs and `--amp none`; the `lewm` preset sets only the model choices. The shared settings
     match: AdamW 5e-5 with 1e-3 weight decay, gradient clip 1, and SIGReg weight 0.09 with 17 knots
@@ -246,6 +248,7 @@ from cleanjepa.data import (
     HDF5PairDataset,
     HDF5TrajectoryDataset,
     PairEpochSampler,
+    episode_groups,
     resolve_data,
     split_episodes,
 )
@@ -270,7 +273,7 @@ RESUME_FREE_ARGS = {
 # Values that checkpoints saved before these flags existed were trained with.
 LEGACY_ARGS = {
     "factorized": False, "no_projector": False, "sigreg_quadrature": "hermite", "val_fraction": 0.0, "val_split_seed": 0,
-    "projector_act": "silu", "vicreg_std_correction": 0, "sadl_weight": 0.0, "intact": False,
+    "val_group_key": "", "projector_act": "silu", "vicreg_std_correction": 0, "sadl_weight": 0.0, "intact": False,
     "intact_local_weight": 0.1, "intact_goal_weight": 0.05, "intact_mode": "goal_displacement", "intact_hidden": 1024,
     "intact_depth": 3, "dsreg": False, "dsreg_lr": 1e-2, "dsreg_k": 32, "dsreg_ridge": 1e-3, "dsreg_anchors": 256,
     "dsreg_obs_size": 16, "dsreg_momentum": 0.99, "dsreg_refit": 512, "dsreg_refit_steps": 1000, "dsreg_refit_restarts": 4,
@@ -358,6 +361,7 @@ WM_LEGACY_FIELDS: dict[str, str] = {
     "data.history_size": "history_size",
     "data.val_fraction": "val_fraction",
     "data.val_split_seed": "val_split_seed",
+    "data.val_group_key": "val_group_key",
     "data.val_batches": "val_batches",
     "system.amp": "amp",
     "system.compile": "compile",
@@ -536,8 +540,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--patch-size", type=int, default=14)
     p.add_argument("--history-size", type=int, default=3)
     p.add_argument("--frameskip", type=int, default=5)
-    p.add_argument("--val-fraction", type=float, default=0.1, help="Share of episodes held out for validation (0 = none).")
+    p.add_argument("--val-fraction", type=float, default=0.1,
+                   help="Share of episodes (or of --val-group-key groups) held out for validation (0 = none).")  # fmt: skip
     p.add_argument("--val-split-seed", type=int, default=0, help="Fixes which episodes are held out, independent of --seed.")
+    p.add_argument("--val-group-key", type=str, default="",
+                   help="Hold out whole groups of episodes that start alike in this column (e.g. state, for the "
+                        "replays of one demonstration in LeWM's Push-T file); empty: every episode alone.")  # fmt: skip
     p.add_argument("--val-batches", type=int, default=20, help="Validation batches evaluated after each epoch.")
     # Architecture / composition
     p.add_argument(
@@ -894,7 +902,8 @@ def main() -> None:
     dataset = HDF5TrajectoryDataset(data_path, **hdf5)
     train_eps = None
     if args.val_fraction > 0:
-        train_eps, val_eps = split_episodes(dataset.all_episodes, args.val_fraction, args.val_split_seed)
+        groups = episode_groups(data_path, args.val_group_key) if args.val_group_key else None
+        train_eps, val_eps = split_episodes(dataset.all_episodes, args.val_fraction, args.val_split_seed, groups)
         dataset = HDF5TrajectoryDataset(data_path, episodes=train_eps, **hdf5)
         val_dataset = HDF5TrajectoryDataset(data_path, episodes=val_eps, **hdf5)
     if args.splitjepa:

@@ -7,6 +7,7 @@ from cleanjepa.data.hub import resolve_data
 from cleanjepa.data.pairs import HDF5PairDataset, PairEpochSampler
 from cleanjepa.data.trajectory import (
     HDF5TrajectoryDataset,
+    episode_groups,
     split_episodes,
 )
 from cleanjepa.data.video import (
@@ -46,6 +47,7 @@ __all__ = [
     "WebDatasetImageLoader",
     "build_image_dataset",
     "build_video_dataset",
+    "episode_groups",
     "gpu_color_jitter",
     "gpu_multiview_crop",
     "gpu_random_resized_crop",

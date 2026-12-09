@@ -8,7 +8,8 @@ success rate comparable in protocol to the paper's planning results:
      (step_idx <= L - goal_offset - 1). With `rng = np.random.default_rng(seed)`, the starts are
      `valid[rng.choice(len(valid) - 1, size=num_tasks, replace=False)]`, sorted. The "- 1" means the
      last valid row is never chosen; it is kept on purpose so the same seed picks the same tasks as
-     LeWM (see `select_starts`).
+     LeWM (see `select_starts`). With `episodes` (`eval_plan.py --held-out`), only rows of those
+     episodes are valid; LeWM draws from every episode of the file, those trained on included.
   2. Environments. `swm.World(env_name, num_envs=num_tasks, image_shape=(img, img),
      max_episode_steps=2 * budget)` runs all tasks in parallel. `world.evaluate` resets each env to
      the start row's `state` and sets the goal state from the row `goal_offset` steps later (the
@@ -44,6 +45,7 @@ Remaining differences from LeWM's eval.py:
 from __future__ import annotations
 
 import os
+from collections.abc import Collection
 from typing import TYPE_CHECKING
 
 import torch
@@ -77,7 +79,12 @@ EVAL_COLUMNS = ("pixels", "state", "proprio", "action")
 
 
 def select_starts(
-    episode_idx: np.ndarray, step_idx: np.ndarray, goal_offset: int, num_eval: int, seed: int
+    episode_idx: np.ndarray,
+    step_idx: np.ndarray,
+    goal_offset: int,
+    num_eval: int,
+    seed: int,
+    episodes: Collection[int] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Pick evaluation start rows exactly as LeWM's eval.py does.
 
@@ -91,6 +98,7 @@ def select_starts(
         goal_offset: Steps between start and goal.
         num_eval: Number of tasks.
         seed: Seed of `np.random.default_rng`.
+        episodes: Optional episode ids to draw from (e.g. those held out from training).
 
     Returns:
         (rows, episodes, start_steps): (num_eval,) int arrays, sorted by row.
@@ -101,7 +109,10 @@ def select_starts(
     _, ep_index = np.unique(episode_idx, return_inverse=True)
     max_step = np.zeros(ep_index.max() + 1, dtype=step_idx.dtype)
     np.maximum.at(max_step, ep_index, step_idx)
-    valid = np.nonzero(step_idx <= max_step[ep_index] - goal_offset)[0]  # L - goal_offset - 1 = max_step - goal_offset
+    valid = step_idx <= max_step[ep_index] - goal_offset  # L - goal_offset - 1 = max_step - goal_offset
+    if episodes is not None:
+        valid &= np.isin(episode_idx, np.asarray(list(episodes)))
+    valid = np.nonzero(valid)[0]
     if len(valid) - 1 < num_eval:
         raise ValueError(
             f"Only {max(len(valid) - 1, 0)} selectable start states ({len(valid)} valid; LeWM's sampler never "
@@ -236,6 +247,7 @@ class SwmPlanningWorld(PlanningWorld):
         receding_horizon: Blocks executed per plan.
         img_size: Env render size (frames are resized to the model's).
         seed: Seeds the start selection.
+        episodes: Optional episode ids the tasks are drawn from (default: all).
     """
 
     kind = "plan_swm"
@@ -251,6 +263,7 @@ class SwmPlanningWorld(PlanningWorld):
         receding_horizon: int = 5,
         img_size: int = 224,
         seed: int = 42,
+        episodes: Collection[int] | None = None,
     ):
         import h5py
         import hdf5plugin  # noqa: F401
@@ -264,7 +277,7 @@ class SwmPlanningWorld(PlanningWorld):
             ep_ids = f["episode_idx" if "episode_idx" in f else "ep_idx"][:]
             steps = f["step_idx"][:]
             self.action_dim = int(f["action"].shape[-1])
-        self.rows, self.episodes, self.starts = select_starts(ep_ids, steps, goal_offset, num_tasks, seed)
+        self.rows, self.episodes, self.starts = select_starts(ep_ids, steps, goal_offset, num_tasks, seed, episodes)
         self.protocol = {
             "env_name": self.env_name, "goal_offset": goal_offset, "receding_horizon": receding_horizon,
             "action_block": action_block, "img_size": img_size, "history_len": 1,

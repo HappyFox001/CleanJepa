@@ -213,6 +213,7 @@ class WMDataConfig:
     history_size: int = 3
     val_fraction: float = 0.1
     val_split_seed: int = 0
+    val_group_key: str = ""
     val_batches: int = 20
 
 

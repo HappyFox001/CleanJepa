@@ -9,6 +9,7 @@ import pytest
 import torch
 from helpers import _load_recipe, _NormalizedDataset, _placeholder_data, _toy_args, _train
 
+from cleanjepa import file_fingerprint
 from cleanjepa.accel import IMAGENET_MEAN, IMAGENET_STD
 from cleanjepa.checkpoint import (
     CHECKPOINT_FORMAT,
@@ -19,6 +20,7 @@ from cleanjepa.checkpoint import (
     resolve_config,
     save_world_model,
 )
+from cleanjepa.data import split_episodes
 from cleanjepa.planners import MPCPolicy
 from cleanjepa.worlds import Grid9PlanningWorld
 from cleanjepa.worlds.swm import STATE_CALLABLES, HDF5EvalDataset, SwmPolicyAdapter, select_starts
@@ -113,6 +115,12 @@ def test_select_starts_matches_lewm_sampler():
     assert rows.tolist() == np.sort(valid[np.random.default_rng(42).choice(4, size=2, replace=False)]).tolist()
     with pytest.raises(ValueError, match="Only 4 selectable start states"):
         select_starts(episodes, steps, goal_offset=1, num_eval=5, seed=0)
+    # Drawn from episode 9 only, the valid rows are [4, 5], and the sampler again skips the last one.
+    for seed in range(5):
+        rows, eps, _ = select_starts(episodes, steps, goal_offset=1, num_eval=1, seed=seed, episodes=[9])
+        assert rows.tolist() == [4] and eps.tolist() == [9]
+    with pytest.raises(ValueError, match="Only 1 selectable start states"):
+        select_starts(episodes, steps, goal_offset=1, num_eval=2, seed=0, episodes=[9])
 
 
 def test_hdf5_eval_dataset_serves_exact_rows(tmp_path):
@@ -302,6 +310,58 @@ def test_eval_plan_swm_dry_run_and_closed_loop(monkeypatch, tmp_path, capsys):
     assert "random/success_rate" not in result["metrics"]  # swm worlds have no random baseline.
     # Each plan covers 5 blocks x 5 steps = 25 env steps, so 6 steps need a single planner call.
     assert result["planner_calls"] == 1
+
+
+def test_eval_plan_held_out_draws_tasks_from_validation_episodes(monkeypatch, tmp_path, capsys):
+    h5py = pytest.importorskip("h5py")
+    pytest.importorskip("hdf5plugin")
+    np = pytest.importorskip("numpy")
+    train_wm = _load_recipe("train_wm")
+    monkeypatch.setattr(train_wm, "HDF5TrajectoryDataset", _NormalizedDataset)
+    _train(monkeypatch, train_wm, "--data", _placeholder_data(tmp_path), "--epochs", "1", "--save-dir", str(tmp_path))
+    # Six 27-step episodes (two starts each with a goal 25 steps later), replays of two demonstrations:
+    # episodes 0, 2, and 4 start from the state of row 0, episodes 1, 3, and 5 from that of row 27.
+    data = _write_eval_h5(tmp_path / "data.h5", lengths=(27,) * 6, episode_ids=range(6))
+    with h5py.File(data, "r+") as f:
+        state = f["state"][:]
+        state[::27] = state[[0, 27] * 3]
+        f["state"][...] = state
+    eval_plan, out = _load_recipe("eval_plan"), tmp_path / "result.json"
+    runs = iter(range(10))
+
+    def held_out_tasks(**changes):
+        """Episodes of the --held-out tasks, as if the checkpoint had trained on `data` with these settings."""
+        payload = torch.load(tmp_path / "epoch_01.pt", map_location="cpu")
+        payload["args"].update(val_fraction=0.5, val_split_seed=0, val_group_key="state")
+        payload["data_fingerprint"] = file_fingerprint(data)
+        for key, value in changes.items():
+            (payload if key == "data_fingerprint" else payload["args"])[key] = value
+        ckpt = tmp_path / f"trained_on_data_{next(runs)}.pt"
+        torch.save(payload, ckpt)
+        argv = ["--env", "pusht", "--ckpt", str(ckpt), "--data", data, "--num-eval", "3", "--held-out", "--dry-run"]
+        eval_plan.main([*argv, "--out", str(out)])
+        result = json.loads(out.read_text())
+        assert result["config"]["held_out"] is True
+        return result["config"]["tasks"]["episodes"]
+
+    def tasks_from(episodes):
+        """Episodes of the tasks that LeWM's sampler (seed 42) draws from these episodes only."""
+        return select_starts(np.repeat(range(6), 27), np.tile(range(27), 6), 25, 3, 42, episodes)[1].tolist()
+
+    # Half of the two demonstrations is held out: the one drawn first, demonstrations ordered by first episode.
+    held = int(torch.randperm(2, generator=torch.Generator().manual_seed(0))[0])
+    assert held_out_tasks() == tasks_from([held, held + 2, held + 4]) != tasks_from(None)
+    # A checkpoint split without groups held out 3 of the 6 episodes, whichever demonstration they replay.
+    assert held_out_tasks(val_group_key="") == tasks_from(split_episodes(range(6), 0.5)[1])
+    with pytest.raises(SystemExit, match="another file"):
+        held_out_tasks(data_fingerprint={"size": 0, "sampled_sha256": "0"})
+    with pytest.raises(SystemExit, match="held out no episodes"):
+        held_out_tasks(val_fraction=0.0)
+    with pytest.raises(SystemExit, match="no column 'pos'"):
+        held_out_tasks(val_group_key="pos")
+    with pytest.raises(SystemExit):
+        eval_plan.parse_args(["--env", "grid9-l1", "--held-out"])
+    assert "--held-out applies to the swm worlds" in capsys.readouterr().err
 
 
 def _small_cfg(**overrides):

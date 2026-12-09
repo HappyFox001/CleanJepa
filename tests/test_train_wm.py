@@ -190,7 +190,9 @@ def test_resume_refuses_an_inference_only_export(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "changed", [["--factorized"], ["--lr", "0.01"], ["--epochs", "3"], ["--seed", "1"], ["--sigreg-quadrature", "hermite"]]
+    "changed",
+    [["--factorized"], ["--lr", "0.01"], ["--epochs", "3"], ["--seed", "1"], ["--sigreg-quadrature", "hermite"],
+     ["--val-group-key", "pos"]],
 )
 def test_resume_rejects_changed_experiment(monkeypatch, tmp_path, changed):
     train_wm = _load_recipe("train_wm")
@@ -349,6 +351,34 @@ def test_train_wm_holds_out_episodes_and_logs_validation(monkeypatch, tmp_path):
     resume = ["--data", str(data), "--frameskip", "1", "--epochs", "2", "--resume", str(tmp_path / "old.pt")]
     with pytest.raises(SystemExit, match="val_fraction"):
         _train(monkeypatch, train_wm, *resume)
+
+
+def test_train_wm_holds_out_whole_groups(monkeypatch, tmp_path):
+    h5py = pytest.importorskip("h5py")
+    pytest.importorskip("hdf5plugin")
+    np = pytest.importorskip("numpy")
+    data = tmp_path / "replays.h5"
+    _write_square_h5(data)  # 12 episodes of 30 steps.
+    with h5py.File(data, "r+") as f:
+        pos = f["pos"][:]
+        pos[::30] = pos[::30][np.arange(12) % 4]  # Episode e starts where episode e % 4 does: 4 groups of 3.
+        f["pos"][...] = pos
+    train_wm, split = _load_recipe("train_wm"), []
+
+    class Recorded(train_wm.HDF5TrajectoryDataset):
+        def __init__(self, path, episodes=None, **kwargs):
+            split.append(None if episodes is None else [int(e) for e in episodes])
+            super().__init__(path, episodes=episodes, **kwargs)
+
+    monkeypatch.setattr(train_wm, "HDF5TrajectoryDataset", Recorded)
+    args = ["--data", str(data), "--frameskip", "1", "--epochs", "1", "--val-fraction", "0.25", "--val-group-key", "pos"]
+    _train(monkeypatch, train_wm, *args, "--save-dir", str(tmp_path / "run"))
+    # A quarter of the groups is held out: the group drawn first, groups ordered by their first episode.
+    _, train, val = split
+    held = int(torch.randperm(4, generator=torch.Generator().manual_seed(0))[0])
+    assert val == [held, held + 4, held + 8] and train == sorted(set(range(12)) - set(val))
+    ckpt = torch.load(tmp_path / "run" / "epoch_01.pt", map_location="cpu")
+    assert ckpt["args"]["val_group_key"] == "pos" and ckpt["steps_per_epoch"] == 9 * 27 // 8
 
 
 def test_presets_compose_and_explicit_flags_win(monkeypatch):
