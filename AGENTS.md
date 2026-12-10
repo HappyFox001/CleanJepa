@@ -18,7 +18,7 @@ cleanjepa/            # Library: clean PyTorch modeling core + lightweight unive
   models/             # ViT, VideoViT, DINOv2, MultimodalJEPA, predictors, JEPAWorldModel, LeWAM
   masking/            # Multi-block 2D/3D maskers and multi-view generators
   optim/              # Muon/LARS optimizers, WSD/cosine/WD/EMA/loss-weight schedules
-  regularizers/       # SIGReg, RDMReg, VICReg, SADL, DSReg rotation head, EMA target encoder
+  regularizers/       # SIGReg, RDMReg, VICReg, VISReg, SADL, DSReg rotation head, EMA target encoder
   systems/            # Activation checkpointing, FSDP2 wrapper, optional Triton kernels (SIGReg, RDMReg, 3D RoPE)
   planners/           # CEM, MPPI, gradient planner, LeWAM planner, MPC policy, build_planner
   data/               # Image, video, multimodal, and HDF5 datasets; --data resolution (local/Hub)

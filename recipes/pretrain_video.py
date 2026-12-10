@@ -12,7 +12,7 @@ flat, explicit PyTorch training loop:
      with a linear momentum schedule alongside AdamW or Muon and Cosine / WSD schedules.
 
   2. **V-JEPA 3D masked prediction + Anti-Collapse** (`masking.name=multiblock_3d`,
-     `objective.name=sigreg|rdmreg|vicreg`):
+     `objective.name=sigreg|rdmreg|vicreg|visreg`):
      Trains without an EMA teacher by pairing masked 3D tubelet prediction with `SIGReg` (LeJEPA,
      Balestriero & LeCun, 2025), `RDMReg` (Rectified LpJEPA, via non-negative `MLPProjector`), or
      `VICReg` (Bardes et al., 2022) applied to projected clip representations.

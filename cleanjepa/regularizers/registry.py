@@ -4,6 +4,7 @@ Built-in objectives:
   - `sigreg`: `SIGReg` (LeJEPA / LeWM Epps-Pulley isotropic Gaussian regularizer)
   - `rdmreg`: `RDMReg` (Rectified LpJEPA / LpWM generalized Gaussian regularizer)
   - `vicreg`: `VICReg` (variance + covariance regularizer)
+  - `visreg`: `VISReg` (scale + sliced-Wasserstein shape + center regularizer toward N(0, I))
   - `dsreg`: `DSReg` (orthogonal rotation head for disentangled coordinates)
   - `sadl`: `SADL` (encoder-to-latent information bridge wrapping an output regularizer)
   - `ema`: `EMAEncoder` (exponential moving average target encoder; requires `online_encoder`)
@@ -24,6 +25,7 @@ from cleanjepa.regularizers.rdmreg import RDMReg
 from cleanjepa.regularizers.sadl import SADL
 from cleanjepa.regularizers.sigreg import SIGReg
 from cleanjepa.regularizers.vicreg import VICReg
+from cleanjepa.regularizers.visreg import VISReg
 
 ObjectiveBuilder = Callable[[Mapping[str, object]], nn.Module]
 
@@ -120,6 +122,16 @@ def _build_vicreg(cfg: Mapping[str, object]) -> nn.Module:
     )
 
 
+def _build_visreg(cfg: Mapping[str, object]) -> nn.Module:
+    return VISReg(
+        num_proj=int(cfg.get("num_proj", 2048)),
+        scale_weight=float(cfg.get("scale_weight", 1.0)),
+        shape_weight=float(cfg.get("shape_weight", 1.0)),
+        center_weight=float(cfg.get("center_weight", 1.0)),
+        eps=float(cfg.get("eps", 1e-6)),
+    )
+
+
 def _build_dsreg(cfg: Mapping[str, object]) -> nn.Module:
     return DSReg(
         dim=int(cfg["dim"]),
@@ -160,6 +172,7 @@ def _build_ema(cfg: Mapping[str, object]) -> nn.Module:
 register_objective("sigreg", _build_sigreg)
 register_objective("rdmreg", _build_rdmreg)
 register_objective("vicreg", _build_vicreg)
+register_objective("visreg", _build_visreg)
 register_objective("dsreg", _build_dsreg)
 register_objective("sadl", _build_sadl)
 register_objective("ema", _build_ema)

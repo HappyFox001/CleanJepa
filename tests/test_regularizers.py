@@ -2,6 +2,7 @@
 
 import math
 import os
+import statistics
 import subprocess
 import sys
 from pathlib import Path
@@ -11,7 +12,7 @@ import torch
 from helpers import _exact_epps_pulley, _tiny_encoder
 from torch import nn
 
-from cleanjepa import DSReg, EMAEncoder, RDMReg, SIGReg, VICReg
+from cleanjepa import DSReg, EMAEncoder, RDMReg, SIGReg, VICReg, VISReg
 
 
 def test_rdmreg_vicreg_and_ema():
@@ -50,7 +51,9 @@ def test_vicreg_matches_hand_computation(correction):
     assert torch.isfinite(reg(x[:1])[0])
 
 
-@pytest.mark.parametrize("make_reg", [lambda: SIGReg(num_proj=8), lambda: RDMReg(num_proj=8), VICReg])
+@pytest.mark.parametrize(
+    "make_reg", [lambda: SIGReg(num_proj=8), lambda: RDMReg(num_proj=8), VICReg, lambda: VISReg(num_proj=8)]
+)
 @pytest.mark.parametrize("shape", [(8, 16), (8, 2, 16), (8, 2, 4, 16)])
 def test_regularizers_stay_fp32_under_autocast(make_reg, shape):
     reg = make_reg()
@@ -70,6 +73,100 @@ def test_regularizers_stay_fp32_under_autocast(make_reg, shape):
     assert torch.equal(loss, expected)
     loss.backward()
     assert torch.isfinite(x.grad).all()
+
+
+def _visreg_algorithm1(z: torch.Tensor, proj: torch.Tensor) -> torch.Tensor:
+    """Line-by-line transcription of VISReg's Algorithm 1 (arXiv:2606.02572) for z: (N, D)."""
+    mean = z.mean(dim=0)
+    loss_center = mean.pow(2).mean()
+    z_cent = z - mean
+    std = z_cent.pow(2).mean(dim=0).sqrt()
+    loss_scale = (1 - std).pow(2).mean()
+    z_norm = z_cent / std.detach()
+    p_sorted = (z_norm @ proj).sort(dim=0).values
+    n = z.size(0)
+    target = torch.special.ndtri(torch.arange(1, n + 1, dtype=torch.float64) / (n + 1)).float()
+    loss_shape = (p_sorted - target[:, None]).pow(2).mean()
+    return loss_scale + loss_shape + loss_center
+
+
+def test_visreg_matches_algorithm1_values_and_gradients():
+    gen = torch.Generator().manual_seed(0)
+    z = (1.5 * torch.randn(64, 12, generator=gen) + 0.3).requires_grad_(True)
+    torch.manual_seed(3)
+    ours, stats = VISReg(num_proj=96, eps=0.0)(z)
+    (grad_ours,) = torch.autograd.grad(ours, z)
+    torch.manual_seed(3)
+    proj = torch.randn(12, 96)  # Same draw as VISReg: Gaussian columns normalized to unit length.
+    proj = proj / proj.norm(dim=0, keepdim=True)
+    reference = _visreg_algorithm1(z, proj)
+    (grad_ref,) = torch.autograd.grad(reference, z)
+    assert ours.item() == pytest.approx(reference.item(), rel=1e-5)
+    # The stop-gradient on sigma in (2) must match too, so compare the gradients, not only the value.
+    assert torch.allclose(grad_ours, grad_ref, rtol=1e-4, atol=1e-6)
+    total = stats["visreg_scale"] + stats["visreg_shape"] + stats["visreg_center"]
+    assert total.item() == pytest.approx(ours.item(), rel=1e-6)
+
+
+def test_visreg_matches_hand_computation():
+    # One column [0, 0, 2, 2]: mean 1, biased std 1, so Z~ = [-1, -1, 1, 1]. With D = 1 every
+    # direction is +-1 and the Gaussian quantiles are symmetric, so the slice count does not matter.
+    x = torch.tensor([[0.0], [0.0], [2.0], [2.0]])
+    q = [statistics.NormalDist().inv_cdf(i / 5) for i in range(1, 5)]
+    shape = sum((v - qi) ** 2 for v, qi in zip([-1.0, -1.0, 1.0, 1.0], q, strict=True)) / 4
+    reg = VISReg(num_proj=3, scale_weight=2.0, shape_weight=0.5, center_weight=3.0, eps=0.0)
+    loss, stats = reg(x)
+    assert stats["visreg_center"].item() == pytest.approx(1.0)
+    assert stats["visreg_scale"].item() == pytest.approx(0.0, abs=1e-7)
+    assert stats["visreg_shape"].item() == pytest.approx(shape, rel=1e-6)
+    assert loss.item() == pytest.approx(0.5 * shape + 3.0, rel=1e-6)
+    assert torch.allclose(VISReg.gaussian_quantiles(4), torch.tensor(q), atol=1e-6)
+
+
+def test_visreg_collapse_is_closed_form_and_has_finite_gradients():
+    # Identical rows: zero spread, so Z~ = 0, sigma = sqrt(eps), and L_shape is the mean squared quantile.
+    eps = 1e-6
+    row = torch.tensor([0.5, -1.0, 2.0])
+    x = row.expand(16, 3).clone().requires_grad_(True)
+    loss, stats = VISReg(num_proj=8, eps=eps)(x)
+    assert stats["visreg_scale"].item() == pytest.approx((1 - math.sqrt(eps)) ** 2, rel=1e-6)
+    assert stats["visreg_center"].item() == pytest.approx(row.square().mean().item(), rel=1e-6)
+    assert stats["visreg_shape"].item() == pytest.approx(VISReg.gaussian_quantiles(16).square().mean().item())
+    loss.backward()
+    assert torch.isfinite(x.grad).all()
+
+
+def test_visreg_shape_is_affine_invariant_and_lowest_for_gaussians():
+    gen = torch.Generator().manual_seed(1)
+    z = torch.randn(512, 16, generator=gen)
+    reg = VISReg(num_proj=64, eps=0.0)
+
+    def shape_of(x):
+        torch.manual_seed(5)
+        return reg(x)[1]["visreg_shape"].item()
+
+    # Standardization in (2) removes per-dimension scale and shift before slicing.
+    scale = torch.linspace(0.5, 4.0, 16)
+    assert shape_of(scale * z - 2.0) == pytest.approx(shape_of(z), rel=1e-4)
+    # Two clusters along every axis: random slices see a bimodal marginal, far from N(0, 1).
+    bimodal = z + 4.0 * torch.randint(0, 2, (512, 1), generator=gen)
+    assert shape_of(z) < 0.01
+    assert shape_of(bimodal) > 10 * shape_of(z)
+
+
+def test_visreg_regularizes_each_time_step_and_token_across_the_batch():
+    # With D = 1 the result does not depend on the random directions, so groups compare exactly.
+    gen = torch.Generator().manual_seed(2)
+    x = torch.randn(32, 2, 3, 1, generator=gen) * torch.tensor([1.0, 3.0, 0.2]).view(1, 1, 3, 1)
+    reg = VISReg(num_proj=4)
+    per_group = [reg(x[:, t, n])[0] for t in range(2) for n in range(3)]
+    assert reg(x)[0].item() == pytest.approx(torch.stack(per_group).mean().item(), rel=1e-6)
+    assert reg(x[:, :, 0])[0].item() == pytest.approx((per_group[0] + per_group[3]).item() / 2, rel=1e-6)
+    # A background that is the same in every image but differs across tokens is fully collapsed.
+    static = x[:1].expand(32, 2, 3, 1)
+    assert reg(static)[1]["visreg_scale"].item() > 0.99
+    with pytest.raises(ValueError, match="2D, 3D, or 4D"):
+        reg(torch.zeros(4))
 
 
 def test_ema_syncs_buffers_and_stays_in_eval_mode():

@@ -12,12 +12,12 @@ dotted CLI overrides (`parse_config_cli`), around a flat, explicit PyTorch train
      the target encoder with a linear momentum schedule alongside cosine LR and cosine weight decay.
 
   2. **Multi-view predictive + Anti-Collapse** (`masking.name=multiview`,
-     `objective.name=sigreg|rdmreg|vicreg`):
+     `objective.name=sigreg|rdmreg|vicreg|visreg`):
      LeJEPA (Balestriero & LeCun, 2025), Rectified LpJEPA (`RDMReg`), and `VICReg` (Bardes et al.,
      2022). Generates global and local crops via `MultiViewGenerator`, encodes all views with the
      online encoder and `MLPProjector` (with `rep_relu` non-negative outputs for `RDMReg`),
      minimizes MSE from every view embedding to the mean of the global views with NO EMA encoder
-     and NO stop-gradient, and prevents collapse via `SIGReg`, `RDMReg`, or `VICReg`.
+     and NO stop-gradient, and prevents collapse via `SIGReg`, `RDMReg`, `VICReg`, or `VISReg`.
 
 Differences from the official code:
   - **I-JEPA** (`facebookresearch/ijepa`):

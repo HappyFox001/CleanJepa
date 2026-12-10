@@ -48,6 +48,7 @@ from cleanjepa.regularizers import (
     RDMReg,
     SIGReg,
     VICReg,
+    VISReg,
     build_objective,
     list_objectives,
     register_objective,
@@ -253,12 +254,16 @@ def test_predictor_registry(monkeypatch: pytest.MonkeyPatch):
 
 
 def test_objective_registry(monkeypatch: pytest.MonkeyPatch):
-    assert {"sigreg", "rdmreg", "vicreg", "dsreg", "sadl", "ema"}.issubset(set(list_objectives()))
+    assert {"sigreg", "rdmreg", "vicreg", "visreg", "dsreg", "sadl", "ema"}.issubset(set(list_objectives()))
 
     assert isinstance(build_objective(ObjectiveConfig(name="sigreg", num_proj=32)), SIGReg)
     assert isinstance(build_objective(ObjectiveConfig(name="rdmreg", p=2.0, num_proj=32)), RDMReg)
     assert isinstance(build_objective(ObjectiveConfig(name="vicreg", std_weight=10.0)), VICReg)
     assert isinstance(build_objective(ObjectiveConfig(name="dsreg", dim=8)), DSReg)
+    visreg = build_objective(ObjectiveConfig(name="visreg", num_proj=64, extra={"shape_weight": 2.0, "eps": 0.0}))
+    assert isinstance(visreg, VISReg)
+    assert (visreg.num_proj, visreg.shape_weight, visreg.scale_weight, visreg.eps) == (64, 2.0, 1.0, 0.0)
+    assert build_objective({"objective": "visreg"}).num_proj == 2048
     assert isinstance(build_objective({"objective": "sadl", "output_regularizer": {"objective": "sigreg", "num_proj": 16}}), SADL)
 
     with pytest.raises(ValueError, match="online_encoder"):

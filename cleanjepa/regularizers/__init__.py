@@ -12,6 +12,7 @@ from cleanjepa.regularizers.registry import (
 from cleanjepa.regularizers.sadl import SADL
 from cleanjepa.regularizers.sigreg import SIGReg
 from cleanjepa.regularizers.vicreg import VICReg
+from cleanjepa.regularizers.visreg import VISReg
 
 __all__ = [
     "DSReg",
@@ -21,6 +22,7 @@ __all__ = [
     "SADL",
     "SIGReg",
     "VICReg",
+    "VISReg",
     "build_objective",
     "list_objectives",
     "register_objective",

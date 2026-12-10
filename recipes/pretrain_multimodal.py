@@ -5,7 +5,7 @@ Composes orthogonal CleanJepa primitives (`build_encoder`, `TextTransformerEncod
 `build_lr_schedule`, `apply_activation_checkpointing`) using typed `TrainConfig` YAML presets and
 dotted CLI overrides (`parse_config_cli`) around a flat, explicit PyTorch training loop:
 
-  1. **Anti-Collapse Multimodal JEPA** (`objective.name=sigreg|rdmreg|vicreg`, default):
+  1. **Anti-Collapse Multimodal JEPA** (`objective.name=sigreg|rdmreg|vicreg|visreg`, default):
      Predicts target-modality latent embeddings via `CrossModalPredictor` (vision -> text and
      optionally text -> vision when `predictor.extra.bidirectional=true`) with NO EMA and NO
      stop-gradient, while preventing collapse in both vision and text latent spaces via `SIGReg`
@@ -132,10 +132,10 @@ MAX_VAL_BATCHES = 20
 def resolve_config(cfg: TrainConfig) -> TrainConfig:
     """Validate and resolve derived multimodal architecture, tokenizer, and WSD defaults."""
     validate_pretrain_config(cfg)
-    if cfg.objective.name not in ("sigreg", "rdmreg", "vicreg", "ema"):
+    if cfg.objective.name not in ("sigreg", "rdmreg", "vicreg", "visreg", "ema"):
         raise ValueError(
             f"Unsupported multimodal objective {cfg.objective.name!r}; "
-            "expected 'sigreg', 'rdmreg', 'vicreg', or 'ema'."
+            "expected 'sigreg', 'rdmreg', 'vicreg', 'visreg', or 'ema'."
         )
 
     video_source = cfg.data.source in ("video_jsonl", "synthetic_video")
