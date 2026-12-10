@@ -200,6 +200,7 @@ def test_vljepa_preset_loads_and_validates() -> None:
     assert cfg.encoder.extra["grad_checkpointing"] is False
     assert cfg.objective.extra["align_weight"] == 0.0
     assert cfg.objective.extra["align_temp"] == 0.07
+    assert cfg.objective.extra["align_learnable_temp"] is False
 
     bad_obj = TrainConfig()
     bad_obj.objective.name = "dsreg"
@@ -462,6 +463,7 @@ def test_vljepa_video_preset_loads_and_validates() -> None:
     assert cfg.data.source == "video_jsonl"
     assert cfg.objective.extra["align_weight"] == 0.10
     assert cfg.objective.extra["align_temp"] == 0.07
+    assert cfg.objective.extra["align_learnable_temp"] is False
 
     image_model = load_config(TrainConfig, REPO_ROOT / "configs" / "vljepa_base.yaml")
     image_model.data.source = "synthetic_video"
@@ -616,5 +618,118 @@ def test_pretrain_multimodal_resume_treats_old_alignment_defaults_as_off(
                 epochs=2,
                 resume=str(old_ckpt),
                 **{"objective.extra.align_weight": "0.1"},
+            )
+        )
+
+    # Toggling align_learnable_temp on an older checkpoint (missing key -> False) is also refused.
+    del payload["config"]["objective"]["extra"]["align_learnable_temp"]
+    torch.save(payload, old_ckpt)
+    new_compat_dir = tmp_path / "compat_no_key"
+    mod.main(_tiny_vljepa_args(new_compat_dir, epochs=2, resume=str(old_ckpt)))
+    assert (new_compat_dir / "epoch_02.pt").exists()
+
+    with pytest.raises(SystemExit, match="align_learnable_temp"):
+        mod.main(
+            _tiny_vljepa_args(
+                tmp_path / "toggled_learnable",
+                epochs=2,
+                resume=str(old_ckpt),
+                **{"objective.extra.align_learnable_temp": "true"},
+            )
+        )
+
+
+def test_learnable_logit_scale_known_answers_and_gradients() -> None:
+    mod = _load_recipe("pretrain_multimodal")
+    logit_scale = mod.LogitScale(align_temp=0.07)
+    assert logit_scale.logit_scale.dtype == torch.float32
+    assert math.exp(float(logit_scale.logit_scale.item())) == pytest.approx(1.0 / 0.07, rel=1e-6)
+    assert float(logit_scale().item()) == pytest.approx(0.07, rel=1e-6)
+
+    # Upper clamping at log(100) prevents temperature from collapsing below 0.01.
+    with torch.no_grad():
+        logit_scale.logit_scale.fill_(math.log(500.0))
+    clamped_temp = logit_scale()
+    assert clamped_temp.dtype == torch.float32
+    assert float(clamped_temp.item()) == pytest.approx(0.01, rel=1e-6)
+
+    # Reset to init and verify FP32 loss and non-zero gradients through multimodal_forward_loss.
+    logit_scale = mod.LogitScale(align_temp=0.07)
+    torch.manual_seed(0)
+    model = MultimodalJEPA(
+        ViTEncoder(img_size=16, patch_size=8, embed_dim=16, depth=1, heads=4),
+        TextTransformerEncoder(vocab_size=64, max_seq_len=8, embed_dim=16, depth=1, heads=4),
+        latent_dim=16,
+        pred_dim=16,
+        pred_depth=1,
+        pred_heads=4,
+        projector_hidden=32,
+    )
+    with torch.autocast(device_type="cpu", dtype=torch.bfloat16, enabled=True):
+        loss, _, _, _, _, _, _, _, stats = mod.multimodal_forward_loss(
+            pixels=torch.randn(4, 3, 16, 16),
+            input_ids=torch.randint(1, 64, (4, 8)),
+            attention_mask=torch.ones(4, 8, dtype=torch.long),
+            model_run=model,
+            ema=None,
+            objective=SIGReg(num_proj=8),
+            bidirectional=True,
+            device=torch.device("cpu"),
+            amp_dtype=torch.bfloat16,
+            use_amp=True,
+            reg_weight=0.09,
+            align_weight=0.1,
+            align_temp=0.07,
+            logit_scale=logit_scale,
+        )
+    assert stats["align_temp"] == pytest.approx(0.07, rel=1e-6)
+    loss.backward()
+    assert logit_scale.logit_scale.grad is not None
+    assert float(logit_scale.logit_scale.grad.abs().item()) > 0.0
+
+
+def test_pretrain_multimodal_learnable_temp_train_and_exact_resume(tmp_path: Path) -> None:
+    mod = _load_recipe("pretrain_multimodal")
+    full, resumed = tmp_path / "full_lt", tmp_path / "resumed_lt"
+    overrides = {
+        "objective.extra.align_weight": "0.1",
+        "objective.extra.align_temp": "0.07",
+        "objective.extra.align_learnable_temp": "true",
+    }
+    mod.main(_tiny_vljepa_args(full, **overrides))
+    mod.main(_tiny_vljepa_args(resumed, resume=str(full / "epoch_01.pt"), **overrides))
+
+    full_ckpt = torch.load(full / "epoch_02.pt", map_location="cpu")
+    resumed_ckpt = torch.load(resumed / "epoch_02.pt", map_location="cpu")
+    assert full_ckpt["config"]["objective"]["extra"]["align_learnable_temp"] is True
+    assert "logit_scale" in full_ckpt
+    assert "logit_scale" in resumed_ckpt
+    assert torch.equal(
+        full_ckpt["logit_scale"]["logit_scale"],
+        resumed_ckpt["logit_scale"]["logit_scale"],
+    )
+    assert all(
+        torch.equal(full_ckpt["model"][k], resumed_ckpt["model"][k]) for k in full_ckpt["model"]
+    )
+    # Optimizer updated logit_scale away from its initial log(1 / 0.07) value.
+    assert float(full_ckpt["logit_scale"]["logit_scale"].item()) != pytest.approx(
+        math.log(1.0 / 0.07), abs=1e-7
+    )
+
+    rows = _read_jsonl(full / "metrics.jsonl")
+    train_rows = [r for r in rows if "loss" in r]
+    assert all(math.isfinite(float(r["align_temp"])) and float(r["align_temp"]) > 0 for r in train_rows)
+
+    # Toggling align_learnable_temp off on resume must be rejected.
+    with pytest.raises(SystemExit, match="align_learnable_temp"):
+        mod.main(
+            _tiny_vljepa_args(
+                tmp_path / "toggled_off",
+                resume=str(full / "epoch_01.pt"),
+                **{
+                    "objective.extra.align_weight": "0.1",
+                    "objective.extra.align_temp": "0.07",
+                    "objective.extra.align_learnable_temp": "false",
+                },
             )
         )

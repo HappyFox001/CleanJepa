@@ -29,7 +29,8 @@ Differences from official VL-JEPA (Meta FAIR, 2025):
     InfoNCE on pooled vision/text latents. The paper's controlled image-text study finds
     prediction-only latent JEPA gives near-zero zero-shot retrieval, while λ=0.10 direct
     alignment reaches CLIP/SigLIP-level matching; this recipe applies the same term to video-text
-    as an explicit hypothesis, with a fixed temperature and optional DDP all-gather.
+    as an explicit hypothesis, with a fixed or optional CLIP-style learnable temperature
+    (`objective.extra.align_learnable_temp=true`) and optional DDP all-gather.
   - Supports bidirectional cross-modal latent prediction (`vision -> text` and `text -> vision`)
     and non-EMA anti-collapse objectives (`SIGReg`, `RDMReg`, `VICReg`) alongside `EMAEncoder`.
   - Runs an explicit PyTorch loop (CPU/CUDA/MPS) with optional `torchrun` DDP / FSDP2
@@ -61,6 +62,7 @@ Examples:
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
@@ -126,6 +128,7 @@ from cleanjepa.training import (
 CHECKPOINT_FORMAT = "cleanjepa.pretrain_multimodal/v1"
 RESUME_FREE_KEYS = PRETRAIN_RESUME_FREE_KEYS
 MAX_VAL_BATCHES = 20
+MAX_LOGIT_SCALE = math.log(100.0)
 
 
 def resolve_config(cfg: TrainConfig) -> TrainConfig:
@@ -176,6 +179,9 @@ def resolve_config(cfg: TrainConfig) -> TrainConfig:
     # prediction-only objective byte-for-byte.
     cfg.objective.extra["align_weight"] = float(cfg.objective.extra.get("align_weight", 0.0))
     cfg.objective.extra["align_temp"] = float(cfg.objective.extra.get("align_temp", 0.07))
+    cfg.objective.extra["align_learnable_temp"] = bool(
+        cfg.objective.extra.get("align_learnable_temp", False)
+    )
     if cfg.objective.extra["align_weight"] < 0:
         raise ValueError(
             f"objective.extra.align_weight must be >= 0, got {cfg.objective.extra['align_weight']}."
@@ -228,14 +234,16 @@ def _resume_config(saved: Mapping[str, Any]) -> dict[str, Any]:
     """Saved config with alignment defaults for checkpoints written before the option existed.
 
     Those runs trained with the prediction-only objective, so missing alignment keys mean
-    `align_weight=0` and the default temperature. This keeps a default-off feature from blocking
-    resume while still detecting a real change to either value.
+    `align_weight=0`, default temperature, and fixed temperature (`align_learnable_temp=False`).
+    This keeps a default-off feature from blocking resume while still detecting a real change
+    to any of those values.
     """
     cfg = dict(saved)
     objective = dict(cfg.get("objective", {}))
     extra = dict(objective.get("extra", {}))
     extra.setdefault("align_weight", 0.0)
     extra.setdefault("align_temp", 0.07)
+    extra.setdefault("align_learnable_temp", False)
     objective["extra"] = extra
     cfg["objective"] = objective
     return cfg
@@ -293,10 +301,40 @@ def compute_retrieval_r1(vis_feats: torch.Tensor, txt_feats: torch.Tensor) -> tu
     return i2t_r1, t2i_r1
 
 
+class LogitScale(nn.Module):
+    """Learnable CLIP-style logit scale ``log(1 / temperature)`` for cross-modal alignment."""
+
+    def __init__(self, align_temp: float = 0.07) -> None:
+        super().__init__()
+        if align_temp <= 0:
+            raise ValueError(f"align_temp must be > 0, got {align_temp}.")
+        self.logit_scale = nn.Parameter(
+            torch.tensor(math.log(1.0 / align_temp), dtype=torch.float32)
+        )
+
+    def forward(self) -> torch.Tensor:
+        """Return FP32 effective temperature ``1 / exp(clamp(logit_scale, max=log(100)))``."""
+        clamped = self.logit_scale.float().clamp(max=MAX_LOGIT_SCALE)
+        return 1.0 / clamped.exp()
+
+
+def _effective_align_temp(
+    logit_scale: LogitScale | nn.Parameter | torch.Tensor | None,
+    fallback_temp: float,
+) -> float | torch.Tensor:
+    """Resolve FP32 alignment temperature from an optional learnable `logit_scale`."""
+    if logit_scale is None:
+        return fallback_temp
+    if isinstance(logit_scale, LogitScale):
+        return logit_scale()
+    clamped = logit_scale.float().clamp(max=MAX_LOGIT_SCALE)
+    return 1.0 / clamped.exp()
+
+
 def cross_modal_alignment_loss(
     vis_feats: torch.Tensor,
     txt_feats: torch.Tensor,
-    temperature: float = 0.07,
+    temperature: float | torch.Tensor = 0.07,
 ) -> torch.Tensor:
     """Symmetric InfoNCE between paired pooled vision and text features.
 
@@ -305,12 +343,13 @@ def cross_modal_alignment_loss(
     is kept and a small symmetric contrastive term is added on normalized pooled features,
     ``loss = prediction + align_weight * alignment``. The paper uses a learned temperature and
     finds weight 0.10 a representative setting; this implementation uses a fixed temperature by
-    default so the alignment term adds no parameters to the checkpoint.
+    default so the alignment term adds no parameters to the checkpoint, with optional
+    CLIP-style learnable temperature when ``align_learnable_temp=True``.
 
     Args:
         vis_feats: `(B, D)` pooled vision or video features.
         txt_feats: `(B, D)` pooled text features, paired row-wise with `vis_feats`.
-        temperature: Positive logit temperature.
+        temperature: Positive logit temperature (scalar float or 0D tensor).
 
     Returns:
         Scalar symmetric InfoNCE loss.
@@ -320,13 +359,15 @@ def cross_modal_alignment_loss(
             f"vis_feats and txt_feats need the same batch size, got "
             f"{vis_feats.shape[0]} and {txt_feats.shape[0]}."
         )
-    if temperature <= 0:
-        raise ValueError(f"temperature must be > 0, got {temperature}.")
+    temp_val = float(temperature.detach()) if isinstance(temperature, torch.Tensor) else temperature
+    if temp_val <= 0:
+        raise ValueError(f"temperature must be > 0, got {temp_val}.")
     # Keep similarity matmul and temperature scaling in FP32 even when called under AMP.
     with torch.autocast(device_type=vis_feats.device.type, dtype=torch.bfloat16, enabled=False):
         v = F.normalize(vis_feats.float(), dim=-1, eps=1e-8)
         t = F.normalize(txt_feats.float(), dim=-1, eps=1e-8)
-        logits = v @ t.T / temperature  # (B, B)
+        temp = temperature.float() if isinstance(temperature, torch.Tensor) else temperature
+        logits = v @ t.T / temp  # (B, B)
         labels = torch.arange(v.size(0), device=v.device)
         return 0.5 * (F.cross_entropy(logits, labels) + F.cross_entropy(logits.T, labels))
 
@@ -346,6 +387,7 @@ def multimodal_forward_loss(
     align_weight: float = 0.0,
     align_temp: float = 0.07,
     gather_batch: bool = False,
+    logit_scale: LogitScale | nn.Parameter | torch.Tensor | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -396,8 +438,11 @@ def multimodal_forward_loss(
             align_vis, align_txt = out["z_vis"], out["z_txt"]
             if gather_batch:
                 align_vis, align_txt = all_gather_with_grad(align_vis), all_gather_with_grad(align_txt)
-            align_loss = cross_modal_alignment_loss(align_vis, align_txt, align_temp)
+            eff_temp = _effective_align_temp(logit_scale, align_temp)
+            align_loss = cross_modal_alignment_loss(align_vis, align_txt, eff_temp)
             extra_stats["align_loss"] = float(align_loss.detach().item())
+            if isinstance(eff_temp, torch.Tensor):
+                extra_stats["align_temp"] = float(eff_temp.detach().item())
         loss = pred_loss + align_weight * align_loss
         vis_align = pred_txt.detach().float()
         txt_align = tgt_txt.detach().float()
@@ -428,8 +473,11 @@ def multimodal_forward_loss(
                 align_vis, align_txt = z_vis, z_txt
                 if gather_batch:
                     align_vis, align_txt = all_gather_with_grad(align_vis), all_gather_with_grad(align_txt)
-                align_loss = cross_modal_alignment_loss(align_vis, align_txt, align_temp)
+                eff_temp = _effective_align_temp(logit_scale, align_temp)
+                align_loss = cross_modal_alignment_loss(align_vis, align_txt, eff_temp)
                 extra_stats["align_loss"] = float(align_loss.detach().item())
+                if isinstance(eff_temp, torch.Tensor):
+                    extra_stats["align_temp"] = float(eff_temp.detach().item())
             loss = pred_loss + reg_weight * reg_loss + align_weight * align_loss
         vis_align = pred_txt.detach().float()
         txt_align = z_txt.detach().float()
@@ -460,6 +508,7 @@ def validate(
     device: torch.device,
     amp_dtype: torch.dtype,
     use_amp: bool,
+    logit_scale: LogitScale | nn.Parameter | torch.Tensor | None = None,
 ) -> dict[str, float]:
     """Evaluate held-out validation loss, latent health, and retrieval R@1 without mutating RNG."""
     cpu_rng_state = torch.get_rng_state()
@@ -509,6 +558,7 @@ def validate(
                         reg_weight=cfg.objective.weight,
                         align_weight=cfg.objective.extra["align_weight"],
                         align_temp=cfg.objective.extra["align_temp"],
+                        logit_scale=logit_scale,
                     )
                 )
                 total_samples += bsz
@@ -643,6 +693,11 @@ def main(argv: Sequence[str] | None = None) -> None:
         raw_model: nn.Module = build_multimodal_model(cfg).to(device)
         objective = build_objective(cfg.objective, online_encoder=raw_model).to(device)
         ema: EMAEncoder | None = objective if isinstance(objective, EMAEncoder) else None
+        logit_scale_mod: LogitScale | None = (
+            LogitScale(cfg.objective.extra["align_temp"]).to(device)
+            if cfg.objective.extra["align_learnable_temp"]
+            else None
+        )
         bidirectional = bool(p_extra["bidirectional"])
         total_steps = cfg.epochs * steps_per_epoch
 
@@ -664,6 +719,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             raw_model.load_state_dict(ckpt["model"])
             if ema is not None and "target" in ckpt:
                 ema.target.load_state_dict(ckpt["target"])
+            if logit_scale_mod is not None and "logit_scale" in ckpt:
+                logit_scale_mod.load_state_dict(ckpt["logit_scale"])
             resume_ckpt = ckpt
 
         grad_ckpt = bool(cfg.encoder.extra.get("grad_checkpointing", False))
@@ -683,7 +740,10 @@ def main(argv: Sequence[str] | None = None) -> None:
             fp8_recipe=cfg.system.fp8_recipe,
         )
 
-        optimizer = build_optimizer(model, cfg.optim, device=device)
+        opt_modules: nn.Module | Sequence[nn.Module] = (
+            [model, logit_scale_mod] if logit_scale_mod is not None else model
+        )
+        optimizer = build_optimizer(opt_modules, cfg.optim, device=device)
         trainable_params = [p for group in optimizer.param_groups for p in group["params"]]
         scaler = torch.amp.GradScaler("cuda") if use_scaler else None
         if resume_ckpt is not None:
@@ -766,6 +826,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                         align_weight=cfg.objective.extra["align_weight"],
                         align_temp=cfg.objective.extra["align_temp"],
                         gather_batch=distributed,
+                        logit_scale=logit_scale_mod,
                     )
                 )
 
@@ -863,6 +924,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                         device=device,
                         amp_dtype=amp_dtype,
                         use_amp=use_amp,
+                        logit_scale=logit_scale_mod,
                     )
                     if val_metrics and is_main:
                         print(
@@ -895,6 +957,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                     }
                     if ema is not None:
                         payload["target"] = ema.target.state_dict()
+                    if logit_scale_mod is not None:
+                        payload["logit_scale"] = logit_scale_mod.state_dict()
                     if scaler is not None and scaler.is_enabled():
                         payload["scaler"] = scaler.state_dict()
                     if wsd_cooldown_start_step is not None:
