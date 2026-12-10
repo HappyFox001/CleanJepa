@@ -77,8 +77,8 @@ import argparse
 import torch
 
 from cleanjepa import file_fingerprint, import_encoder_modules, pick_device
-from cleanjepa.checkpoint import load_world_model
 from cleanjepa.data import episode_groups, resolve_data, split_episodes
+from cleanjepa.hub import load_world_model_for_eval
 from cleanjepa.models import HJEPAWorldModel, LeWAM
 from cleanjepa.planners import (
     CEMSolver,
@@ -121,7 +121,10 @@ def family(env: str) -> str:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Closed-loop planning evaluation in toy, Grid9, and swm worlds.")
     p.add_argument("--env", choices=ENVS, required=True)
-    p.add_argument("--ckpt", type=str, default=None, help="World-model checkpoint; omit to run only the baselines.")
+    p.add_argument(
+        "--ckpt", type=str, default=None,
+        help="World-model `.pt` checkpoint, `cleanjepa/v2` bundle, or Hub repo ID; omit to run only the baselines.",
+    )  # fmt: skip
     p.add_argument(
         "--data", type=str, default=None,
         help="HDF5 file, a local path or <owner>/<repo>/<file> on the Hub. swm: the start and goal states come from it. "
@@ -380,7 +383,7 @@ def main(argv: list[str] | None = None) -> None:
     else:
         device = pick_device(args.device)
         import_encoder_modules(args.encoder_module)
-        model, cfg, action_stats = load_world_model(args.ckpt, device)
+        model, cfg, action_stats = load_world_model_for_eval(args.ckpt, device)
         check_compatible(cfg, model, world)
         config["model"] = {k: cfg.get(k) for k in (
             "arch", "preset", "encoder", "rep", "head", "reg", "embed_dim", "history_size", "img_size", "patch_size",

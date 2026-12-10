@@ -8,6 +8,7 @@ from cleanjepa.hub.bundle import (
     VALID_KINDS,
     WEIGHTS_FILENAME,
     from_pretrained,
+    load_world_model_for_eval,
     push_to_hub,
     save_pretrained,
 )
@@ -33,6 +34,7 @@ __all__ = [
     "convert_official_vjepa_state_dict",
     "from_pretrained",
     "list_pretrained_models",
+    "load_world_model_for_eval",
     "load_official_ijepa_encoder",
     "load_official_vjepa2_ac_predictor",
     "load_official_vjepa_encoder",

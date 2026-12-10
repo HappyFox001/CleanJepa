@@ -7,6 +7,7 @@ import torch
 from helpers import _load_recipe
 
 from cleanjepa.checkpoint import build_world_model, save_world_model
+from cleanjepa.hub import load_world_model_for_eval
 from cleanjepa.worlds.grid9 import AGENT_RGB, BLOCK_RGB, DISTRACTOR_RGB
 
 TOY_CFG = {
@@ -47,6 +48,28 @@ def test_eval_latents_writes_a_result(tmp_path, rep):
     block = torch.tensor(result["block_rotation"])
     assert torch.allclose(block @ block.T, torch.eye(2), atol=1e-5)
     assert result["config"]["invariant"] == "x"
+
+
+def test_eval_latents_v2_bundle_matches_pt(tmp_path):
+    from cleanjepa.training import export_pretrained_bundle
+
+    pt = _toy_checkpoint(tmp_path)
+    model, cfg, stats = load_world_model_for_eval(pt)
+    bundle = export_pretrained_bundle(
+        model, tmp_path / "run", cfg, kind="world_model", metadata={"action_stats": stats}
+    )
+    recipe, outputs = _load_recipe("eval_latents"), []
+    for name, ckpt in (("pt", pt), ("v2", bundle)):
+        out = tmp_path / f"{name}.json"
+        recipe.main(["--ckpt", str(ckpt), *FAST, "--out", str(out)])
+        outputs.append(json.loads(out.read_text()))
+
+    a, b = outputs
+    assert a["metrics"].keys() == b["metrics"].keys()
+    for key, value in a["metrics"].items():
+        assert value == pytest.approx(b["metrics"][key], abs=1e-6), key
+    for key in ("rotation", "block_rotation"):
+        torch.testing.assert_close(torch.tensor(a[key]), torch.tensor(b[key]), atol=1e-6, rtol=0)
 
 
 def test_eval_latents_keeps_every_direction_with_dims_zero(tmp_path):

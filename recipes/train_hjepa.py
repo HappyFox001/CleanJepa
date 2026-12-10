@@ -604,7 +604,10 @@ def main(argv: Sequence[str] | None = None) -> None:
                         prune_checkpoints(save_dir, keep_last=args.keep_last)
 
         if save_dir is not None and main_rank:
-            export_pretrained_bundle(model, save_dir, vars(args), kind="world_model", subdir="pretrained")
+            export_pretrained_bundle(
+                model, save_dir, vars(args), kind="world_model", subdir="pretrained",
+                metadata={"action_stats": action_stats},
+            )  # fmt: skip
     finally:
         cleanup_distributed()
 

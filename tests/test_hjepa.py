@@ -326,18 +326,26 @@ def test_train_hjepa_config_end_to_end_exact_resume_and_eval_plan(monkeypatch, t
     # Exported cleanjepa/v2 bundle reloads bit-identically via from_pretrained.
     reloaded, bundle = from_pretrained(full_dir / "pretrained", return_config=True)
     assert isinstance(reloaded, HJEPAWorldModel) and bundle["kind"] == "world_model"
+    assert set(bundle["metadata"]["action_stats"]) == {"mean", "std"}
     assert all(torch.equal(full_sd[k], reloaded.state_dict()[k]) for k in full_sd)
 
     # Closed-loop planning evaluation through eval_plan.py with --planner hjepa on toy world.
-    out = tmp_path / "plan.json"
-    eval_plan.main(
-        ["--env", "toy", "--ckpt", str(full_dir / "epoch_02.pt"), "--planner", "hjepa",
-         "--num-eval", "2", "--horizon", "2", "--upper-horizon", "2", "--budget", "4",
-         "--num-samples", "4", "--n-steps", "2", "--device", "cpu", "--out", str(out)]
-    )  # fmt: skip
-    result = json.loads(out.read_text())
+    outputs = []
+    for name, ckpt in (("pt", full_dir / "epoch_02.pt"), ("v2", full_dir / "pretrained")):
+        out = tmp_path / f"plan_{name}.json"
+        eval_plan.main(
+            ["--env", "toy", "--ckpt", str(ckpt), "--planner", "hjepa",
+             "--num-eval", "2", "--horizon", "2", "--upper-horizon", "2", "--budget", "4",
+             "--num-samples", "4", "--n-steps", "2", "--device", "cpu", "--out", str(out)]
+        )  # fmt: skip
+        outputs.append(json.loads(out.read_text()))
+    result, v2_result = outputs
     assert result["metrics"]["success_rate"] >= 0.0
     assert result["config"]["planner"] == "hjepa"
+    assert result["metrics"].keys() == v2_result["metrics"].keys()
+    for key, value in result["metrics"].items():
+        if key != "plan_ms":
+            assert value == pytest.approx(v2_result["metrics"][key], abs=1e-6), key
 
 
 def test_latent_mlp_and_sequence_action_encoder_shapes_and_validation():

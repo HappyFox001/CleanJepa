@@ -21,6 +21,7 @@ from cleanjepa.checkpoint import (
     save_world_model,
 )
 from cleanjepa.data import split_episodes
+from cleanjepa.hub import load_world_model_for_eval
 from cleanjepa.planners import MPCPolicy
 from cleanjepa.worlds import Grid9PlanningWorld
 from cleanjepa.worlds.swm import STATE_CALLABLES, HDF5EvalDataset, SwmPolicyAdapter, select_starts
@@ -405,6 +406,57 @@ def test_save_world_model_round_trip(tmp_path):
     assert (out_cfg["img_size"], out_cfg["patch_size"]) == (56, 7)
     assert torch.equal(out_stats["mean"], stats["mean"])
     assert torch.equal(out_stats["std"], stats["std"])
+
+
+def test_load_world_model_for_eval_accepts_pt_and_v2(tmp_path):
+    from cleanjepa.training import export_pretrained_bundle
+
+    cfg = _small_cfg()
+    stats = {"mean": torch.randn(3), "std": torch.rand(3) + 0.5}
+    model = build_world_model(cfg, action_dim=6)
+    pt = tmp_path / "epoch_3.pt"
+    save_world_model(pt, model, cfg, stats)
+    bundle = export_pretrained_bundle(
+        model, tmp_path / "run", cfg, kind="world_model", metadata={"action_stats": stats}
+    )
+
+    pt_model, pt_cfg, pt_stats = load_world_model_for_eval(pt)
+    v2_model, v2_cfg, v2_stats = load_world_model_for_eval(bundle)
+    assert all(torch.equal(v, v2_model.state_dict()[k]) for k, v in pt_model.state_dict().items())
+    assert pt_cfg["img_size"] == v2_cfg["img_size"] == 56
+    assert torch.equal(pt_stats["mean"], stats["mean"]) and torch.equal(v2_stats["mean"], stats["mean"])
+    assert torch.equal(pt_stats["std"], stats["std"]) and torch.equal(v2_stats["std"], stats["std"])
+
+
+def test_eval_plan_v2_bundle_matches_pt(tmp_path):
+    from cleanjepa.training import export_pretrained_bundle
+
+    eval_plan = _load_recipe("eval_plan")
+    torch.manual_seed(0)
+    cfg = {**TINY_CFG, "img_size": 24, "patch_size": 8, "frameskip": 1, "data": "grid_l1.h5"}
+    model = build_world_model(cfg, 2)
+    stats = {"mean": torch.zeros(2), "std": torch.full((2,), 0.5)}
+    pt = tmp_path / "grid9.pt"
+    save_world_model(pt, model, cfg, stats)
+    bundle = export_pretrained_bundle(
+        model, tmp_path / "run", cfg, kind="world_model", metadata={"action_stats": stats}
+    )
+
+    base = ["--env", "grid9-l1", "--num-eval", "4", "--num-samples", "8", "--n-steps", "2",
+            "--budget", "3", "--device", "cpu"]  # fmt: skip
+    outputs = []
+    for name, ckpt in (("pt", pt), ("v2", bundle)):
+        out = tmp_path / f"{name}.json"
+        eval_plan.main([*base, "--ckpt", str(ckpt), "--out", str(out)])
+        outputs.append(json.loads(out.read_text()))
+
+    a, b = outputs
+    assert a["config"]["model"]["img_size"] == b["config"]["model"]["img_size"] == 24
+    assert a["episode_successes"] == b["episode_successes"]
+    assert a["metrics"].keys() == b["metrics"].keys()
+    for key, value in a["metrics"].items():
+        if key != "plan_ms":
+            assert value == pytest.approx(b["metrics"][key], abs=1e-6), key
 
 
 def test_save_world_model_preserves_topology_and_activation_flags(tmp_path):

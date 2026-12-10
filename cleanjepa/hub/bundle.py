@@ -573,6 +573,46 @@ def _build_jepa_from_config(
     return nn.ModuleDict(modules)
 
 
+def load_world_model_for_eval(
+    source: str | Path,
+    device: torch.device | str = "cpu",
+) -> tuple[nn.Module, dict[str, Any], dict[str, torch.Tensor] | None]:
+    """Load a world model from a `.pt` checkpoint or a `cleanjepa/v2` bundle.
+
+    Args:
+        source: A `train_wm.py`/`train_lewam.py` `.pt` checkpoint, a local `cleanjepa/v2`
+            directory, or a Hub repo ID.
+        device: Device for the model and the loaded tensors.
+
+    Returns:
+        `(model in eval mode, resolved training config, action_stats)`, where `action_stats`
+        holds the (A_raw,) `mean` and `std` tensors planners use to undo action normalization,
+        or None when the source has none.
+
+    Raises:
+        ValueError: The source is not a world model or its action statistics are malformed.
+    """
+    model, bundle = from_pretrained(source, device=device, return_config=True)
+    if not isinstance(bundle, Mapping):
+        raise ValueError(f"{source!r} did not load as a world-model bundle.")
+    kind = bundle.get("kind")
+    if kind not in (None, "world_model"):
+        raise ValueError(f"{source!r} is a {kind!r} bundle, not a world model.")
+    cfg = bundle.get("config")
+    if not isinstance(cfg, Mapping):
+        raise ValueError(f"{source!r} has no resolved config.")
+    stats = bundle.get("action_stats")
+    if stats is None:
+        metadata = bundle.get("metadata")
+        if isinstance(metadata, Mapping):
+            stats = metadata.get("action_stats")
+    if stats is not None:
+        if not isinstance(stats, Mapping) or not {"mean", "std"} <= set(stats):
+            raise ValueError(f"{source!r} has malformed action_stats; expected 'mean' and 'std'.")
+        stats = {key: torch.as_tensor(value, dtype=torch.float32) for key, value in stats.items()}
+    return model, dict(cfg), stats
+
+
 def from_pretrained(
     source: str | Path,
     *,
