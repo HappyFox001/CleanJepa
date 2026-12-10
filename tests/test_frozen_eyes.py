@@ -256,10 +256,13 @@ def test_frozen_eyes_feature_cache_matches_online_and_resumes(monkeypatch, tmp_p
     )  # fmt: skip
     assert json.loads(out.read_text())["metrics"]["success_rate"] >= 0.0
 
-    # A cache built for another readout is refused rather than silently reused.
+    # A cache built for another readout or different random encoder weights is refused.
     with pytest.raises(ValueError, match="different dataset, split, encoder, or readout"):
         _train(monkeypatch, train_wm, *common, "--frozen-readout", "mean", "--frozen-cache-dir", str(cache),
                "--epochs", "1", "--save-dir", str(tmp_path / "stale"))  # fmt: skip
+    with pytest.raises(ValueError, match="different dataset, split, encoder, or readout"):
+        _train(monkeypatch, train_wm, *common, "--seed", "7", "--frozen-cache-dir", str(cache),
+               "--epochs", "1", "--save-dir", str(tmp_path / "stale_seed"))  # fmt: skip
 
 
 def test_frozen_eyes_planning_rollout_with_eval_plan(monkeypatch, tmp_path):

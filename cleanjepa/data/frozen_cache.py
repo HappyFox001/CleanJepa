@@ -12,9 +12,10 @@ encodes raw frames online (`eval_plan.py` never uses this cache).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +60,50 @@ def _normalize(pixels: torch.Tensor, model: torch.nn.Module, device: torch.devic
     if pixels.dtype == torch.uint8:
         pixels = gpu_normalize_pixels(pixels, img_size=getattr(model.encoder, "img_size", None))
     return pixels
+
+
+def _encoder_weights_digest(encoder: torch.nn.Module) -> str:
+    """SHA-256 digest of frozen encoder parameters and buffers.
+
+    Pretrained encoders (such as DINOv2) produce the same digest across training seeds so caches
+    are reused, while randomly initialized or modified encoders get a distinct digest.
+    """
+    digest = hashlib.sha256()
+    for name, tensor in (*encoder.named_parameters(), *encoder.named_buffers()):
+        arr = tensor.detach().cpu().contiguous().numpy()
+        digest.update(f"{name}:{tuple(arr.shape)}:{arr.dtype.str}\n".encode())
+        digest.update(arr.tobytes())
+    return digest.hexdigest()
+
+
+def frozen_cache_key(
+    model: torch.nn.Module,
+    data_fingerprint: Mapping[str, Any],
+    episodes: Iterable[int] | None,
+    num_windows: int,
+    num_steps: int,
+    config: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Build a JSON-serializable fingerprint for a Frozen Eyes readout cache."""
+    encoder = getattr(model, "encoder", model)
+    return {
+        "data": dict(data_fingerprint),
+        "episodes": None if episodes is None else sorted(int(i) for i in episodes),
+        "windows": int(num_windows),
+        "num_steps": int(num_steps),
+        "frameskip": int(config["frameskip"]),
+        "img_size": int(config["img_size"]),
+        "patch_size": int(config["patch_size"]),
+        "encoder": str(config["encoder"]),
+        "encoder_modules": list(config.get("encoder_module", ())),
+        "dinov2_model": str(config["dinov2_model"]),
+        "enc_depth": int(config["enc_depth"]),
+        "enc_heads": int(config["enc_heads"]),
+        "embed_dim": int(config["embed_dim"]),
+        "frozen_readout": str(config["frozen_readout"]),
+        "frozen_grid": int(config["frozen_grid"]),
+        "encoder_weights": _encoder_weights_digest(encoder),
+    }
 
 
 def build_frozen_feature_cache(
@@ -110,23 +155,19 @@ def build_frozen_feature_cache(
     device = torch.device(device)
     loader = DataLoader(
         dataset, batch_size=batch_size, shuffle=False, num_workers=num_workers,
-        pin_memory=(device.type != "cpu"),
+        pin_memory=(device.type == "cuda"),
     )  # fmt: skip
     was_training = model.training
     model.eval()
     try:
         batches = iter(loader)
-        first = next(batches)
-        first = _normalize(first["pixels"], model, device)
+        first = _normalize(next(batches)["pixels"], model, device)
         with torch.no_grad():
-            probe = model.frozen_encoder_readout(first)
-        count, steps, dim = len(dataset), probe.size(1), probe.size(-1)
+            features = model.frozen_encoder_readout(first)
+        count, steps, dim = len(dataset), features.size(1), features.size(-1)
         cache = np.lib.format.open_memmap(temp_path, mode="w+", dtype="float32", shape=(count, steps, dim))
         offset = 0
-        batch = first
         while True:
-            with torch.no_grad():
-                features = model.frozen_encoder_readout(batch)
             end = offset + features.size(0)
             cache[offset:end] = features.detach().cpu().float().numpy()
             offset = end
@@ -136,9 +177,12 @@ def build_frozen_feature_cache(
                 batch = _normalize(next(batches)["pixels"], model, device)
             except StopIteration:
                 break
+            with torch.no_grad():
+                features = model.frozen_encoder_readout(batch)
         if offset != count:
             raise RuntimeError(f"cached {offset} windows but the dataset has {count}.")
-        del cache  # flush the memmap before the atomic rename
+        cache.flush()
+        del cache  # flush and close the memmap before the atomic rename
         os.replace(temp_path, _features_path(cache_dir))
         _write_metadata(
             cache_dir,

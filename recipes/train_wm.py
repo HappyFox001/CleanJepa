@@ -253,6 +253,7 @@ from cleanjepa.data import (
     PairEpochSampler,
     build_frozen_feature_cache,
     episode_groups,
+    frozen_cache_key,
     resolve_data,
     split_episodes,
 )
@@ -308,7 +309,7 @@ class WorldModelStep(nn.Module):
 
     def forward(
         self,
-        pixels: torch.Tensor,
+        pixels: torch.Tensor | None,
         actions: torch.Tensor,
         prev_action: torch.Tensor | None = None,
         pair_pixels: torch.Tensor | None = None,
@@ -617,25 +618,10 @@ def main() -> None:
 
     if args.frozen_cache_dir:
         # Cache the readout, not the adapter state: adapter/predictor settings can change without
-        # invalidating the encoder features. The dataset fingerprint and split keep a stale cache
-        # from silently training on different windows.
-        cache_key = {
-            "data": data_fingerprint,
-            "episodes": None if train_eps is None else sorted(int(i) for i in train_eps),
-            "windows": len(dataset),
-            "num_steps": hdf5["num_steps"],
-            "frameskip": args.frameskip,
-            "img_size": img_size,
-            "patch_size": patch_size,
-            "encoder": args.encoder,
-            "encoder_modules": list(args.encoder_module),
-            "dinov2_model": args.dinov2_model,
-            "enc_depth": args.enc_depth,
-            "enc_heads": args.enc_heads,
-            "embed_dim": args.embed_dim,
-            "frozen_readout": args.frozen_readout,
-            "frozen_grid": args.frozen_grid,
-        }
+        # invalidating the encoder features.
+        cache_key = frozen_cache_key(
+            model, data_fingerprint, train_eps, len(dataset), hdf5["num_steps"], vars(args)
+        )
         if main_rank:
             build_frozen_feature_cache(
                 model, dataset, args.frozen_cache_dir, cache_key,
@@ -786,10 +772,16 @@ def main() -> None:
         last_actions: torch.Tensor | None = None
 
         for step, batch in enumerate(loader, start=1):
-            pixels = batch["pixels"].to(device, non_blocking=True)
-            if pixels.dtype == torch.uint8:
-                # HDF5 frames arrive as uint8 on CUDA (normalized here) or already normalized on CPU.
-                pixels = gpu_normalize_pixels(pixels, img_size=img_size)
+            features = batch.get("features")
+            if features is not None:
+                features = features.to(device, non_blocking=True)
+            need_pixels = features is None or dsreg_head is not None or step == len(loader)
+            pixels: torch.Tensor | None = None
+            if need_pixels:
+                pixels = batch["pixels"].to(device, non_blocking=True)
+                if pixels.dtype == torch.uint8:
+                    # HDF5 frames arrive as uint8 on CUDA (normalized here) or already normalized on CPU.
+                    pixels = gpu_normalize_pixels(pixels, img_size=img_size)
             actions = batch["action"].to(device, non_blocking=True)
             last_pixels, last_actions = pixels, actions
 
@@ -800,9 +792,6 @@ def main() -> None:
                     pair_pixels = batch["pair_pixels"].to(device, non_blocking=True)
                     if pair_pixels.dtype == torch.uint8:
                         pair_pixels = gpu_normalize_pixels(pair_pixels, img_size=img_size)
-                features = batch.get("features")
-                if features is not None:
-                    features = features.to(device, non_blocking=True)
                 feat, emb, pred_emb, intact, pair_emb, rollout = step_module(
                     pixels, actions, prev_action, pair_pixels, features
                 )
