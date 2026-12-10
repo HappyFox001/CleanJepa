@@ -76,8 +76,9 @@ class VISReg(nn.Module):
     @staticmethod
     def gaussian_quantiles(n: int, device: torch.device | None = None) -> torch.Tensor:
         """FP32 (n,) standard Gaussian quantiles Phi^-1(i / (n + 1)) for i = 1..n (Algorithm 1)."""
-        levels = torch.arange(1, n + 1, dtype=torch.float64, device=device) / (n + 1)
-        return torch.special.ndtri(levels).float()
+        # Compute in FP64 on CPU before moving to `device`, because MPS does not support float64.
+        levels = torch.arange(1, n + 1, dtype=torch.float64) / (n + 1)
+        return torch.special.ndtri(levels).to(device=device, dtype=torch.float32)
 
     def forward(self, emb: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Accepts (B, D), (B, T, D), or (B, T, N, D). Computes FP32 stats across B, even under AMP."""
