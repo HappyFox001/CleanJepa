@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from cleanjepa.data.frames import HDF5FrameDataset
+from cleanjepa.data.frozen_cache import FrozenFeatureDataset, build_frozen_feature_cache
 from cleanjepa.data.hub import resolve_data
 from cleanjepa.data.pairs import HDF5PairDataset, PairEpochSampler
 from cleanjepa.data.trajectory import (
@@ -32,6 +33,7 @@ from cleanjepa.data.vision import (
 )
 
 __all__ = [
+    "FrozenFeatureDataset",
     "HDF5FrameDataset",
     "HDF5PairDataset",
     "HDF5TrajectoryDataset",
@@ -45,6 +47,7 @@ __all__ = [
     "VideoClipDataset",
     "WebDatasetImageDataset",
     "WebDatasetImageLoader",
+    "build_frozen_feature_cache",
     "build_image_dataset",
     "build_video_dataset",
     "episode_groups",

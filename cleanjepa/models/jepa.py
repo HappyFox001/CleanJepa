@@ -213,6 +213,27 @@ class JEPAWorldModel(nn.Module):
         """pixels: (B, T, C, H, W) -> (B, T, D) for cls or (B, T, N, D) for patches."""
         return self.encode_features(pixels)[1]
 
+    def _frozen_flat_features(self, flat: torch.Tensor) -> torch.Tensor:
+        """(B * T, C, H, W) -> the fixed Frozen Eyes encoder readout's input features."""
+        tokens = "cls" if self.frozen_readout == "cls" else "patches"
+        with torch.no_grad():
+            return self.encoder(flat, return_tokens=tokens, pool=1)
+
+    @torch.no_grad()
+    def frozen_encoder_readout(self, pixels: torch.Tensor) -> torch.Tensor:
+        """Frozen Eyes cache input: `(B, T, C, H, W)` -> fixed readout `(B, T, m)`."""
+        if not self.frozen_eyes:
+            raise ValueError("frozen_encoder_readout needs frozen_eyes=True.")
+        B, T = pixels.shape[:2]
+        flat = pixels.reshape(B * T, *pixels.shape[2:])
+        return self.projector.read(self._frozen_flat_features(flat)).reshape(B, T, -1)
+
+    def encode_cached_features(self, features: torch.Tensor) -> torch.Tensor:
+        """A cached `(B, T, m)` Frozen Eyes readout -> compact states `(B, T, D)`."""
+        if not self.frozen_eyes:
+            raise ValueError("encode_cached_features needs frozen_eyes=True.")
+        return self.projector.forward_readout(features)
+
     def encode_features(self, pixels: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Encoder features before the projector and the projected embeddings.
 
@@ -228,9 +249,7 @@ class JEPAWorldModel(nn.Module):
         B, T = pixels.shape[:2]
         flat = pixels.reshape(B * T, *pixels.shape[2:])
         if self.frozen_eyes:
-            tokens = "cls" if self.frozen_readout == "cls" else "patches"
-            with torch.no_grad():
-                feat = self.encoder(flat, return_tokens=tokens, pool=1)
+            feat = self._frozen_flat_features(flat)
             emb = self.projector(feat)
             feat = feat.reshape(B, T, *feat.shape[1:]) if feat.ndim > 1 else feat.reshape(B, T, feat.size(-1))
             return feat, emb.reshape(B, T, self.embed_dim)

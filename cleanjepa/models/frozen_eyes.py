@@ -104,10 +104,18 @@ class FrozenEyesAdapter(nn.Module):
         x = F.adaptive_avg_pool2d(x, (self.grid, self.grid))
         return x.flatten(1)
 
-    def forward(self, features: torch.Tensor) -> torch.Tensor:
-        """Encoder features -> compact state `(B, embed_dim)`."""
-        x = self.norm(self.read(features))
+    def forward_readout(self, readout: torch.Tensor) -> torch.Tensor:
+        """A precomputed readout `(..., feature_dim)` -> compact state `(..., embed_dim)`.
+
+        `forward` is `forward_readout(read(features))`; cached Frozen Eyes features use this
+        entry point directly.
+        """
+        x = self.norm(readout)
         out = self.linear(x)
         if self.mlp is not None:
             out = out + self.mlp(x)
         return out
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        """Encoder features -> compact state `(B, embed_dim)`."""
+        return self.forward_readout(self.read(features))

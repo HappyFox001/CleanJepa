@@ -185,6 +185,7 @@ class WMModelConfig:
     frozen_grid: int = 2
     frozen_adapter: str = "mlp"
     frozen_adapter_hidden: int = 2048
+    frozen_cache_dir: str = ""
     predictor_head: str = "mlp"
     rollout_steps: int = 0
     rollout_weight: float = 1.0

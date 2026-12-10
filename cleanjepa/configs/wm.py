@@ -34,7 +34,8 @@ LEGACY_ARGS = {
     "split_pair_bins": 0, "playwm": False, "playwm_gamma": 0.99, "playwm_tau": 0.5, "playwm_ema": 0.005,
     "playwm_beta": 10.0, "playwm_hidden": 512, "playwm_depth": 3, "playwm_lr": 3e-4,
     "frozen_eyes": False, "frozen_readout": "grid", "frozen_grid": 2, "frozen_adapter": "mlp",
-    "frozen_adapter_hidden": 2048, "predictor_head": "mlp", "rollout_steps": 0, "rollout_weight": 1.0,
+    "frozen_adapter_hidden": 2048, "frozen_cache_dir": "", "predictor_head": "mlp",
+    "rollout_steps": 0, "rollout_weight": 1.0,
 }  # fmt: skip
 # Settings that only matter for one regularizer.
 REG_ARGS = {
@@ -114,6 +115,7 @@ WM_LEGACY_FIELDS: dict[str, str] = {
     "model.frozen_grid": "frozen_grid",
     "model.frozen_adapter": "frozen_adapter",
     "model.frozen_adapter_hidden": "frozen_adapter_hidden",
+    "model.frozen_cache_dir": "frozen_cache_dir",
     "model.predictor_head": "predictor_head",
     "model.rollout_steps": "rollout_steps",
     "model.rollout_weight": "rollout_weight",
@@ -348,6 +350,8 @@ def parse_wm_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--frozen-adapter", choices=WM_CHOICES["frozen_adapter"], default="mlp",
                    help="Frozen-eyes adapter: linear affine map or affine + residual MLP.")  # fmt: skip
     p.add_argument("--frozen-adapter-hidden", type=int, default=2048, help="Residual MLP hidden width.")
+    p.add_argument("--frozen-cache-dir", type=str, default="",
+                   help="Optional directory for cached frozen-encoder readouts (needs --frozen-eyes).")  # fmt: skip
     p.add_argument("--predictor-head", choices=WM_CHOICES["predictor_head"], default="mlp",
                    help="Predictor output head: MLP (default) or linear (Frozen Eyes).")  # fmt: skip
     p.add_argument("--rollout-steps", type=int, default=0,
@@ -487,4 +491,6 @@ def parse_wm_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             p.error("--frozen-eyes cannot be combined with --splitjepa.")
         if args.frozen_grid < 1 or args.frozen_adapter_hidden < 1:
             p.error("--frozen-grid and --frozen-adapter-hidden must be >= 1.")
+    elif args.frozen_cache_dir:
+        p.error("--frozen-cache-dir needs --frozen-eyes: only a frozen encoder's readout is cacheable.")
     return args

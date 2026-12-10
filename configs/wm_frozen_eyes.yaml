@@ -29,6 +29,8 @@ model:
   frozen_grid: 2
   frozen_adapter: mlp
   frozen_adapter_hidden: 2048
+  # Optional: cache the fixed encoder readout once and reuse it across epochs/runs.
+  # frozen_cache_dir: runs/wm_frozen_eyes_cache
   predictor_head: linear
   rollout_steps: 5
   rollout_weight: 1.0

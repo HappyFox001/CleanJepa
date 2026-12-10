@@ -112,6 +112,31 @@ def test_frozen_eyes_model_keeps_encoder_frozen_and_trains_adapter():
     assert all(torch.equal(value, model.encoder.state_dict()[key]) for key, value in encoder_before.items())
 
 
+def test_frozen_eyes_cached_readout_matches_online_forward_and_gradients():
+    model = _model().eval()  # no predictor dropout: compare the two readout paths, not masks
+    pixels = torch.randn(2, 4, 3, 28, 28)
+    actions = torch.randn(2, 4, 2)
+    readout = model.frozen_encoder_readout(pixels)
+    assert readout.shape == (2, 4, 4 * 32)  # 2x2 grid over 4x4 patches, 32-d encoder
+
+    feat, emb_online = model.encode_features(pixels)
+    pred_online = model.predict(emb_online[:, :3], model.encode_actions(actions[:, :3]))
+    loss_online = pred_online.square().mean() + emb_online.square().mean()
+    loss_online.backward()
+    grads = {name: p.grad.detach().clone() for name, p in model.named_parameters() if p.grad is not None}
+
+    model.zero_grad(set_to_none=True)
+    emb_cached = model.encode_cached_features(readout)
+    pred_cached = model.predict(emb_cached[:, :3], model.encode_actions(actions[:, :3]))
+    loss_cached = pred_cached.square().mean() + emb_cached.square().mean()
+    loss_cached.backward()
+
+    torch.testing.assert_close(emb_cached, emb_online, atol=1e-6, rtol=0)
+    torch.testing.assert_close(loss_cached, loss_online, atol=1e-6, rtol=0)
+    for name, value in grads.items():
+        torch.testing.assert_close(model.get_parameter(name).grad, value, atol=1e-5, rtol=0, msg=name)
+
+
 def test_frozen_eyes_checkpoint_round_trip_and_v2(tmp_path):
     model = _model()
     args = {
@@ -153,6 +178,7 @@ def test_frozen_eyes_preset_and_config_parse(monkeypatch):
     assert (preset.embed_dim, preset.state_dim) == (384, 192)
     assert (preset.frozen_readout, preset.frozen_grid, preset.frozen_adapter) == ("grid", 2, "mlp")
     assert (preset.predictor_head, preset.rollout_steps) == ("linear", 5)
+    assert parse("--preset", "frozen-eyes", "--frozen-cache-dir", "cache").frozen_cache_dir == "cache"
     cfg = load_config(WorldModelConfig, REPO_ROOT / "configs" / "wm_frozen_eyes.yaml")
     assert cfg.model.frozen_eyes and cfg.model.state_dim == 192
     assert cfg.model.rollout_steps == 5
@@ -162,6 +188,8 @@ def test_frozen_eyes_preset_and_config_parse(monkeypatch):
         parse("--frozen-eyes", "--no-projector")
     with pytest.raises(SystemExit):
         parse("--frozen-eyes", "--sadl-weight", "0.01")
+    with pytest.raises(SystemExit):
+        parse("--frozen-cache-dir", "cache")
 
 
 def test_frozen_eyes_train_wm_rollout_resume_and_v2(monkeypatch, tmp_path):
@@ -191,6 +219,47 @@ def test_frozen_eyes_train_wm_rollout_resume_and_v2(monkeypatch, tmp_path):
     assert isinstance(exported.projector, FrozenEyesAdapter)
     assert bundle["config"]["frozen_eyes"] is True
     assert all(torch.equal(v, exported.state_dict()[k]) for k, v in full.items())
+
+
+def test_frozen_eyes_feature_cache_matches_online_and_resumes(monkeypatch, tmp_path):
+    train_wm = _load_recipe("train_wm")
+    eval_plan = _load_recipe("eval_plan")
+    monkeypatch.setattr(train_wm, "HDF5TrajectoryDataset", _NormalizedDataset)
+    common = [
+        "--data", _placeholder_data(tmp_path), "--frameskip", "1",
+        "--frozen-eyes", "--state-dim", "16", "--frozen-adapter-hidden", "32",
+        "--predictor-head", "linear", "--rollout-steps", "2", "--epochs", "2", "--val-fraction", "0.1",
+    ]  # fmt: skip
+    cache = tmp_path / "cache"
+    _train(monkeypatch, train_wm, *common, "--save-dir", str(tmp_path / "online"))
+    _train(monkeypatch, train_wm, *common, "--frozen-cache-dir", str(cache),
+           "--save-dir", str(tmp_path / "cached"))  # fmt: skip
+    assert (cache / "features.npy").is_file() and (cache / "metadata.json").is_file()
+
+    online = torch.load(tmp_path / "online" / "epoch_02.pt", map_location="cpu")["model"]
+    cached = torch.load(tmp_path / "cached" / "epoch_02.pt", map_location="cpu")["model"]
+    for key, value in online.items():
+        torch.testing.assert_close(cached[key], value, atol=1e-5, rtol=0, msg=key)
+
+    # Resuming a cached run reuses the cache and reproduces epoch 2 exactly.
+    _train(monkeypatch, train_wm, *common, "--frozen-cache-dir", str(cache),
+           "--resume", str(tmp_path / "cached" / "epoch_01.pt"), "--save-dir", str(tmp_path / "resumed"))  # fmt: skip
+    resumed = torch.load(tmp_path / "resumed" / "epoch_02.pt", map_location="cpu")["model"]
+    assert all(torch.equal(cached[key], resumed[key]) for key in cached)
+
+    # The resulting checkpoint still evaluates online through the raw-frame path.
+    out = tmp_path / "plan.json"
+    eval_plan.main(
+        ["--env", "toy", "--ckpt", str(tmp_path / "cached" / "epoch_02.pt"), "--planner", "cem",
+         "--num-eval", "2", "--horizon", "2", "--budget", "2", "--num-samples", "4",
+         "--n-steps", "2", "--device", "cpu", "--out", str(out)]
+    )  # fmt: skip
+    assert json.loads(out.read_text())["metrics"]["success_rate"] >= 0.0
+
+    # A cache built for another readout is refused rather than silently reused.
+    with pytest.raises(ValueError, match="different dataset, split, encoder, or readout"):
+        _train(monkeypatch, train_wm, *common, "--frozen-readout", "mean", "--frozen-cache-dir", str(cache),
+               "--epochs", "1", "--save-dir", str(tmp_path / "stale"))  # fmt: skip
 
 
 def test_frozen_eyes_planning_rollout_with_eval_plan(monkeypatch, tmp_path):
