@@ -5,7 +5,7 @@ import math
 
 import pytest
 import torch
-from helpers import _load_recipe, _toy_data
+from helpers import _held_out_group, _load_recipe, _replay_toy_data, _toy_data
 
 from cleanjepa import LeWAM
 from cleanjepa.checkpoint import load_world_model
@@ -125,6 +125,41 @@ def test_train_lewam_end_to_end_and_exact_resume(tmp_path):
 
     with pytest.raises(SystemExit, match="lr"):
         train_lewam.main([*common, "--lr", "1e-3", "--resume", str(save / "epoch_01.pt")])
+
+
+def test_train_lewam_holds_out_whole_groups_and_resumes_older_checkpoints(monkeypatch, tmp_path):
+    pytest.importorskip("hdf5plugin")
+    train_lewam, splits = _load_recipe("train_lewam"), []
+
+    class Recorded(train_lewam.LeWAMWindows):
+        def __init__(self, path, episodes=None, **kwargs):
+            splits.append(None if episodes is None else [int(e) for e in episodes])
+            super().__init__(path, episodes=episodes, **kwargs)
+
+    monkeypatch.setattr(train_lewam, "LeWAMWindows", Recorded)
+    data, episodes = _replay_toy_data(tmp_path)
+    common = ["--data", data, *TINY, "--epochs", "2", "--val-fraction", "0.25"]
+
+    # Every replay of a held-out demonstration is held out with it.
+    train_lewam.main([*common, "--val-group-key", "pos", "--save-dir", str(tmp_path / "grouped")])
+    _, train, val = splits[:3]
+    assert val == _held_out_group(episodes) and train == sorted(set(range(episodes)) - set(val))
+    grouped = tmp_path / "grouped" / "epoch_01.pt"
+    assert torch.load(grouped, map_location="cpu")["args"]["val_group_key"] == "pos"
+    with pytest.raises(SystemExit, match="val_group_key"):
+        train_lewam.main([*common, "--save-dir", str(tmp_path / "grouped"), "--resume", str(grouped)])
+
+    # A checkpoint saved before --val-group-key existed was split episode by episode: it resumes as
+    # such, and refuses a grouped split.
+    train_lewam.main([*common, "--save-dir", str(tmp_path / "old")])
+    old = torch.load(tmp_path / "old" / "epoch_01.pt", map_location="cpu")
+    del old["args"]["val_group_key"]
+    torch.save(old, tmp_path / "old" / "before.pt")
+    resume = [*common, "--save-dir", str(tmp_path / "old"), "--resume", str(tmp_path / "old" / "before.pt")]
+    train_lewam.main(resume)
+    assert (tmp_path / "old" / "epoch_02.pt").exists()
+    with pytest.raises(SystemExit, match="val_group_key"):
+        train_lewam.main([*resume, "--val-group-key", "pos"])
 
 
 def test_eval_plan_plans_with_a_lewam_checkpoint(tmp_path):

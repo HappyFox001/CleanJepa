@@ -74,7 +74,7 @@ from cleanjepa import (
     maybe_compile,
     run_metadata,
 )
-from cleanjepa.data import HDF5TrajectoryDataset, resolve_data, split_episodes
+from cleanjepa.data import HDF5TrajectoryDataset, episode_groups, resolve_data, split_episodes
 from cleanjepa.training import (
     append_jsonl,
     prepare_save_dir,
@@ -91,6 +91,8 @@ RESUME_FREE_ARGS = {
     "data", "encoder_ckpt", "num_workers", "compile", "save_dir", "resume", "log_every", "deterministic",
     "val_batches", "plan_episodes", "plan_horizon", "plan_samples", "plan_iters", "planner",
 }  # fmt: skip
+# Values that checkpoints saved before a setting existed were trained with.
+LEGACY_ARGS: dict[str, object] = {"val_group_key": ""}
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -99,8 +101,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="HDF5 trajectory file: a local path or <owner>/<repo>/<file> of a Hugging Face dataset.")
     p.add_argument("--num-frames", type=int, default=4, help="Clip length T; the rollout context is T - 1 frames.")
     p.add_argument("--frameskip", type=int, default=5)
-    p.add_argument("--val-fraction", type=float, default=0.1, help="Share of episodes held out for validation (0 = none).")
+    p.add_argument("--val-fraction", type=float, default=0.1,
+                   help="Share of episodes (or of --val-group-key groups) held out for validation (0 = none).")
     p.add_argument("--val-split-seed", type=int, default=0)
+    p.add_argument("--val-group-key", type=str, default="",
+                   help="Hold out whole groups of episodes that start alike in this column (e.g. state, for the "
+                        "replays of one demonstration in LeWM's Push-T file); empty: every episode alone.")  # fmt: skip
     p.add_argument("--val-batches", type=int, default=20)
     # Frozen encoder
     p.add_argument("--encoder", choices=["vjepa", "vit", "dinov2"], default="vjepa")
@@ -325,7 +331,8 @@ def main(argv: list[str] | None = None) -> None:
             "return_uint8": device.type == "cuda"}  # fmt: skip
     dataset = HDF5TrajectoryDataset(data_path, **hdf5)
     if args.val_fraction > 0:
-        train_eps, val_eps = split_episodes(dataset.all_episodes, args.val_fraction, args.val_split_seed)
+        groups = episode_groups(data_path, args.val_group_key) if args.val_group_key else None
+        train_eps, val_eps = split_episodes(dataset.all_episodes, args.val_fraction, args.val_split_seed, groups)
         dataset = HDF5TrajectoryDataset(data_path, episodes=train_eps, **hdf5)
         val_dataset = HDF5TrajectoryDataset(data_path, episodes=val_eps, **hdf5)
     action_dim = dataset.action_dim
@@ -366,7 +373,7 @@ def main(argv: list[str] | None = None) -> None:
         ckpt = torch.load(args.resume, map_location=device)
         if ckpt.get("format") != CHECKPOINT_FORMAT:
             raise SystemExit(f"--resume: expected a {CHECKPOINT_FORMAT} checkpoint, got {ckpt.get('format')!r}.")
-        changed = resume_mismatches(ckpt["args"], vars(args), free=RESUME_FREE_ARGS)
+        changed = resume_mismatches(ckpt["args"], vars(args), free=RESUME_FREE_ARGS, legacy=LEGACY_ARGS)
         if changed:
             key, saved, current = changed[0]
             raise SystemExit(f"--resume mismatch: checkpoint has {key}={saved!r}, but this run has {key}={current!r}.")

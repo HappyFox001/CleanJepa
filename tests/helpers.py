@@ -71,6 +71,29 @@ def _toy_data(directory, **kwargs):
     return str(path)
 
 
+def _replay_toy_data(directory, groups=4):
+    """`_toy_data` where episode e starts where episode e % groups does, as replays of one demonstration
+    do, so `episode_groups(path, "pos")` puts episodes e, e + groups, e + 2 * groups, ... in one group."""
+    import h5py
+    import numpy as np
+
+    path = _toy_data(directory)
+    with h5py.File(path, "r+") as f:
+        steps = int(f["step_idx"][:].max()) + 1
+        pos = f["pos"][:]
+        firsts = pos[::steps]
+        pos[::steps] = firsts[np.arange(len(firsts)) % groups]
+        f["pos"][...] = pos
+        return path, len(firsts)
+
+
+def _held_out_group(episodes, groups=4, seed=0):
+    """Episodes `split_episodes(..., val_fraction=1 / groups, seed)` holds out for `_replay_toy_data`:
+    groups are ordered by their first episode, and the group drawn first goes to validation."""
+    held = int(torch.randperm(groups, generator=torch.Generator().manual_seed(seed))[0])
+    return list(range(held, episodes, groups))
+
+
 def _toy_args(directory, **kwargs):
     """`--data` (a `_toy_data` file) and `--frameskip 1`, so one model step is one toy-world step."""
     return ["--data", _toy_data(directory, **kwargs), "--frameskip", "1"]

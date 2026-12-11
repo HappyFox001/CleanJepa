@@ -33,7 +33,8 @@ Remaining differences from the official code:
   `resnet18dp` (ResNet18 with GroupNorm, a 202-pixel random crop, and a 32-keypoint spatial softmax)
   and the frozen DINOv3 backbone are not ported.
 - One camera view: no multi-view tokens, view embeddings, or per-view goals.
-- Validation holds out whole episodes (`--val-fraction`); the official code holds out 10% of the start
+- Validation holds out whole episodes (`--val-fraction`), or whole `--val-group-key` groups such as the
+  noisy replays of one demonstration; the official code holds out 10% of the start
   frames of the same episodes. A checkpoint is written every epoch; there is no `lewam_best.pt`.
 - SIGReg: the grouped form only, with one draw of random projections shared by all groups in a step
   (the official code draws per group), computed in FP32 under AMP. No `sigreg_proj_dim` projection
@@ -74,7 +75,7 @@ from cleanjepa import (
     run_metadata,
 )
 from cleanjepa.checkpoint import check_format, save_world_model
-from cleanjepa.data import resolve_data, split_episodes
+from cleanjepa.data import episode_groups, resolve_data, split_episodes
 from cleanjepa.training import (
     append_jsonl,
     prepare_save_dir,
@@ -86,6 +87,8 @@ from cleanjepa.training import (
 # Settings that may differ on resume because they do not change the experiment.
 RESUME_FREE_ARGS = {"data", "num_workers", "compile", "save_dir", "resume", "log_every", "deterministic", "val_batches",
                     "preset"}  # fmt: skip
+# Values that checkpoints saved before a setting existed were trained with.
+LEGACY_ARGS: dict[str, object] = {"val_group_key": ""}
 PRESETS: dict[str, dict[str, object]] = {
     # Goal reaching: goals sampled up to h_max model steps ahead, history spaced one model step apart.
     "gr": {"goal_type": "sampled", "history_stride": None, "epochs": 50, "warmup_epochs": 5, "batch_size": 128,
@@ -103,8 +106,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--data", type=str, required=True, help="HDF5 file: a local path or <owner>/<repo>/<file> on the Hub.")
     p.add_argument("--img-size", type=int, default=224)
     p.add_argument("--frameskip", type=int, default=5, help="Environment steps per model step.")
-    p.add_argument("--val-fraction", type=float, default=0.1, help="Share of episodes held out (0 = none).")
+    p.add_argument("--val-fraction", type=float, default=0.1, help="Share of episodes (or of --val-group-key groups) held out (0 = none).")
     p.add_argument("--val-split-seed", type=int, default=0)
+    p.add_argument("--val-group-key", type=str, default="",
+                   help="Hold out whole groups of episodes that start alike in this column (e.g. state, for the "
+                        "replays of one demonstration in LeWM's Push-T file); empty: every episode alone.")  # fmt: skip
     p.add_argument("--val-batches", type=int, default=20)
     # Encoder (ViT, CLS token)
     p.add_argument("--patch-size", type=int, default=14)
@@ -361,7 +367,7 @@ def validate(
 
 def check_resume(ckpt: dict, args: argparse.Namespace, action_stats: dict, steps_per_epoch: int, fingerprint: dict) -> None:
     """Refuse a resume that would change the experiment (settings, dataset, or epoch length)."""
-    mismatches = resume_mismatches(ckpt["args"], vars(args), RESUME_FREE_ARGS)
+    mismatches = resume_mismatches(ckpt["args"], vars(args), RESUME_FREE_ARGS, LEGACY_ARGS)
     if mismatches:
         key, saved, current = mismatches[0]
         raise SystemExit(f"--resume mismatch: checkpoint has {key}={saved!r}, but this run has {key}={current!r}.")
@@ -400,7 +406,8 @@ def main(argv: list[str] | None = None) -> None:
     dataset = LeWAMWindows(data_path, **windows)
     val_dataset = None
     if args.val_fraction > 0:
-        train_eps, val_eps = split_episodes(dataset.all_episodes, args.val_fraction, args.val_split_seed)
+        groups = episode_groups(data_path, args.val_group_key) if args.val_group_key else None
+        train_eps, val_eps = split_episodes(dataset.all_episodes, args.val_fraction, args.val_split_seed, groups)
         dataset = LeWAMWindows(data_path, episodes=train_eps, **windows)
         val_dataset = LeWAMWindows(data_path, episodes=val_eps, **windows)
     action_stats = {"mean": dataset.act_mean, "std": dataset.act_std}

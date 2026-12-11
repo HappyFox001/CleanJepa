@@ -6,7 +6,7 @@ import types
 
 import pytest
 import torch
-from helpers import _load_recipe, _toy_args
+from helpers import _held_out_group, _load_recipe, _replay_toy_data, _toy_args
 
 from cleanjepa import VideoViTEncoder
 
@@ -68,6 +68,42 @@ def test_vjepa2_ac_recipe_trains_resumes_exactly_and_plans(tmp_path):
         run("--lr", "1e-3", "--resume", str(tmp_path / "full" / "epoch_01.pt"))
     with pytest.raises(SystemExit, match="auto-steps"):
         ac.main([*data, *TINY_AC_ARGS, "--num-frames", "2", "--auto-steps", "2"])
+
+
+def test_vjepa2_ac_recipe_holds_out_whole_groups_and_resumes_older_checkpoints(monkeypatch, tmp_path):
+    pytest.importorskip("hdf5plugin")
+    ac, splits = _load_recipe("train_vjepa2_ac"), []
+
+    class Recorded(ac.HDF5TrajectoryDataset):
+        def __init__(self, path, episodes=None, **kwargs):
+            splits.append(None if episodes is None else [int(e) for e in episodes])
+            super().__init__(path, episodes=episodes, **kwargs)
+
+    monkeypatch.setattr(ac, "HDF5TrajectoryDataset", Recorded)
+    data, episodes = _replay_toy_data(tmp_path)
+    # One process: the recording dataset class is local to this test, so workers could not unpickle it.
+    common = ["--data", data, "--frameskip", "1", *TINY_AC_ARGS, "--num-workers", "0", "--epochs", "2", "--val-fraction", "0.25"]
+
+    # Every replay of a held-out demonstration is held out with it.
+    ac.main([*common, "--val-group-key", "pos", "--save-dir", str(tmp_path / "grouped")])
+    _, train, val = splits[:3]
+    assert val == _held_out_group(episodes) and train == sorted(set(range(episodes)) - set(val))
+    grouped = tmp_path / "grouped" / "epoch_01.pt"
+    assert torch.load(grouped, map_location="cpu")["args"]["val_group_key"] == "pos"
+    with pytest.raises(SystemExit, match="val_group_key"):
+        ac.main([*common, "--save-dir", str(tmp_path / "grouped"), "--resume", str(grouped)])
+
+    # A checkpoint saved before --val-group-key existed was split episode by episode: it resumes as
+    # such, and refuses a grouped split.
+    ac.main([*common, "--save-dir", str(tmp_path / "old")])
+    old = torch.load(tmp_path / "old" / "epoch_01.pt", map_location="cpu")
+    del old["args"]["val_group_key"]
+    torch.save(old, tmp_path / "old" / "before.pt")
+    resume = [*common, "--save-dir", str(tmp_path / "old"), "--resume", str(tmp_path / "old" / "before.pt")]
+    ac.main(resume)
+    assert (tmp_path / "old" / "epoch_02.pt").exists()
+    with pytest.raises(SystemExit, match="val_group_key"):
+        ac.main([*resume, "--val-group-key", "pos"])
 
 
 def test_vjepa2_ac_recipe_loads_a_vjepa_encoder_checkpoint(tmp_path):
