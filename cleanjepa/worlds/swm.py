@@ -271,6 +271,7 @@ class SwmPlanningWorld(PlanningWorld):
     ):
         import h5py
         import hdf5plugin  # noqa: F401
+        import numpy as np
 
         super().__init__()
         self.env, self.env_name, self.data_path = env, ENV_PRESETS[env]["env_name"], data_path
@@ -282,8 +283,12 @@ class SwmPlanningWorld(PlanningWorld):
             steps = f["step_idx"][:]
             actions = f["action"][:]
             self.action_dim = int(actions.shape[-1])
-            self.action_low = torch.from_numpy(actions.min(axis=0)).float()
-            self.action_high = torch.from_numpy(actions.max(axis=0)).float()
+            # LeWM / swm HDF5 files store NaN on episode-terminal steps; compute bounds over finite rows only.
+            valid = actions[np.isfinite(actions).all(axis=-1)]
+            if len(valid) == 0:
+                raise ValueError(f"{data_path} has no finite actions to infer random_actions bounds.")
+            self.action_low = torch.from_numpy(valid.min(axis=0).astype("float32"))
+            self.action_high = torch.from_numpy(valid.max(axis=0).astype("float32"))
         self.rows, self.episodes, self.starts = select_starts(ep_ids, steps, goal_offset, num_tasks, seed, episodes)
         self.protocol = {
             "env_name": self.env_name, "goal_offset": goal_offset, "receding_horizon": receding_horizon,

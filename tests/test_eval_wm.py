@@ -1075,3 +1075,39 @@ def test_swm_random_actions_shape_bounds_and_determinism():
     assert act.shape == (2, 3)
     assert np.isfinite(act[0]).all()
     assert np.isnan(act[1]).all()
+
+
+def test_swm_planning_world_ignores_nan_terminal_actions(tmp_path):
+    """SwmPlanningWorld computes finite [action_low, action_high] bounds when terminal actions are NaN."""
+    h5py = pytest.importorskip("h5py")
+    pytest.importorskip("hdf5plugin")
+    import numpy as np
+
+    from cleanjepa.worlds.swm import SwmPlanningWorld
+
+    path = tmp_path / "pusht_nan.h5"
+    # 3 episodes x 10 steps; terminal step of every episode stores NaN actions, as in LeWM *_c1.h5 files.
+    n_eps, ep_len = 3, 10
+    ep_idx = np.repeat(np.arange(n_eps, dtype=np.int64), ep_len)
+    step_idx = np.tile(np.arange(ep_len, dtype=np.int64), n_eps)
+    actions = np.tile(np.array([[-1.5, 2.0], [3.0, -0.5]], dtype=np.float32), (n_eps * ep_len // 2, 1))
+    actions[step_idx == ep_len - 1] = np.nan
+    with h5py.File(path, "w") as f:
+        f.create_dataset("episode_idx", data=ep_idx)
+        f.create_dataset("step_idx", data=step_idx)
+        f.create_dataset("action", data=actions)
+
+    world = SwmPlanningWorld("pusht", str(path), num_tasks=2, goal_offset=3, action_block=1, seed=0)
+    torch.testing.assert_close(world.action_low, torch.tensor([-1.5, -0.5]))
+    torch.testing.assert_close(world.action_high, torch.tensor([3.0, 2.0]))
+    sample = world.random_actions(torch.Generator().manual_seed(0))
+    assert sample.shape == (2, 2) and torch.isfinite(sample).all()
+    assert (sample >= world.action_low).all() and (sample <= world.action_high).all()
+
+    all_nan = tmp_path / "all_nan.h5"
+    with h5py.File(all_nan, "w") as f:
+        f.create_dataset("episode_idx", data=ep_idx)
+        f.create_dataset("step_idx", data=step_idx)
+        f.create_dataset("action", data=np.full_like(actions, np.nan))
+    with pytest.raises(ValueError, match="no finite actions"):
+        SwmPlanningWorld("pusht", str(all_nan), num_tasks=2, goal_offset=3, action_block=1, seed=0)
