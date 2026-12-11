@@ -1025,3 +1025,28 @@ def test_lewam_checkpoint_round_trip(tmp_path):
     with pytest.raises(ValueError, match="arch"):
         build_world_model({**args, "arch": "other"}, 3)
     assert not isinstance(build_world_model(TINY_CFG, 2), LeWAM)
+
+
+def test_swm_random_actions_shape_bounds_and_determinism():
+    """SwmPlanningWorld.random_actions returns deterministic, finite (B, A) actions within bounds."""
+    import numpy as np
+
+    from cleanjepa.worlds.swm import SwmPlanningWorld
+
+    world = SwmPlanningWorld.__new__(SwmPlanningWorld)
+    world.rows = np.arange(5)
+    world.action_dim = 3
+    world.action_low = torch.tensor([-2.5, 0.0, -1.0], dtype=torch.float32)
+    world.action_high = torch.tensor([1.5, 4.0, 1.0], dtype=torch.float32)
+
+    a1 = world.random_actions(torch.Generator().manual_seed(0))
+    a2 = world.random_actions(torch.Generator().manual_seed(0))
+    a3 = world.random_actions(torch.Generator().manual_seed(1))
+
+    assert a1.shape == (5, 3)
+    assert a1.dtype == torch.float32
+    assert torch.isfinite(a1).all()
+    assert (a1 >= world.action_low).all()
+    assert (a1 <= world.action_high).all()
+    assert torch.equal(a1, a2)
+    assert not torch.equal(a1, a3)

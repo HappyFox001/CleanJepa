@@ -276,7 +276,10 @@ class SwmPlanningWorld(PlanningWorld):
         with h5py.File(data_path, "r") as f:
             ep_ids = f["episode_idx" if "episode_idx" in f else "ep_idx"][:]
             steps = f["step_idx"][:]
-            self.action_dim = int(f["action"].shape[-1])
+            actions = f["action"][:]
+            self.action_dim = int(actions.shape[-1])
+            self.action_low = torch.from_numpy(actions.min(axis=0)).float()
+            self.action_high = torch.from_numpy(actions.max(axis=0)).float()
         self.rows, self.episodes, self.starts = select_starts(ep_ids, steps, goal_offset, num_tasks, seed, episodes)
         self.protocol = {
             "env_name": self.env_name, "goal_offset": goal_offset, "receding_horizon": receding_horizon,
@@ -287,6 +290,11 @@ class SwmPlanningWorld(PlanningWorld):
     @property
     def num_tasks(self) -> int:
         return len(self.rows)
+
+    def random_actions(self, generator: torch.Generator) -> torch.Tensor:
+        """(B, A) uniform random raw actions within the dataset's per-dimension [min, max] bounds."""
+        u = torch.rand(self.num_tasks, self.action_dim, generator=generator, dtype=torch.float32)
+        return self.action_low + u * (self.action_high - self.action_low)
 
     def goal_frames(self) -> None:
         return None  # swm renders the goal state during `world.evaluate`.
