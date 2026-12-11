@@ -312,6 +312,18 @@ def test_eval_plan_swm_dry_run_and_closed_loop(monkeypatch, tmp_path, capsys):
     # Each plan covers 5 blocks x 5 steps = 25 env steps, so 6 steps need a single planner call.
     assert result["planner_calls"] == 1
 
+    # Omitting --ckpt runs only the uniform random baseline on swm worlds.
+    base_out = tmp_path / "random_only.json"
+    eval_plan.main([
+        "--env", "pusht", "--data", str(data), "--num-eval", "2", "--goal-offset", "5",
+        "--budget", "6", "--out", str(base_out),
+    ])
+    base_result = json.loads(base_out.read_text())
+    assert base_result["config"]["planner"] is None
+    assert base_result["metrics"] == {"random/success_rate": 0.5}
+    with pytest.raises(SystemExit):
+        eval_plan.parse_args(["--env", "pusht", "--data", str(data), "--held-out"])
+
 
 def test_eval_plan_held_out_draws_tasks_from_validation_episodes(monkeypatch, tmp_path, capsys):
     h5py = pytest.importorskip("h5py")
