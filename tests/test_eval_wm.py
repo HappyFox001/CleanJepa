@@ -23,6 +23,7 @@ from cleanjepa.checkpoint import (
 from cleanjepa.data import split_episodes
 from cleanjepa.hub import load_world_model_for_eval
 from cleanjepa.planners import MPCPolicy
+from cleanjepa.training import export_pretrained_bundle
 from cleanjepa.worlds import Grid9PlanningWorld
 from cleanjepa.worlds.swm import STATE_CALLABLES, HDF5EvalDataset, SwmPolicyAdapter, select_starts
 
@@ -361,6 +362,22 @@ def test_eval_plan_held_out_draws_tasks_from_validation_episodes(monkeypatch, tm
         """Episodes of the tasks that LeWM's sampler (seed 42) draws from these episodes only."""
         return select_starts(np.repeat(range(6), 27), np.tile(range(27), 6), 25, 3, 42, episodes)[1].tolist()
 
+    # The same split must come from a v2 bundle's config + metadata without loading weights.
+    model, cfg, stats = load_world_model(tmp_path / "epoch_01.pt")
+    v2_cfg = {**cfg, "val_fraction": 0.5, "val_split_seed": 0, "val_group_key": "state"}
+    bundle = export_pretrained_bundle(
+        model, tmp_path / "v2_run", v2_cfg, kind="world_model",
+        metadata={"action_stats": stats, "data_fingerprint": file_fingerprint(data)},
+    )  # fmt: skip
+    v2_out = tmp_path / "v2_plan.json"
+    eval_plan.main([
+        "--env", "pusht", "--ckpt", str(bundle), "--data", data, "--num-eval", "3",
+        "--held-out", "--dry-run", "--out", str(v2_out),
+    ])  # fmt: skip
+    v2_result = json.loads(v2_out.read_text())
+    assert v2_result["config"]["held_out"] is True
+    assert v2_result["config"]["tasks"]["episodes"] == held_out_tasks()
+
     # Half of the two demonstrations is held out: the one drawn first, demonstrations ordered by first episode.
     held = int(torch.randperm(2, generator=torch.Generator().manual_seed(0))[0])
     assert held_out_tasks() == tasks_from([held, held + 2, held + 4]) != tasks_from(None)
@@ -375,6 +392,28 @@ def test_eval_plan_held_out_draws_tasks_from_validation_episodes(monkeypatch, tm
     with pytest.raises(SystemExit):
         eval_plan.parse_args(["--env", "grid9-l1", "--held-out"])
     assert "--held-out applies to the swm worlds" in capsys.readouterr().err
+
+
+def test_held_out_episodes_reads_v2_bundle(tmp_path):
+    eval_plan = _load_recipe("eval_plan")
+    data = _write_eval_h5(tmp_path / "data.h5", lengths=(28, 10))
+    cfg = {"val_fraction": 0.5, "val_split_seed": 0, "val_group_key": "state"}
+    fingerprint = file_fingerprint(data)
+    pt = tmp_path / "epoch.pt"
+    torch.save({"args": cfg, "data_fingerprint": fingerprint}, pt)
+    bundle = tmp_path / "pretrained"
+    bundle.mkdir()
+    (bundle / "config.json").write_text(
+        json.dumps({"format": "cleanjepa/v2", "kind": "world_model", "config": cfg,
+                    "metadata": {"data_fingerprint": fingerprint}}),
+        encoding="utf-8",
+    )
+
+    expected = eval_plan.held_out_episodes(str(pt), data)
+    assert eval_plan.held_out_episodes(str(bundle), data) == expected
+    other = _write_eval_h5(tmp_path / "other.h5", lengths=(20, 10))
+    with pytest.raises(SystemExit, match="another file"):
+        eval_plan.held_out_episodes(str(bundle), other)
 
 
 def _small_cfg(**overrides):

@@ -73,6 +73,8 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import json
+from pathlib import Path
 
 import torch
 
@@ -248,8 +250,22 @@ def held_out_episodes(ckpt: str, path: str) -> list[int]:
     `episode_groups` of its `val_group_key`. Checkpoints written before that setting existed were
     split without groups.
     """
-    payload = torch.load(ckpt, map_location="cpu", mmap=True)  # Only the settings, not the weights, are read.
-    cfg, trained_on = payload["args"], payload.get("data_fingerprint")
+    source = Path(ckpt)
+    if source.is_dir():
+        config_path = source / "config.json"
+        if not config_path.is_file():
+            raise SystemExit(f"--held-out: {ckpt} is not a cleanjepa/v2 bundle (missing config.json).")
+        bundle = json.loads(config_path.read_text(encoding="utf-8"))
+        cfg = bundle.get("config")
+        if not isinstance(cfg, dict):
+            raise SystemExit(f"--held-out: {ckpt}'s config.json has no world-model config.")
+        metadata = bundle.get("metadata")
+        trained_on = metadata.get("data_fingerprint") if isinstance(metadata, dict) else None
+    else:
+        if not source.is_file():
+            raise SystemExit(f"--held-out: {ckpt} is neither a checkpoint nor a v2 bundle directory.")
+        payload = torch.load(str(source), map_location="cpu", mmap=True)  # Only settings, not weights, are read.
+        cfg, trained_on = payload["args"], payload.get("data_fingerprint")
     if trained_on is not None and trained_on != file_fingerprint(path):
         raise SystemExit(f"--held-out: the checkpoint was trained on another file than {path}, so its split does not apply.")
     if not cfg.get("val_fraction"):

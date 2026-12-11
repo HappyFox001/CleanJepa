@@ -606,7 +606,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         if save_dir is not None and main_rank:
             export_pretrained_bundle(
                 model, save_dir, vars(args), kind="world_model", subdir="pretrained",
-                metadata={"action_stats": action_stats},
+                metadata={"action_stats": action_stats, "data_fingerprint": data_fingerprint},
             )  # fmt: skip
     finally:
         cleanup_distributed()
