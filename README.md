@@ -62,47 +62,25 @@ Optional extras: `[vision]`, `[video]`, `[multimodal]`, `[wm]`, `[kernels]`, `[f
 
 ## Methods
 
-**Representation JEPAs**
+Everything composes from the same orthogonal registries (`encoders`, `masking`, `predictors`, `objectives`, `planners`) across four compact families:
 
-<table>
-<tr>
-<td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2301.08243">I-JEPA</a></b><br><code>configs/ijepa_vit_b.yaml</code><br><sub><code>ViTEncoder</code> · <code>MultiBlock2DMasker</code> · <code>MaskedPredictor</code> · <code>EMAEncoder</code></sub></td>
-<td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2511.08544">LeJEPA</a> / <a href="https://arxiv.org/abs/2606.02572">VISReg</a></b><br><code>configs/lejepa_muon_wsd.yaml</code><br><sub><code>MultiViewGenerator</code> · <code>SIGReg</code> · <code>VISReg</code> (no EMA) · <code>Muon</code> + WSD</sub></td>
-<td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2602.01456">Rectified LpJEPA</a></b><br><code>configs/rdmreg_vit_s.yaml</code><br><sub><code>MultiViewGenerator</code> · <code>RDMReg</code> (sparse ReLU, no EMA)</sub></td>
-</tr>
-<tr>
-<td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2404.08471">V-JEPA</a> / <a href="https://arxiv.org/abs/2506.09985">V-JEPA 2</a></b><br><code>configs/vjepa_vit_l.yaml</code><br><sub><code>VideoViTEncoder</code> · <code>MultiBlock3DMasker</code> · <code>AttentiveProbe</code></sub></td>
-<td width="33%" valign="top"><b>VL-JEPA (Multimodal)</b><br><code>configs/vljepa_base.yaml</code> · <code>vljepa_video.yaml</code><br><sub><code>MultimodalJEPA</code> · <code>TextTransformerEncoder</code> · <code>CrossModalPredictor</code></sub></td>
-<td width="33%" valign="top"><b>Evaluation & Systems</b><br><code>eval_probe.py</code> · <code>eval_retrieval.py</code> · <code>eval_health.py</code><br><sub>Linear, kNN, Attentive, Dense, Retrieval, FSDP2, FP8, Triton kernels</sub></td>
-</tr>
-</table>
+**Representation JEPAs & Evaluation**
 
-**Action-conditioned world models & disentanglement**
+| Track | Methods | Entrypoint & Presets |
+|---|---|---|
+| **Image** | [I-JEPA](https://arxiv.org/abs/2301.08243) · [LeJEPA](https://arxiv.org/abs/2511.08544) (`SIGReg`) · [Rectified LpJEPA](https://arxiv.org/abs/2602.01456) (`RDMReg`) · [VICReg](https://arxiv.org/abs/2105.04906) · [VISReg](https://arxiv.org/abs/2606.02572) | `pretrain_image.py` (`ijepa_vit_b`, `lejepa_muon_wsd`, `rdmreg_vit_s`) |
+| **Video** | [V-JEPA](https://arxiv.org/abs/2404.08471) · [V-JEPA 2](https://arxiv.org/abs/2506.09985) (3D RoPE) | `pretrain_video.py` (`vjepa_vit_l`, `vjepa_vit_s_wsd`) |
+| **Multimodal** | VL-JEPA (Image-Text & Video-Text) · [X-JEPA](https://aclanthology.org/2026.aacl-long.232/) alignment | `pretrain_multimodal.py` (`vljepa_base`, `vljepa_video`) |
+| **Evaluation** | Linear, kNN, Attentive, Dense probes · Retrieval / Zero-shot · Latent Health | `eval_probe.py` · `eval_retrieval.py` · `eval_health.py` |
 
-<table>
-<tr>
-<td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2603.19312">LeWM</a></b><br><code>train_wm.py --preset lewm</code><br><sub><code>ARPredictor</code> · <code>SIGReg</code></sub></td>
-<td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2608.22764">LpWM</a></b><br><code>train_wm.py --preset lpwm</code><br><sub><code>RDMReg</code></sub></td>
-<td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2105.04906">VICReg WM</a></b><br><code>train_wm.py --preset vicreg</code><br><sub><code>VICReg</code></sub></td>
-</tr>
-<tr>
-<td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2411.04983">DINO-WM</a></b><br><code>train_wm.py --preset dino-wm</code><br><sub><code>FrozenDINOv2Encoder</code></sub><br><br><b><a href="https://arxiv.org/abs/2612.06637">Frozen Eyes</a></b><br><code>configs/wm_frozen_eyes.yaml</code><br><sub><code>FrozenEyesAdapter</code> · compact 192-d states</sub></td>
-<td width="33%" valign="top"><b>Token WM</b><br><code>train_wm.py --rep patches</code><br><sub><code>TokenPredictor</code> (joint / factorized)</sub></td>
-<td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2506.09985">V-JEPA 2-AC</a></b><br><code>train_vjepa2_ac.py</code><br><sub><code>ACPredictor</code> · <code>VJEPA2ACWorldModel</code></sub></td>
-</tr>
-<tr>
-<td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2610.12818">LeWAM</a> / <a href="https://github.com/halcdev/playwm">PlayWM</a></b><br><code>train_lewam.py</code> · <code>--preset playwm</code><br><sub><code>LeWAM</code> · <code>GoalValueCritic</code> · <code>PlayWMPlanner</code></sub></td>
-<td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2607.26056">INTACT</a> / <a href="https://arxiv.org/abs/2611.21596">SADL</a></b><br><code>--preset intact</code> · <code>--sadl-weight</code><br><sub><code>DirectPlanner</code> · <code>SADL</code> bridge</sub></td>
-<td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2610.09457">DSReg</a> / <a href="https://arxiv.org/abs/2610.12349">SplitJEPA</a></b><br><code>--dsreg</code> · <code>--preset splitjepa</code><br><sub>Rotation head · <code>SplitProjector</code> · <code>eval_latents.py</code></sub></td>
-</tr>
-<tr>
-<td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2610.06805">H-JEPA</a></b><br><code>train_hjepa.py</code> · <code>configs/hjepa_l2.yaml</code><br><sub><code>HJEPAWorldModel</code> · <code>HierarchicalPlanner</code></sub></td>
-<td width="33%" valign="top"></td>
-<td width="33%" valign="top"></td>
-</tr>
-</table>
+**Action-Conditioned World Models & Planning**
 
-Planners: `CEMSolver`, `MPPISolver`, `GradientPlanner`, `DirectPlanner`, `LeWAMPlanner`, `PlayWMPlanner`, and `HierarchicalPlanner`.
+| Track | Methods | Entrypoint & Presets |
+|---|---|---|
+| **Latent Dynamics** | [LeWM](https://arxiv.org/abs/2603.19312) · [LpWM](https://arxiv.org/abs/2608.22764) · VICReg WM · [DINO-WM](https://arxiv.org/abs/2411.04983) · [Frozen Eyes](https://arxiv.org/abs/2612.06637) · Token WM · [V-JEPA 2-AC](https://arxiv.org/abs/2506.09985) | `train_wm.py` (`wm_lewm`, `wm_lpwm`, `wm_dinowm`, `wm_frozen_eyes`) · `train_vjepa2_ac.py` |
+| **Hierarchical & Policy** | [H-JEPA](https://arxiv.org/abs/2610.06805) · [LeWAM](https://arxiv.org/abs/2610.12818) · [PlayWM](https://github.com/halcdev/playwm) · [INTACT](https://arxiv.org/abs/2607.26056) | `train_hjepa.py` (`hjepa_l2`) · `train_lewam.py` · `train_wm.py --preset playwm\|intact` |
+| **Disentanglement & Bridges** | [SADL](https://arxiv.org/abs/2611.21596) · [DSReg](https://arxiv.org/abs/2610.09457) · [SplitJEPA](https://arxiv.org/abs/2610.12349) | `train_wm.py` (`--sadl-weight`, `--dsreg`, `wm_splitjepa`) · `eval_latents.py` |
+| **Planners & Benchmarks** | CEM · MPPI · Gradient · Direct · LeWAM · PlayWM · Hierarchical (Toy, Grid9, `swm`) | `eval_plan.py` · `bench_speed.py` |
 
 ## Use it as a library
 
