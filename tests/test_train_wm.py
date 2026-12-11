@@ -406,14 +406,20 @@ def test_presets_compose_and_explicit_flags_win(monkeypatch):
 
 def test_dino_wm_commands_keep_raw_patches(monkeypatch):
     # Read the documented commands, so the flags in the docs cannot drift from this check: the
-    # full command in the train_wm.py docstring and the one in the README's methods table.
+    # full command in the train_wm.py docstring, the dino-wm preset, and the YAML in README.md.
     root = Path(__file__).resolve().parents[1]
     docstring = (root / "recipes" / "train_wm.py").read_text(encoding="utf-8")
     full = next(x.strip() for x in docstring.splitlines() if x.strip().startswith("python recipes/train_wm.py") and "dinov2" in x)
     readme = (root / "README.md").read_text(encoding="utf-8")
-    row = next(x for x in readme.splitlines() if ">DINO-WM</a>" in x)  # Its cell in the methods grid.
-    table = re.search(r"<code>(train_wm\.py[^<]*)</code>", row).group(1)
-    for command in (full.split()[1:], ["train_wm.py", *table.split()[1:], "--data", "x.h5"]):
+    row = next(x for x in readme.splitlines() if "[DINO-WM](" in x)
+    yaml_name = re.search(r"`(wm_dinowm)`", row).group(1)
+    yaml_path = str(root / "configs" / f"{yaml_name}.yaml")
+    commands = (
+        full.split()[1:],
+        ["train_wm.py", "--preset", "dino-wm", "--data", "x.h5"],
+        ["train_wm.py", "--config", yaml_path, "--data", "x.h5"],
+    )
+    for command in commands:
         monkeypatch.setattr(sys, "argv", command)
         args = _load_recipe("train_wm").parse_args()
         assert (args.encoder, args.pool, args.no_projector, args.reg, args.embed_dim) == ("dinov2", 1, True, "none", 384)
