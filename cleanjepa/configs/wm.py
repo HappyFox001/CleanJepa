@@ -42,7 +42,7 @@ REG_ARGS = {
     "sigreg_token_mode": "sigreg", "sigreg_quadrature": "sigreg", "rdm_p": "rdmreg", "rdm_mu": "rdmreg",
     "vicreg_std_correction": "vicreg",
 }  # fmt: skip
-DEFAULT_REG_WEIGHT = {"sigreg": 0.09, "rdmreg": 0.5, "vicreg": 0.09, "none": 0.0}
+DEFAULT_REG_WEIGHT = {"sigreg": 0.09, "rdmreg": 0.5, "vicreg": 0.09, "visreg": 0.5, "none": 0.0}
 # Named flag defaults. `--preset` takes a comma-separated list applied left to right, and flags given on
 # the command line override every preset. Method presets set the paper's model choices; `toy` sets the
 # small sizes that suit the 16x16 toy square world (one model step per environment step).
@@ -50,6 +50,7 @@ PRESETS: dict[str, dict[str, object]] = {
     "lewm": {"rep": "cls", "head": "direct", "reg": "sigreg"},
     "lpwm": {"rep": "cls", "head": "direct", "reg": "rdmreg", "rdm_p": 1.0, "rdm_mu": 0.0},
     "vicreg": {"rep": "cls", "head": "direct", "reg": "vicreg"},
+    "visreg": {"rep": "cls", "head": "direct", "reg": "visreg"},
     "intact": {"rep": "cls", "head": "direct", "reg": "sigreg", "intact": True},
     "playwm": {"rep": "cls", "head": "direct", "reg": "sigreg", "playwm": True},
     # SplitJEPA's official representation loss uses VICReg with variance 1.0 and covariance 0.04.
@@ -78,7 +79,7 @@ WM_CHOICES: dict[str, tuple[object, ...]] = {
     "rep": ("cls", "patches"),
     "head": ("direct", "residual"),
     "projector_act": ("gelu", "silu"),
-    "reg": ("sigreg", "rdmreg", "vicreg", "none"),
+    "reg": ("sigreg", "rdmreg", "vicreg", "visreg", "none"),
     "sigreg_token_mode": ("framemean", "per_position"),
     "sigreg_quadrature": ("trapezoid", "hermite"),
     "vicreg_std_correction": (0, 1),

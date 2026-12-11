@@ -355,6 +355,7 @@ def test_pretrain_image_imagefolder_temp_tensors(tmp_path: Path) -> None:
     [
         ("lejepa_vit_s.yaml", "sigreg", {}),
         ("rdmreg_vit_s.yaml", "rdmreg", {}),
+        ("visreg_vit_s.yaml", "visreg", {}),
         ("lejepa_vit_s.yaml", "vicreg", {"objective.name": "vicreg", "objective.weight": "0.04"}),
     ],
 )
