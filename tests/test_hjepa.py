@@ -286,6 +286,30 @@ def test_hierarchical_planner_and_cost_ladder_and_action_cost():
     assert all(p.requires_grad for p in model.parameters())
 
 
+def test_hjepa_costs_sum_like_official_criterion():
+    # H-JEPA's `JEPA.criterion` and `_action_cost` sum the squared error over the scored steps and the
+    # channels; averaging over channels would rescale the state cost against the action cost by D / A.
+    import torch.nn.functional as F
+
+    model = _tiny_hjepa(num_levels=2, strides=(2,), windows=(1,), history_size=2, queue_size=16)
+    planner = HierarchicalPlanner(model, horizon=2, num_samples=4, n_steps=1, intermediate_cost_weight=0.5)
+    torch.manual_seed(0)
+    pred, goal = torch.randn(2, 4, 3, 16), torch.randn(2, 1, 1, 16)
+
+    def official(cost_last_n, intermediate_weight):
+        cost = F.mse_loss(pred[:, :, -cost_last_n:], goal.expand_as(pred[:, :, -cost_last_n:]), reduction="none")
+        if intermediate_weight != 1.0 and cost_last_n > 1:
+            weights = cost.new_ones(cost_last_n)
+            weights[:-1] = intermediate_weight
+            cost = cost * weights.view(1, 1, -1, 1)
+        return cost.sum(dim=(2, 3))
+
+    for n in (1, 2, 3):
+        assert torch.allclose(planner._score_states(pred, goal, cost_last_n=n), official(n, 0.5))
+        level = model.upper_levels[0]
+        assert torch.allclose(level.goal_cost(pred, goal, cost_last_n=n, intermediate_weight=0.5), official(n, 0.5))
+
+
 def test_train_hjepa_config_end_to_end_exact_resume_and_eval_plan(monkeypatch, tmp_path):
     train_hjepa = _load_recipe("train_hjepa")
     eval_plan = _load_recipe("eval_plan")

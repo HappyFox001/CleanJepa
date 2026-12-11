@@ -456,7 +456,7 @@ class HierarchicalLevel(nn.Module):
             weights = cost.new_ones(window)
             weights[:-1] = float(intermediate_weight)
             cost = cost * weights.reshape(1, 1, window, 1)
-        return cost.mean(dim=-1).sum(dim=-1)
+        return cost.sum(dim=(-2, -1))  # Summed over steps and channels, as `JEPA.criterion` does.
 
 
 class HJEPAWorldModel(nn.Module):

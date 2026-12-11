@@ -347,7 +347,7 @@ class HierarchicalPlanner:
             weights = cost.new_ones(window)
             weights[:-1] = self.intermediate_cost_weight
             cost = cost * weights.reshape(1, 1, window, 1)
-        return cost.mean(dim=-1).sum(dim=-1)
+        return cost.sum(dim=(-2, -1))  # Summed over steps and channels, as H-JEPA's `JEPA.criterion` does.
 
     def _solve_level(
         self,
@@ -440,7 +440,7 @@ class HierarchicalPlanner:
                 if pred_act_up is not None and goal_action is not None and pred_act_up.size(2) > 0:
                     w_act = min(cost_last_n, pred_act_up.size(2), goal_action.size(2))
                     act_err = (pred_act_up[:, :, -w_act:].float() - goal_action[:, :, -w_act:].float().expand_as(pred_act_up[:, :, -w_act:])).square()
-                    cost = cost + self.action_cost_weight * act_err.mean(dim=-1).sum(dim=-1)
+                    cost = cost + self.action_cost_weight * act_err.sum(dim=(-2, -1))  # As H-JEPA's `_action_cost`.
                 return cost
 
         for _ in range(n_steps):
