@@ -90,7 +90,7 @@ def disable_autocast(device: torch.device) -> AbstractContextManager:
     matmul/einsum operands back to half precision.
     """
     try:
-        return torch.autocast(device_type=device.type, enabled=False)
+        return torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=False)
     except RuntimeError:
         # Older PyTorch rejects backends without autocast (e.g. MPS), so there is nothing to disable.
         return nullcontext()

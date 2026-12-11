@@ -298,8 +298,9 @@ def latent_mcc(z: torch.Tensor, h: torch.Tensor, eps: float = 1e-8) -> float:
     """
     if z.ndim != 2 or h.ndim != 2 or z.size(0) != h.size(0) or h.size(1) < z.size(1):
         raise ValueError(f"Expected z (n, m) and h (n, d) with d >= m, got {tuple(z.shape)} and {tuple(h.shape)}")
-    z = z.to(torch.float64)
-    h = h.to(device=z.device, dtype=torch.float64)
+    # Compute FP64 post-hoc statistics on CPU so MPS (which lacks float64/eigh/lstsq) works cleanly.
+    z = z.detach().cpu().to(torch.float64)
+    h = h.detach().cpu().to(torch.float64)
     zs = (z - z.mean(0)) / z.std(0).clamp_min(eps)
     hs = (h - h.mean(0)) / h.std(0).clamp_min(eps)
     corr = (zs.T @ hs / (z.size(0) - 1)).abs().clamp(max=1.0)  # (m, d)
@@ -319,11 +320,11 @@ def linear_r2(x_train: torch.Tensor, y_train: torch.Tensor, x_test: torch.Tensor
         `1 - SS_res / SS_tot` on the test set, with `SS_tot` around the test mean.
     """
     def design(x: torch.Tensor) -> torch.Tensor:
-        x = x.to(torch.float64)
-        return torch.cat([x, torch.ones(x.size(0), 1, dtype=x.dtype, device=x.device)], dim=1)
+        x = x.detach().cpu().to(torch.float64)
+        return torch.cat([x, torch.ones(x.size(0), 1, dtype=x.dtype)], dim=1)
 
-    coef = torch.linalg.lstsq(design(x_train), y_train.to(torch.float64)).solution
-    y = y_test.to(torch.float64)
+    coef = torch.linalg.lstsq(design(x_train), y_train.detach().cpu().to(torch.float64)).solution
+    y = y_test.detach().cpu().to(torch.float64)
     residual = (y - design(x_test) @ coef).square().sum()
     total = (y - y.mean(0)).square().sum().clamp_min(1e-12)
     return (1 - residual / total).item()
@@ -347,10 +348,10 @@ def fit_block_rotation(h_a: torch.Tensor, h_b: torch.Tensor) -> torch.Tensor:
     """
     if h_a.ndim != 2 or h_a.shape != h_b.shape or h_a.size(0) < 2:
         raise ValueError(f"Expected h_a and h_b of the same shape (n, d), n >= 2, got {tuple(h_a.shape)} and {tuple(h_b.shape)}")
-    delta = (h_a.detach() - h_b.detach()).to(torch.float64)
+    delta = (h_a.detach() - h_b.detach()).cpu().to(torch.float64)
     delta = delta - delta.mean(dim=0)
     _, evecs = torch.linalg.eigh(delta.T @ delta / (delta.size(0) - 1))  # Ascending eigenvalues.
-    return evecs.to(h_a.dtype)
+    return evecs.to(h_a.dtype).to(h_a.device)
 
 
 @torch.no_grad()
@@ -385,8 +386,9 @@ def block_recovery(
     k, kh = num_invariant, num_invariant if h_invariant is None else h_invariant
     if not 1 <= k < z_train.size(1) or not 1 <= kh < h_train.size(1):
         raise ValueError(f"num_invariant={k} and h_invariant={kh} must leave both blocks non-empty")
-    z_tr, h_tr = z_train.to(torch.float64), h_train.to(torch.float64)
-    ones = torch.ones(z_tr.size(0), 1, dtype=torch.float64, device=z_tr.device)
+    z_tr = z_train.detach().cpu().to(torch.float64)
+    h_tr = h_train.detach().cpu().to(torch.float64)
+    ones = torch.ones(z_tr.size(0), 1, dtype=torch.float64)
     A = torch.linalg.lstsq(torch.cat([z_tr, ones], dim=1), h_tr).solution[:-1].T  # (d, m)
     a12, a21 = A[:kh, k:], A[kh:, :k]
     cross = a12.square().sum() + a21.square().sum()

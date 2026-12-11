@@ -163,7 +163,8 @@ def eval_dense_probe(
 
     with eval_mode(probe), disable_autocast(dev):
         if task == "classification":
-            confusion = torch.zeros(c * c, dtype=torch.float64, device=dev)
+            # Accumulate on CPU in FP64 so MPS (which lacks float64) is supported cleanly.
+            confusion = torch.zeros(c * c, dtype=torch.float64)
             loss_sum, n_valid = 0.0, 0
             for start in range(0, n_val, batch_size):
                 x = val_grids[start : start + batch_size].to(device=dev, dtype=torch.float32)
@@ -180,7 +181,8 @@ def eval_dense_probe(
                 )
                 n_valid += true.numel()
                 pred = logits.argmax(dim=1)[valid]
-                confusion += torch.bincount(true * c + pred, minlength=c * c).to(confusion.dtype)
+                bins = (true * c + pred).to(device="cpu", dtype=torch.long)
+                confusion += torch.bincount(bins, minlength=c * c).to(torch.float64)
             if n_valid == 0:
                 raise ValueError("val_targets contain no pixels other than ignore_index")
             conf = confusion.reshape(c, c)  # rows: target class, columns: predicted class
@@ -193,17 +195,17 @@ def eval_dense_probe(
                 "val_loss": loss_sum / n_valid,
             }
 
-        # Regression: per-channel float64 sums, so the total sum of squares is exact over the split.
-        sq_err = torch.zeros(c, dtype=torch.float64, device=dev)
-        y_sum = torch.zeros(c, dtype=torch.float64, device=dev)
-        y_sq_sum = torch.zeros(c, dtype=torch.float64, device=dev)
+        # Regression: per-channel float64 sums on CPU (exact and MPS-safe).
+        sq_err = torch.zeros(c, dtype=torch.float64)
+        y_sum = torch.zeros(c, dtype=torch.float64)
+        y_sq_sum = torch.zeros(c, dtype=torch.float64)
         n_pix = 0
         for start in range(0, n_val, batch_size):
             x = val_grids[start : start + batch_size].to(device=dev, dtype=torch.float32)
-            y = targets[start : start + batch_size].to(dev).double()
+            y = targets[start : start + batch_size].cpu().to(torch.float64)
             if y.size(1) != c:
                 raise ValueError(f"Regression targets have {y.size(1)} channels, probe outputs {c}")
-            pred = probe(x, out_size=out_size).double()  # (b, C, H, W)
+            pred = probe(x, out_size=out_size).cpu().to(torch.float64)  # (b, C, H, W)
             sq_err += (pred - y).pow(2).sum(dim=(0, 2, 3))
             y_sum += y.sum(dim=(0, 2, 3))
             y_sq_sum += y.pow(2).sum(dim=(0, 2, 3))
