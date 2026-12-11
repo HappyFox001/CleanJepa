@@ -1,7 +1,7 @@
 """Standalone latent-health, geometry, and rollout-drift report for encoders and world models.
 
-Loads a `cleanjepa/v2` encoder bundle, an official alias, or a legacy `cleanjepa.wm/v1` world-model
-checkpoint, then evaluates it on a deterministic synthetic image or video batch:
+Loads a `cleanjepa/v2` bundle, an official alias, or a legacy `.pt` encoder / `cleanjepa.wm/v1`
+world-model checkpoint, then evaluates it on a deterministic synthetic image or video batch:
 
   - `geometry/*`: effective rank, mean/min per-dimension std, top-1/top-10 spectral energy, and
     isotropy (`min_std / mean_std`).
@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+from pathlib import Path
 
 import torch
 from torch.utils.data import DataLoader, TensorDataset
@@ -37,13 +38,14 @@ from cleanjepa import (
 )
 from cleanjepa.data import SyntheticImageDataset, SyntheticVideoDataset
 from cleanjepa.hub import from_pretrained
-from cleanjepa.probes import extract_features
+from cleanjepa.probes import extract_features, load_encoder_checkpoint
 from cleanjepa.results import make_result, write_result
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Latent health, geometry, and rollout-drift report.")
-    p.add_argument("--ckpt", required=True, help="v2 bundle, official alias, or legacy world-model .pt checkpoint.")
+    p.add_argument("--ckpt", required=True,
+                   help="v2 bundle, official alias, or legacy encoder/world-model .pt checkpoint.")  # fmt: skip
     p.add_argument("--which", choices=["target_encoder", "encoder"], default="target_encoder",
                    help="Weight branch for official/EMA aliases (default: target_encoder).")  # fmt: skip
     p.add_argument("--synthetic", action="store_true", help="Use a synthetic image batch.")
@@ -80,8 +82,13 @@ def _encoder_of(model: torch.nn.Module) -> torch.nn.Module:
     return getattr(model, "encoder", model)
 
 
+def _history_size(model: torch.nn.Module) -> int:
+    """History frames of a flat, hierarchical, or LeWAM world model."""
+    return int(getattr(model, "history_size", getattr(model, "history_len", 1)))
+
+
 def _action_dim(model: torch.nn.Module) -> int:
-    for owner in (model, getattr(model, "predictor", None)):
+    for owner in (model, getattr(model, "level1", None), getattr(model, "predictor", None)):
         enc = getattr(owner, "action_encoder", None)
         if enc is None:
             continue
@@ -90,7 +97,30 @@ def _action_dim(model: torch.nn.Module) -> int:
             return int(net[0].in_features)
         if hasattr(enc, "in_features"):
             return int(enc.in_features)
+    raw, frameskip = getattr(model, "action_raw_dim", None), getattr(model, "frameskip", None)
+    if raw is not None and frameskip is not None:
+        return int(raw) * int(frameskip)
     raise SystemExit("Could not infer the model's action dimension.")
+
+
+def _load_health_model(ckpt: str, device: torch.device, which: str) -> tuple[torch.nn.Module, dict]:
+    """Load an encoder or world model from a `.pt` checkpoint, v2 bundle, or Hub repo."""
+    path = Path(ckpt)
+    if path.is_file():
+        payload = torch.load(str(path), map_location="cpu", mmap=True)
+        if not isinstance(payload, dict):
+            raise ValueError(f"Unsupported checkpoint payload type {type(payload).__name__} in {ckpt}")
+        fmt = payload.get("format")
+        is_encoder = fmt in ("cleanjepa.pretrain_image/v1", "cleanjepa.pretrain_video/v1") or (
+            "config" in payload and ("encoder" in payload or "target" in payload)
+        ) or ("encoder" in payload and "args" in payload)
+        if is_encoder:
+            # `.pt` encoder checkpoints may have only an online or only an EMA branch; `auto`
+            # prefers the target branch when present, matching the official alias default.
+            encoder_which = "encoder" if which == "encoder" else "auto"
+            return load_encoder_checkpoint(str(path), device, which=encoder_which)
+    model, cfg = from_pretrained(ckpt, device=device, return_config=True, which=which)
+    return model, cfg
 
 
 def _random_copy(module: torch.nn.Module, seed: int = 0) -> torch.nn.Module:
@@ -145,7 +175,7 @@ def _encoder_metrics(model: torch.nn.Module, clips: torch.Tensor, labels: torch.
 
 def _world_metrics(model: torch.nn.Module, clips: torch.Tensor, args: argparse.Namespace, device: torch.device) -> dict[str, float]:
     T = clips.size(1)
-    init = int(getattr(model, "history_size", 1))
+    init = _history_size(model)
     if T <= init:
         raise SystemExit(f"--frames={T} must exceed the model history_size={init}")
     pixels = gpu_normalize_pixels(clips.to(device), img_size=getattr(model.encoder, "img_size", args.img_size))
@@ -169,7 +199,7 @@ def main(argv: list[str] | None = None) -> dict[str, object]:
     device = pick_device(args.device)
     torch.manual_seed(args.seed)
 
-    model, cfg = from_pretrained(args.ckpt, device=device, return_config=True, which=args.which)
+    model, cfg = _load_health_model(args.ckpt, device, args.which)
     model = model.eval()
     world = _is_world_model(model)
     encoder = _encoder_of(model)
@@ -182,7 +212,7 @@ def main(argv: list[str] | None = None) -> dict[str, object]:
         raise SystemExit("this checkpoint is an image encoder; use --synthetic")
 
     img_size = int(getattr(encoder, "img_size", args.img_size))
-    frames = max(args.frames, int(getattr(model, "history_size", 1)) + 1) if world else args.frames
+    frames = max(args.frames, _history_size(model) + 1) if world else args.frames
     clips, labels = _synthetic_batch(args, video, img_size, frames)
     metrics = _world_metrics(model, clips, args, device) if world else _encoder_metrics(model, clips, labels, args, device)
     random_metrics = (
