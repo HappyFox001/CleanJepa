@@ -1088,9 +1088,10 @@ def test_config_resume_matches_uninterrupted_run(monkeypatch, tmp_path):
 def test_v2_bundle_exports_and_loads_with_from_pretrained(monkeypatch, tmp_path, rep):
     train_wm = _load_recipe("train_wm")
     monkeypatch.setattr(train_wm, "HDF5TrajectoryDataset", _NormalizedDataset)
+    data = _placeholder_data(tmp_path)
     run = tmp_path / "run"
     _train(
-        monkeypatch, train_wm, "--data", _placeholder_data(tmp_path), "--frameskip", "1", "--rep", rep,
+        monkeypatch, train_wm, "--data", data, "--frameskip", "1", "--rep", rep,
         "--epochs", "1", "--save-dir", str(run),
     )  # fmt: skip
 
@@ -1099,6 +1100,7 @@ def test_v2_bundle_exports_and_loads_with_from_pretrained(monkeypatch, tmp_path,
     assert config["format"] == "cleanjepa/v2" and config["kind"] == "world_model"
     assert config["action_dim"] == 2 and config["metadata"]["epoch"] == 1
     assert config["metadata"]["action_stats"] == {"mean": [1.0, 2.0], "std": [3.0, 4.0]}
+    assert config["metadata"]["data_fingerprint"] == file_fingerprint(data)
     exported, bundle_cfg = from_pretrained(bundle, return_config=True)
     assert isinstance(exported, JEPAWorldModel) and not exported.training
     assert bundle_cfg["kind"] == "world_model"

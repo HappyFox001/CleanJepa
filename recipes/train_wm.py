@@ -971,6 +971,8 @@ def main() -> None:
                     "epoch": epoch,
                     "global_step": global_step,
                     "checkpoint_format": "cleanjepa.wm/v1",
+                    # `eval_plan.py --held-out` repeats this run's validation split from the bundle.
+                    "data_fingerprint": data_fingerprint,
                     # Planners undo action normalization with these (A_raw,) statistics.
                     "action_stats": action_stats,
                 },

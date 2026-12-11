@@ -21,6 +21,7 @@ from cleanjepa import (
     ViTEncoder,
     build_planner,
     decreasing_horizon_schedule,
+    file_fingerprint,
     from_pretrained,
     hierarchical_horizon_schedules,
     hjepa_level_losses,
@@ -351,6 +352,7 @@ def test_train_hjepa_config_end_to_end_exact_resume_and_eval_plan(monkeypatch, t
     reloaded, bundle = from_pretrained(full_dir / "pretrained", return_config=True)
     assert isinstance(reloaded, HJEPAWorldModel) and bundle["kind"] == "world_model"
     assert set(bundle["metadata"]["action_stats"]) == {"mean", "std"}
+    assert bundle["metadata"]["data_fingerprint"] == file_fingerprint(data)
     assert all(torch.equal(full_sd[k], reloaded.state_dict()[k]) for k in full_sd)
 
     # Closed-loop planning evaluation through eval_plan.py with --planner hjepa on toy world.
