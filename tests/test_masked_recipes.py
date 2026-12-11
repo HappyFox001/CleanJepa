@@ -8,7 +8,7 @@ import pytest
 import torch
 from helpers import _held_out_group, _load_recipe, _replay_toy_data, _toy_args
 
-from cleanjepa import VideoViTEncoder
+from cleanjepa import ACPredictor, VideoViTEncoder, from_pretrained
 
 TINY_AC_ARGS = [
     "--img-size", "16", "--patch-size", "4", "--enc-dim", "16", "--enc-depth", "1", "--enc-heads", "2", "--pred-dim", "24",
@@ -54,6 +54,15 @@ def test_vjepa2_ac_recipe_trains_resumes_exactly_and_plans(tmp_path):
     full, resumed = (torch.load(tmp_path / d / "epoch_02.pt", map_location="cpu") for d in ("full", "resumed"))
     assert full["format"] == "cleanjepa.vjepa2_ac/v1" and full["global_step"] == 16
     assert all(torch.equal(full["model"][k], resumed["model"][k]) for k in full["model"])
+
+    bundle = tmp_path / "full" / "pretrained"
+    bundle_cfg = json.loads((bundle / "config.json").read_text(encoding="utf-8"))
+    assert bundle_cfg["kind"] == "predictor" and bundle_cfg["config"]["name"] == "ac"
+    predictor, _ = from_pretrained(bundle, return_config=True)
+    assert isinstance(predictor, ACPredictor)
+    assert all(
+        torch.equal(value, full["model"][f"predictor.{key}"]) for key, value in predictor.state_dict().items()
+    )
     first = torch.load(tmp_path / "full" / "epoch_01.pt", map_location="cpu")
     # Only the predictor trains; the frozen encoder is saved unchanged.
     assert all(torch.equal(first["model"][k], full["model"][k]) for k in full["model"] if k.startswith("encoder."))

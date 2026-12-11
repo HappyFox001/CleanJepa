@@ -77,6 +77,7 @@ from cleanjepa import (
 from cleanjepa.data import HDF5TrajectoryDataset, episode_groups, resolve_data, split_episodes
 from cleanjepa.training import (
     append_jsonl,
+    export_pretrained_bundle,
     prepare_save_dir,
     resolve_amp,
     resume_mismatches,
@@ -455,6 +456,31 @@ def main(argv: list[str] | None = None) -> None:
             if scaler is not None:
                 payload["scaler"] = scaler.state_dict()
             torch.save(payload, save_dir / f"epoch_{epoch:02d}.pt")
+
+    if save_dir is not None:
+        predictor_cfg = {
+            "name": "ac",
+            "embed_dim": int(encoder.embed_dim),
+            "action_dim": int(action_dim),
+            "grid_size": list(grid) if isinstance(grid, tuple) else int(grid),
+            "state_dim": 0,
+            "pred_dim": int(args.pred_dim),
+            "depth": int(args.pred_depth),
+            "heads": int(args.pred_heads),
+            "mlp_ratio": 4.0,
+            "rope_layout": str(getattr(model.predictor, "rope_layout", "interleaved")),
+        }
+        export_pretrained_bundle(
+            model.predictor, save_dir, predictor_cfg, kind="predictor", subdir="pretrained",
+            metadata={
+                "encoder": args.encoder,
+                "num_frames": args.num_frames,
+                "frameskip": args.frameskip,
+                "data_fingerprint": data_fingerprint,
+                "encoder_fingerprint": encoder_fingerprint,
+                "action_stats": {"mean": dataset.act_mean, "std": dataset.act_std},
+            },
+        )  # fmt: skip
 
     if args.plan_episodes:
         result = plan_toy(model, args, toy, (dataset.act_mean, dataset.act_std), device)
