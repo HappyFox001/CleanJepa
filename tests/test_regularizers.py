@@ -533,6 +533,21 @@ def test_sadl_collapse_energy_is_closed_form_and_keeps_the_rng_stream():
     assert d0.item() == pytest.approx(expected.item(), rel=1e-6)
 
 
+@pytest.mark.parametrize("inner", ["vicreg", "visreg", "rdmreg"])
+def test_sadl_accepts_inner_regularizers_that_return_stats(inner):
+    # The registry lets SADL wrap any output regularizer; these return (loss, stats).
+    from cleanjepa.regularizers.registry import build_objective
+
+    torch.manual_seed(0)
+    sadl = build_objective({"objective": "sadl", "output_regularizer": {"objective": inner}})
+    h, z = torch.randn(16, 2, 24), torch.randn(16, 2, 8)
+    inner_loss, _ = sadl.output_regularizer(z)
+    d0 = sadl.collapse_energy(z)
+    assert d0.ndim == 0 and torch.isfinite(d0) and d0 > 0
+    loss, _ = sadl(h, z, inner_loss)
+    assert torch.isfinite(loss)
+
+
 def test_capacities_are_scale_and_rotation_invariant():
     from cleanjepa.regularizers.sadl import canonical_capacity, excitation_capacity
 

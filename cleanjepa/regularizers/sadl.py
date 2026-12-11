@@ -141,7 +141,9 @@ class SADL(nn.Module):
             devices = [z.device.index] if z.device.type == "cuda" and z.device.index is not None else []
             with torch.no_grad(), torch.random.fork_rng(devices=devices):
                 zeros = torch.zeros(z.shape, device=z.device)
-                value = self.output_regularizer(zeros).float().reshape(())
+                out = self.output_regularizer(zeros)
+                # VICReg, VISReg and RDMReg return (loss, stats), like `call_regularizer` handles.
+                value = (out[0] if isinstance(out, tuple) else out).float().reshape(())
             if not torch.isfinite(value) or value <= self.eps:
                 raise ValueError(f"SADL needs a finite positive D(0), got {value.item():.6g}")
             self._collapse_energy[key] = value
