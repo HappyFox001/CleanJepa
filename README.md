@@ -35,7 +35,7 @@ CleanJepa builds **image, video, and multimodal JEPAs** alongside **action-condi
 - **Clean PyTorch core.** Readable models, maskers, optimizers (`Muon`, WSD), regularizers, planners, probes, and retrieval — zero black-box wrappers.
 - **Orthogonal & composable.** Mix encoders, maskers, predictors, objectives, and optimizers via registries and flat YAML presets (`configs/`).
 - **Explicit loops.** Every recipe in `recipes/` reads top to bottom — no hidden `Trainer` classes.
-- **Official weights & scale.** One-line `from_pretrained` (including Meta I-JEPA and V-JEPA), `torch.compile`, BF16, activation checkpointing, DDP/FSDP2, and an optional Triton SIGReg kernel.
+- **Official weights & scale.** One-line `from_pretrained` (including Meta I-JEPA, V-JEPA, V-JEPA 2, and V-JEPA 2-AC), `torch.compile`, BF16/FP8, activation checkpointing, DDP/FSDP2, and optional Triton kernels (`SIGReg`, `RDMReg`, 3D RoPE).
 
 ## Quick start
 
@@ -58,7 +58,7 @@ python recipes/train_wm.py --config configs/wm_lewm.yaml \
     --data /path/to/pusht_c1.h5 --system.amp bf16 --save-dir runs/lewm
 ```
 
-Optional extras: `[vision]`, `[video]`, `[multimodal]`, `[wm]`, `[kernels]`. Multi-GPU runs use `torchrun`.
+Optional extras: `[vision]`, `[video]`, `[multimodal]`, `[wm]`, `[kernels]`, `[fp8]`, `[logging]`. Multi-GPU runs use `torchrun`.
 
 ## Methods
 
@@ -67,13 +67,13 @@ Optional extras: `[vision]`, `[video]`, `[multimodal]`, `[wm]`, `[kernels]`. Mul
 <table>
 <tr>
 <td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2301.08243">I-JEPA</a></b><br><code>configs/ijepa_vit_b.yaml</code><br><sub><code>ViTEncoder</code> · <code>MultiBlock2DMasker</code> · <code>MaskedPredictor</code> · <code>EMAEncoder</code></sub></td>
-<td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2511.08544">LeJEPA</a></b><br><code>configs/lejepa_muon_wsd.yaml</code><br><sub><code>MultiViewGenerator</code> · <code>SIGReg</code> (no EMA) · <code>Muon</code> + WSD</sub></td>
+<td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2511.08544">LeJEPA</a> / <a href="https://arxiv.org/abs/2606.02572">VISReg</a></b><br><code>configs/lejepa_muon_wsd.yaml</code><br><sub><code>MultiViewGenerator</code> · <code>SIGReg</code> · <code>VISReg</code> (no EMA) · <code>Muon</code> + WSD</sub></td>
 <td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2602.01456">Rectified LpJEPA</a></b><br><code>configs/rdmreg_vit_s.yaml</code><br><sub><code>MultiViewGenerator</code> · <code>RDMReg</code> (sparse ReLU, no EMA)</sub></td>
 </tr>
 <tr>
 <td width="33%" valign="top"><b><a href="https://arxiv.org/abs/2404.08471">V-JEPA</a> / <a href="https://arxiv.org/abs/2506.09985">V-JEPA 2</a></b><br><code>configs/vjepa_vit_l.yaml</code><br><sub><code>VideoViTEncoder</code> · <code>MultiBlock3DMasker</code> · <code>AttentiveProbe</code></sub></td>
-<td width="33%" valign="top"><b>VL-JEPA (Multimodal)</b><br><code>configs/vljepa_base.yaml</code><br><sub><code>MultimodalJEPA</code> · <code>TextTransformerEncoder</code> · <code>CrossModalPredictor</code></sub></td>
-<td width="33%" valign="top"><b>Evaluation & Systems</b><br><code>eval_probe.py</code> · <code>eval_retrieval.py</code><br><sub>Linear, kNN, Attentive, Retrieval, FSDP2, Triton <code>SIGReg</code></sub></td>
+<td width="33%" valign="top"><b>VL-JEPA (Multimodal)</b><br><code>configs/vljepa_base.yaml</code> · <code>vljepa_video.yaml</code><br><sub><code>MultimodalJEPA</code> · <code>TextTransformerEncoder</code> · <code>CrossModalPredictor</code></sub></td>
+<td width="33%" valign="top"><b>Evaluation & Systems</b><br><code>eval_probe.py</code> · <code>eval_retrieval.py</code> · <code>eval_health.py</code><br><sub>Linear, kNN, Attentive, Dense, Retrieval, FSDP2, FP8, Triton kernels</sub></td>
 </tr>
 </table>
 
@@ -114,12 +114,12 @@ pip install cleanjepa
 import torch
 from cleanjepa import (
     EMAEncoder,
+    MaskedPredictor,
     MultiBlock2DMasker,
     ViTEncoder,
     apply_activation_checkpointing,
     build_optimizer,
 )
-from cleanjepa.models import MaskedPredictor
 
 enc = ViTEncoder(
     img_size=64, patch_size=8, embed_dim=192, depth=6, heads=3,
