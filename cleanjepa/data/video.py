@@ -407,6 +407,9 @@ class HDF5VideoClipDataset(Dataset):
         transform: Optional callable applied to each `(T, 3, H, W)` uint8 clip tensor.
         return_labels: If True (default), returns `(clip, label)`; else `clip`.
 
+    Attributes:
+        window_episodes: Episode ID of each clip window (empty when the file has no episode column).
+
     Requires optional `[wm]` extras (`h5py`, `hdf5plugin`).
     """
 
@@ -461,9 +464,11 @@ class HDF5VideoClipDataset(Dataset):
                 if episodes is not None:
                     ok &= np.isin(ep[idx], np.asarray(list(episodes)))
                 self.indices = idx[ok]
+                self.window_episodes = ep[self.indices]
             else:
                 self.all_episodes = np.asarray([], dtype=np.int64)
                 self.indices = np.arange(max(0, total - span))
+                self.window_episodes = np.asarray([], dtype=np.int64)
 
             if len(self.indices) == 0:
                 raise ValueError(

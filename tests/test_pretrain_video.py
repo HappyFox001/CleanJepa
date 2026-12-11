@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 import torch
-from helpers import _load_recipe
+from helpers import _load_recipe, _toy_h5
 
 from cleanjepa import from_pretrained
 from cleanjepa.configs import TrainConfig, load_config
@@ -87,6 +87,21 @@ def _tiny_video_args(
         args.extend([f"--{key}", str(val)])
     args.extend(extra_tokens)
     return args
+
+
+def test_hdf5_validation_holds_out_whole_episodes(tmp_path: Path) -> None:
+    # Clip windows of one episode overlap; validation must not see an episode training sees.
+    path = _toy_h5(tmp_path / "toy.h5", episodes=20, steps=16, size=28)
+    cfg = TrainConfig()
+    cfg.data.source, cfg.data.path, cfg.data.batch_size, cfg.data.frameskip = "hdf5", path, 8, 1
+    cfg.encoder.num_frames, cfg.encoder.img_size, cfg.eval_every = 4, 28, 1
+
+    train, val = _load_recipe("pretrain_video").make_datasets(cfg)
+
+    train_eps, val_eps = set(train.window_episodes.tolist()), set(val.window_episodes.tolist())
+    assert val_eps and not train_eps & val_eps
+    assert train_eps | val_eps == set(range(20))
+    assert len(val_eps) == 2  # 10% of the episodes
 
 
 def test_video_presets_and_compile_fixed_mask_lengths() -> None:

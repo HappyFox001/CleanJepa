@@ -95,7 +95,7 @@ from cleanjepa.configs import (
     save_config,
     to_dict,
 )
-from cleanjepa.data import build_video_dataset, gpu_video_random_resized_crop
+from cleanjepa.data import build_video_dataset, gpu_video_random_resized_crop, split_episodes
 from cleanjepa.masking import build_masker
 from cleanjepa.optim import (
     apply_lr_wd,
@@ -228,6 +228,16 @@ def make_datasets(cfg: TrainConfig) -> tuple[Dataset[Any], Dataset[Any] | None]:
             val_ds = build_video_dataset(cfg.data, split="val", **common_kwargs)
             if len(val_ds) > 0:
                 return train_ds, val_ds
+
+    # HDF5 episodes: hold out whole episodes, as `split_episodes` does for the world-model recipes.
+    # Clip windows overlap, so a random split of windows would validate on frames trained on.
+    window_episodes = getattr(train_ds, "window_episodes", None)
+    if window_episodes is not None and len(set(window_episodes.tolist())) >= 2:
+        train_eps, val_eps = split_episodes(set(window_episodes.tolist()), 0.1, seed=0)
+        train_split = build_video_dataset(cfg.data, episodes=train_eps, **common_kwargs)
+        if len(train_split) >= cfg.data.batch_size:
+            return train_split, build_video_dataset(cfg.data, episodes=val_eps, **common_kwargs)
+        return train_ds, None
 
     total = len(train_ds)
     if total >= cfg.data.batch_size + 2:
