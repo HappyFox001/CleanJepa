@@ -25,7 +25,7 @@ Worlds (`--env`), each with its own task protocol, in its class docstring:
 Unset flags take the world's defaults (`WORLD_DEFAULTS`, and `ENV_PRESETS` for swm).
 
 Metrics: `success_rate`; `random/success_rate`, uniform random actions on the same tasks with the
-same dynamics draws (the chance level; toy and Grid9 only); `lookup/success_rate`, `LookupPolicy`
+same dynamics draws (the chance level, all worlds); `lookup/success_rate`, `LookupPolicy`
 copying the actions recorded in the training file `--data` on the same tasks, with no model (the
 memory level; Grid9 only, and only with `--data`); the world's final distance (`final_dist`,
 `final_l1`); and `plan_ms`, the mean wall time of one planner call for all tasks that replan at once.
@@ -188,8 +188,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         defaults.update({k: v for k, v in ENV_PRESETS[args.env].items() if k != "env_name"})
         if args.data is None:
             p.error(f"--env {args.env} needs --data")
-        if args.ckpt is None:
-            p.error(f"--env {args.env} needs --ckpt (swm worlds have no random baseline)")
     for key, value in defaults.items():
         if getattr(args, key, None) is None:
             setattr(args, key, value)
@@ -213,6 +211,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         p.error("--warm-start is implemented for --planner cem only")
     if args.held_out and kind != "swm":
         p.error("--held-out applies to the swm worlds, whose tasks come from --data")
+    if args.held_out and args.ckpt is None:
+        p.error("--held-out needs --ckpt to know which episodes were held out for validation")
     if kind == "swm" and not 1 <= args.receding_horizon <= args.horizon:
         p.error(f"--receding-horizon={args.receding_horizon} must be in [1, --horizon={args.horizon}]")
     return args

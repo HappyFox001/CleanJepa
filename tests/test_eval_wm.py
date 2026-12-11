@@ -308,9 +308,21 @@ def test_eval_plan_swm_dry_run_and_closed_loop(monkeypatch, tmp_path, capsys):
     result = json.loads(out.read_text())
     assert result["kind"] == "plan_swm" and result["episode_successes"] == [True, False]
     assert result["metrics"]["success_rate"] == 0.5 and result["metrics"]["plan_ms"] > 0
-    assert "random/success_rate" not in result["metrics"]  # swm worlds have no random baseline.
+    assert result["metrics"]["random/success_rate"] == 0.5
     # Each plan covers 5 blocks x 5 steps = 25 env steps, so 6 steps need a single planner call.
     assert result["planner_calls"] == 1
+
+    # Omitting --ckpt runs only the uniform random baseline on swm worlds.
+    base_out = tmp_path / "random_only.json"
+    eval_plan.main([
+        "--env", "pusht", "--data", str(data), "--num-eval", "2", "--goal-offset", "5",
+        "--budget", "6", "--out", str(base_out),
+    ])
+    base_result = json.loads(base_out.read_text())
+    assert base_result["config"]["planner"] is None
+    assert base_result["metrics"] == {"random/success_rate": 0.5}
+    with pytest.raises(SystemExit):
+        eval_plan.parse_args(["--env", "pusht", "--data", str(data), "--held-out"])
 
 
 def test_eval_plan_held_out_draws_tasks_from_validation_episodes(monkeypatch, tmp_path, capsys):
@@ -1025,3 +1037,89 @@ def test_lewam_checkpoint_round_trip(tmp_path):
     with pytest.raises(ValueError, match="arch"):
         build_world_model({**args, "arch": "other"}, 3)
     assert not isinstance(build_world_model(TINY_CFG, 2), LeWAM)
+
+
+def test_swm_random_actions_shape_bounds_and_determinism():
+    """SwmPlanningWorld.random_actions returns deterministic, finite (B, A) actions within bounds."""
+    import numpy as np
+
+    from cleanjepa.worlds.swm import SwmPlanningWorld
+
+    world = SwmPlanningWorld.__new__(SwmPlanningWorld)
+    world.rows = np.arange(5)
+    world.action_dim = 3
+    world.action_low = torch.tensor([-2.5, 0.0, -1.0], dtype=torch.float32)
+    world.action_high = torch.tensor([1.5, 4.0, 1.0], dtype=torch.float32)
+
+    a1 = world.random_actions(torch.Generator().manual_seed(0))
+    a2 = world.random_actions(torch.Generator().manual_seed(0))
+    a3 = world.random_actions(torch.Generator().manual_seed(1))
+
+    assert a1.shape == (5, 3)
+    assert a1.dtype == torch.float32
+    assert torch.isfinite(a1).all()
+    assert (a1 >= world.action_low).all()
+    assert (a1 <= world.action_high).all()
+    assert torch.equal(a1, a2)
+    assert not torch.equal(a1, a3)
+
+    # SwmPolicyAdapter must mask terminated envs with NaN even when RandomPolicy returns finite actions.
+    import types
+
+    from cleanjepa.worlds.planning import RandomPolicy
+    from cleanjepa.worlds.swm import SwmPolicyAdapter
+
+    world.rows = np.arange(2)
+    adapter = SwmPolicyAdapter(RandomPolicy(world, torch.Generator().manual_seed(0)), action_dim=3)
+    adapter.set_env(
+        types.SimpleNamespace(
+            num_envs=2,
+            action_space=types.SimpleNamespace(shape=(2, 3)),
+            single_action_space=types.SimpleNamespace(shape=(3,)),
+        )
+    )
+    info = {
+        "pixels": np.zeros((2, 1, 8, 8, 3), dtype=np.uint8),
+        "goal": np.zeros((2, 1, 8, 8, 3), dtype=np.uint8),
+        "terminated": np.array([False, True]),
+    }
+    act = adapter.get_action(info)
+    assert act.shape == (2, 3)
+    assert np.isfinite(act[0]).all()
+    assert np.isnan(act[1]).all()
+
+
+def test_swm_planning_world_ignores_nan_terminal_actions(tmp_path):
+    """SwmPlanningWorld computes finite [action_low, action_high] bounds when terminal actions are NaN."""
+    h5py = pytest.importorskip("h5py")
+    pytest.importorskip("hdf5plugin")
+    import numpy as np
+
+    from cleanjepa.worlds.swm import SwmPlanningWorld
+
+    path = tmp_path / "pusht_nan.h5"
+    # 3 episodes x 10 steps; terminal step of every episode stores NaN actions, as in LeWM *_c1.h5 files.
+    n_eps, ep_len = 3, 10
+    ep_idx = np.repeat(np.arange(n_eps, dtype=np.int64), ep_len)
+    step_idx = np.tile(np.arange(ep_len, dtype=np.int64), n_eps)
+    actions = np.tile(np.array([[-1.5, 2.0], [3.0, -0.5]], dtype=np.float32), (n_eps * ep_len // 2, 1))
+    actions[step_idx == ep_len - 1] = np.nan
+    with h5py.File(path, "w") as f:
+        f.create_dataset("episode_idx", data=ep_idx)
+        f.create_dataset("step_idx", data=step_idx)
+        f.create_dataset("action", data=actions)
+
+    world = SwmPlanningWorld("pusht", str(path), num_tasks=2, goal_offset=3, action_block=1, seed=0)
+    torch.testing.assert_close(world.action_low, torch.tensor([-1.5, -0.5]))
+    torch.testing.assert_close(world.action_high, torch.tensor([3.0, 2.0]))
+    sample = world.random_actions(torch.Generator().manual_seed(0))
+    assert sample.shape == (2, 2) and torch.isfinite(sample).all()
+    assert (sample >= world.action_low).all() and (sample <= world.action_high).all()
+
+    all_nan = tmp_path / "all_nan.h5"
+    with h5py.File(all_nan, "w") as f:
+        f.create_dataset("episode_idx", data=ep_idx)
+        f.create_dataset("step_idx", data=step_idx)
+        f.create_dataset("action", data=np.full_like(actions, np.nan))
+    with pytest.raises(ValueError, match="no finite actions"):
+        SwmPlanningWorld("pusht", str(all_nan), num_tasks=2, goal_offset=3, action_block=1, seed=0)

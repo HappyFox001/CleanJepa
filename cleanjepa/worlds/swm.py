@@ -232,7 +232,11 @@ class SwmPolicyAdapter:
             self.policy.set_goal(self._newest(info_dict["goal"]))
             self.started = True
         action = self.policy.act(self._newest(info_dict["pixels"]), torch.from_numpy(~done))
-        return action.numpy().astype(np.float32).reshape(self.env.action_space.shape)
+        out = action.numpy().astype(np.float32).reshape(self.env.action_space.shape)
+        if done.any():
+            out = out.copy()
+            out[done] = np.nan
+        return out
 
 
 class SwmPlanningWorld(PlanningWorld):
@@ -267,6 +271,7 @@ class SwmPlanningWorld(PlanningWorld):
     ):
         import h5py
         import hdf5plugin  # noqa: F401
+        import numpy as np
 
         super().__init__()
         self.env, self.env_name, self.data_path = env, ENV_PRESETS[env]["env_name"], data_path
@@ -276,7 +281,14 @@ class SwmPlanningWorld(PlanningWorld):
         with h5py.File(data_path, "r") as f:
             ep_ids = f["episode_idx" if "episode_idx" in f else "ep_idx"][:]
             steps = f["step_idx"][:]
-            self.action_dim = int(f["action"].shape[-1])
+            actions = f["action"][:]
+            self.action_dim = int(actions.shape[-1])
+            # LeWM / swm HDF5 files store NaN on episode-terminal steps; compute bounds over finite rows only.
+            valid = actions[np.isfinite(actions).all(axis=-1)]
+            if len(valid) == 0:
+                raise ValueError(f"{data_path} has no finite actions to infer random_actions bounds.")
+            self.action_low = torch.from_numpy(valid.min(axis=0).astype("float32"))
+            self.action_high = torch.from_numpy(valid.max(axis=0).astype("float32"))
         self.rows, self.episodes, self.starts = select_starts(ep_ids, steps, goal_offset, num_tasks, seed, episodes)
         self.protocol = {
             "env_name": self.env_name, "goal_offset": goal_offset, "receding_horizon": receding_horizon,
@@ -287,6 +299,11 @@ class SwmPlanningWorld(PlanningWorld):
     @property
     def num_tasks(self) -> int:
         return len(self.rows)
+
+    def random_actions(self, generator: torch.Generator) -> torch.Tensor:
+        """(B, A) uniform random raw actions within the dataset's per-dimension [min, max] bounds."""
+        u = torch.rand(self.num_tasks, self.action_dim, generator=generator, dtype=torch.float32)
+        return self.action_low + u * (self.action_high - self.action_low)
 
     def goal_frames(self) -> None:
         return None  # swm renders the goal state during `world.evaluate`.
