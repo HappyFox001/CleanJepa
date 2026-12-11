@@ -93,13 +93,27 @@ def _action_dim(model: torch.nn.Module) -> int:
     raise SystemExit("Could not infer the model's action dimension.")
 
 
-def _random_copy(module: torch.nn.Module) -> torch.nn.Module:
-    """A matched-architecture copy with reinitialized parameters, for the random baseline."""
-    clone = copy.deepcopy(module).eval()
-    with torch.no_grad():
+def _random_copy(module: torch.nn.Module, seed: int = 0) -> torch.nn.Module:
+    """A matched-architecture copy at a fresh random init, for the random baseline.
+
+    Modules with their own init (linear, conv, norm, embedding layers) are reset with
+    `reset_parameters`, so norms start at the identity as in a newly built model. Parameters no
+    module resets (learned tokens and position / frame embeddings) are drawn from N(0, 0.02), the
+    scale the encoders use for them. Fixed sin-cos position embeddings are buffers and stay as they are.
+    """
+    clone = copy.deepcopy(module)
+    with torch.random.fork_rng(), torch.no_grad():
+        torch.manual_seed(seed)
+        reset_ids = set()
+        for sub in clone.modules():
+            reset = getattr(sub, "reset_parameters", None)
+            if callable(reset):
+                reset()
+                reset_ids.update(id(p) for p in sub.parameters(recurse=False))
         for p in clone.parameters():
-            p.normal_(0.0, 0.02)
-    return clone
+            if id(p) not in reset_ids:
+                p.normal_(0.0, 0.02)
+    return clone.eval()
 
 
 def _synthetic_batch(args: argparse.Namespace, video: bool, img_size: int, frames: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -172,9 +186,9 @@ def main(argv: list[str] | None = None) -> dict[str, object]:
     clips, labels = _synthetic_batch(args, video, img_size, frames)
     metrics = _world_metrics(model, clips, args, device) if world else _encoder_metrics(model, clips, labels, args, device)
     random_metrics = (
-        _world_metrics(_random_copy(model), clips, args, device)
+        _world_metrics(_random_copy(model, args.seed), clips, args, device)
         if world
-        else _encoder_metrics(_random_copy(encoder), clips, labels, args, device)
+        else _encoder_metrics(_random_copy(encoder, args.seed), clips, labels, args, device)
     )
     metrics.update({f"random/{k}": v for k, v in random_metrics.items()})
 

@@ -49,6 +49,28 @@ def test_rollout_drift_known_answers():
     assert "identity_mse_step_3" in same
 
 
+def test_random_baseline_is_a_fresh_init():
+    # The random baseline must look like a newly built model: norms at the identity, no trained
+    # parameter left, and embeddings on the scale of a fresh encoder (not shrunk by N(0, 0.02) norms).
+    random_copy = _load_recipe("eval_health")._random_copy
+    torch.manual_seed(0)
+    fresh = ViTEncoder(img_size=32, patch_size=8, embed_dim=32, depth=2, heads=4).eval()
+    trained = ViTEncoder(img_size=32, patch_size=8, embed_dim=32, depth=2, heads=4)
+    with torch.no_grad():
+        for p in trained.parameters():
+            p.add_(torch.randn_like(p))
+    baseline = random_copy(trained)
+
+    assert not any(torch.equal(p, q) for p, q in zip(trained.parameters(), baseline.parameters(), strict=True))
+    norms = [m for m in baseline.modules() if isinstance(m, torch.nn.LayerNorm)]
+    assert norms and all(bool((m.weight == 1).all() and (m.bias == 0).all()) for m in norms)
+
+    x = torch.randn(8, 3, 32, 32)
+    with torch.no_grad():
+        ratio = (baseline(x).std() / fresh(x).std()).item()
+    assert 0.5 < ratio < 2.0
+
+
 def _recipe_run(tmp_path, ckpt, *extra):
     out = tmp_path / "health.json"
     _load_recipe("eval_health").main(["--ckpt", str(ckpt), "--out", str(out), *extra])
