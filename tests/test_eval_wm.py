@@ -1050,3 +1050,28 @@ def test_swm_random_actions_shape_bounds_and_determinism():
     assert (a1 <= world.action_high).all()
     assert torch.equal(a1, a2)
     assert not torch.equal(a1, a3)
+
+    # SwmPolicyAdapter must mask terminated envs with NaN even when RandomPolicy returns finite actions.
+    import types
+
+    from cleanjepa.worlds.planning import RandomPolicy
+    from cleanjepa.worlds.swm import SwmPolicyAdapter
+
+    world.rows = np.arange(2)
+    adapter = SwmPolicyAdapter(RandomPolicy(world, torch.Generator().manual_seed(0)), action_dim=3)
+    adapter.set_env(
+        types.SimpleNamespace(
+            num_envs=2,
+            action_space=types.SimpleNamespace(shape=(2, 3)),
+            single_action_space=types.SimpleNamespace(shape=(3,)),
+        )
+    )
+    info = {
+        "pixels": np.zeros((2, 1, 8, 8, 3), dtype=np.uint8),
+        "goal": np.zeros((2, 1, 8, 8, 3), dtype=np.uint8),
+        "terminated": np.array([False, True]),
+    }
+    act = adapter.get_action(info)
+    assert act.shape == (2, 3)
+    assert np.isfinite(act[0]).all()
+    assert np.isnan(act[1]).all()

@@ -232,7 +232,11 @@ class SwmPolicyAdapter:
             self.policy.set_goal(self._newest(info_dict["goal"]))
             self.started = True
         action = self.policy.act(self._newest(info_dict["pixels"]), torch.from_numpy(~done))
-        return action.numpy().astype(np.float32).reshape(self.env.action_space.shape)
+        out = action.numpy().astype(np.float32).reshape(self.env.action_space.shape)
+        if done.any():
+            out = out.copy()
+            out[done] = np.nan
+        return out
 
 
 class SwmPlanningWorld(PlanningWorld):
