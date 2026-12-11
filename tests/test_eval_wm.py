@@ -308,7 +308,7 @@ def test_eval_plan_swm_dry_run_and_closed_loop(monkeypatch, tmp_path, capsys):
     result = json.loads(out.read_text())
     assert result["kind"] == "plan_swm" and result["episode_successes"] == [True, False]
     assert result["metrics"]["success_rate"] == 0.5 and result["metrics"]["plan_ms"] > 0
-    assert "random/success_rate" not in result["metrics"]  # swm worlds have no random baseline.
+    assert result["metrics"]["random/success_rate"] == 0.5
     # Each plan covers 5 blocks x 5 steps = 25 env steps, so 6 steps need a single planner call.
     assert result["planner_calls"] == 1
 
