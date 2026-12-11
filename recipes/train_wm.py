@@ -131,6 +131,12 @@ VICReg (official image recipe, `scripts/pretrain/imagenet-100/vicreg.yaml` and
     0.09, with AdamW 5e-5, batch 128, and 10 epochs. Its prediction loss and HDF5 trajectory data
     have no official VICReg counterpart.
 
+VISReg (`--reg visreg`, arXiv:2606.02572) applies its scale, sliced-Wasserstein shape, and center
+terms to the compact CLS states per frame, at weight 0.5 by default. The image preset
+`configs/visreg_vit_s.yaml` uses the paper's lambda = 0.9, which maps to weight 9.0 under
+`pred + weight * reg`. There is no official VISReg world-model recipe; this is a CleanJepa
+extension of the image objective.
+
 The `toy` preset is CleanJepa-only; it has no official counterpart.
 
 SADL (`--sadl-weight`, arXiv:2611.21596) adds `sadl_weight * bridge` to the LeWM loss, where the
@@ -216,6 +222,7 @@ from cleanjepa import (
     RDMReg,
     SIGReg,
     VICReg,
+    VISReg,
     all_gather_with_grad,
     build_encoder,
     cleanup_distributed,
@@ -643,6 +650,8 @@ def main() -> None:
         reg_fn = RDMReg(p=args.rdm_p, mu=args.rdm_mu).to(device)
     elif args.reg == "vicreg":
         reg_fn = VICReg(std_correction=args.vicreg_std_correction).to(device)
+    elif args.reg == "visreg":
+        reg_fn = VISReg().to(device)
     else:
         reg_fn = None
         if main_rank and not (args.encoder == "dinov2" and args.no_projector):
