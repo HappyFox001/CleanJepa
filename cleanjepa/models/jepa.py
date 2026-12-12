@@ -202,7 +202,7 @@ class JEPAWorldModel(nn.Module):
             nn.init.zeros_(head.bias)
             self.pred_head = head
 
-    def train(self, mode: bool = True):
+    def train(self, mode: bool = True) -> JEPAWorldModel:
         """Keep a Frozen Eyes encoder frozen in eval mode while the adapter/predictor train."""
         super().train(mode)
         if self.frozen_eyes:

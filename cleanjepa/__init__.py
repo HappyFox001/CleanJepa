@@ -20,6 +20,7 @@ from cleanjepa.checkpoint import (
     export_world_model,
     export_world_model_safetensors,
     load_world_model,
+    save_world_model,
 )
 
 # Configs
@@ -44,13 +45,19 @@ from cleanjepa.configs import (
 
 # Data
 from cleanjepa.data import (
+    FrozenFeatureDataset,
     HDF5TrajectoryDataset,
     HDF5VideoClipDataset,
+    HFImageDataset,
+    ImageFolderDataset,
+    SyntheticImageDataset,
     SyntheticVideoDataset,
     VideoClipDataset,
+    build_frozen_feature_cache,
     build_image_dataset,
     build_video_dataset,
     episode_groups,
+    frozen_cache_key,
     gpu_video_random_resized_crop,
     load_clip_file,
     resolve_data,
@@ -104,6 +111,7 @@ from cleanjepa.hub import (
     load_official_ijepa_encoder,
     load_official_vjepa2_ac_predictor,
     load_official_vjepa_encoder,
+    load_world_model_for_eval,
     push_to_hub,
     save_pretrained,
 )
@@ -164,9 +172,11 @@ from cleanjepa.optim import (
     apply_lr_wd,
     build_lr_schedule,
     build_optimizer,
+    constant_lr,
     cosine_lr,
     cosine_weight_decay,
     linear_ema_momentum,
+    linear_warmup_weight,
     wsd_lr,
 )
 
@@ -239,6 +249,7 @@ from cleanjepa.systems import (
     fused_apply_rope_qk,
     fused_rdmreg_loss,
     fused_sigreg_epps_pulley,
+    strip_fp8_tensor,
 )
 
 # Utilities
@@ -264,6 +275,7 @@ __all__ = [
     "export_world_model",
     "export_world_model_safetensors",
     "load_world_model",
+    "save_world_model",
     # Configs
     "DataConfig",
     "EncoderConfig",
@@ -282,21 +294,27 @@ __all__ = [
     "save_config",
     "to_dict",
     # Data
+    "FrozenFeatureDataset",
     "HDF5TrajectoryDataset",
     "HDF5VideoClipDataset",
+    "HFImageDataset",
     "HFMultimodalDataset",
     "HFTokenizerAdapter",
+    "ImageFolderDataset",
     "MultimodalPairDataset",
     "SimpleHashTokenizer",
+    "SyntheticImageDataset",
     "SyntheticMultimodalDataset",
     "SyntheticVideoDataset",
     "SyntheticVideoTextDataset",
     "VideoClipDataset",
     "VideoTextDataset",
+    "build_frozen_feature_cache",
     "build_image_dataset",
     "build_multimodal_dataset",
     "build_video_dataset",
     "episode_groups",
+    "frozen_cache_key",
     "gpu_video_random_resized_crop",
     "load_clip_file",
     "resolve_data",
@@ -332,6 +350,7 @@ __all__ = [
     "load_official_ijepa_encoder",
     "load_official_vjepa2_ac_predictor",
     "load_official_vjepa_encoder",
+    "load_world_model_for_eval",
     "push_to_hub",
     "save_pretrained",
     # Masking
@@ -381,9 +400,11 @@ __all__ = [
     "apply_lr_wd",
     "build_lr_schedule",
     "build_optimizer",
+    "constant_lr",
     "cosine_lr",
     "cosine_weight_decay",
     "linear_ema_momentum",
+    "linear_warmup_weight",
     "wsd_lr",
     # Planners
     "CEMSolver",
@@ -443,6 +464,7 @@ __all__ = [
     "fused_apply_rope_qk",
     "fused_rdmreg_loss",
     "fused_sigreg_epps_pulley",
+    "strip_fp8_tensor",
     # Utilities
     "eval_mode",
     # Worlds

@@ -45,6 +45,7 @@ def make_result(
 
 
 def write_result(path: str | Path, result: dict[str, object]) -> None:
+    """Serialize a `cleanjepa.result/v1` dictionary to a JSON file, creating parent directories."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(result, indent=2) + "\n")

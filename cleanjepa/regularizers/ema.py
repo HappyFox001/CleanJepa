@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import math
+from typing import Any
 
 import torch
 from torch import nn
@@ -64,5 +65,6 @@ class EMAEncoder(nn.Module):
         raise ValueError(f"Unsupported momentum schedule {kind!r}; expected 'constant', 'linear', or 'cosine'.")
 
     @torch.no_grad()
-    def forward(self, *args, **kwargs):
+    def forward(self, *args: Any, **kwargs: Any) -> Any:
+        """Run the frozen EMA target encoder with gradients disabled."""
         return self.target(*args, **kwargs)

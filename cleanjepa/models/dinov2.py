@@ -63,7 +63,7 @@ class FrozenDINOv2Encoder(nn.Module):
         for p in self.backbone.parameters():
             p.requires_grad_(False)
 
-    def train(self, mode: bool = True):
+    def train(self, mode: bool = True) -> FrozenDINOv2Encoder:
         # Always keep the frozen backbone in eval mode (no dropout / BN drift).
         super().train(mode)
         self.backbone.eval()

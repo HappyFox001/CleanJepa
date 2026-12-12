@@ -169,16 +169,29 @@ def test_bench_speed_plan_mode_rejects_fp16(monkeypatch):
 
 
 def test_public_api_exports_resolve():
+    import importlib
+
     assert len(set(cleanjepa.__all__)) == len(cleanjepa.__all__)
     assert all(hasattr(cleanjepa, name) for name in cleanjepa.__all__)
     expected = {
         "latent_diagnostics", "effective_rank", "rollout_mse",
-        "make_result", "write_result", "load_results", "summarize", "build_world_model", "load_world_model",
-        "HDF5TrajectoryDataset", "resolve_data", "split_episodes", "Grid9World", "eval_mode",
-        "FP8_RECIPES", "apply_fp8", "default_fp8_module_filter",
-        "MaskedPredictor", "build_image_dataset", "LARS", "load_encoder_checkpoint",
+        "make_result", "write_result", "load_results", "summarize",
+        "build_world_model", "load_world_model", "save_world_model", "load_world_model_for_eval",
+        "FrozenFeatureDataset", "build_frozen_feature_cache", "frozen_cache_key",
+        "HDF5TrajectoryDataset", "HFImageDataset", "ImageFolderDataset", "SyntheticImageDataset",
+        "resolve_data", "split_episodes", "Grid9World", "eval_mode",
+        "FP8_RECIPES", "apply_fp8", "default_fp8_module_filter", "strip_fp8_tensor",
+        "MaskedPredictor", "build_image_dataset", "LARS", "constant_lr", "linear_warmup_weight",
+        "load_encoder_checkpoint", "VISReg", "HJEPAWorldModel", "HierarchicalPlanner",
     }  # fmt: skip
     assert expected <= set(cleanjepa.__all__)
+    for subpkg in (
+        "configs", "data", "hub", "masking", "models", "optim", "planners", "probes", "regularizers",
+        "systems", "worlds",
+    ):
+        mod = importlib.import_module(f"cleanjepa.{subpkg}")
+        assert len(set(mod.__all__)) == len(mod.__all__)
+        assert all(hasattr(mod, name) for name in mod.__all__)
 
 
 def test_recipes_import_only_public_library_names():
