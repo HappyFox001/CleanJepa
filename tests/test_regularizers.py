@@ -12,7 +12,7 @@ import torch
 from helpers import _exact_epps_pulley, _tiny_encoder
 from torch import nn
 
-from cleanjepa import DSReg, EMAEncoder, RDMReg, SIGReg, VICReg, VISReg
+from cleanjepa import DSReg, EMAEncoder, RDMReg, SIGReg, SVReg, VICReg, VISReg
 
 
 def test_rdmreg_vicreg_and_ema():
@@ -52,7 +52,14 @@ def test_vicreg_matches_hand_computation(correction):
 
 
 @pytest.mark.parametrize(
-    "make_reg", [lambda: SIGReg(num_proj=8), lambda: RDMReg(num_proj=8), VICReg, lambda: VISReg(num_proj=8)]
+    "make_reg",
+    [
+        lambda: SIGReg(num_proj=8),
+        lambda: RDMReg(num_proj=8),
+        VICReg,
+        lambda: VISReg(num_proj=8),
+        lambda: SVReg(num_proj=8),
+    ],
 )
 @pytest.mark.parametrize("shape", [(8, 16), (8, 2, 16), (8, 2, 4, 16)])
 def test_regularizers_stay_fp32_under_autocast(make_reg, shape):
@@ -533,7 +540,105 @@ def test_sadl_collapse_energy_is_closed_form_and_keeps_the_rng_stream():
     assert d0.item() == pytest.approx(expected.item(), rel=1e-6)
 
 
-@pytest.mark.parametrize("inner", ["vicreg", "visreg", "rdmreg"])
+def _svreg_eq1(z: torch.Tensor, proj: torch.Tensor, eps: float) -> torch.Tensor:
+    """SVReg Eq. 1 (arXiv:2611.35007) for z: (N, D) and unit columns proj: (D, K), unbiased std."""
+    std = ((z @ proj).var(dim=0) + eps).sqrt()  # std(z . u) for each direction u
+    return torch.clamp(1 - std, min=0).pow(2).mean()  # E_u max(0, 1 - std)^2
+
+
+def test_svreg_matches_eq1_values_and_gradients():
+    gen = torch.Generator().manual_seed(0)
+    z = (0.7 * torch.randn(64, 12, generator=gen) * torch.linspace(0.2, 1.5, 12) + 0.3).requires_grad_(True)
+    torch.manual_seed(3)
+    ours, stats = SVReg(num_proj=96)(z)
+    (grad_ours,) = torch.autograd.grad(ours, z)
+    torch.manual_seed(3)
+    proj = torch.randn(12, 96)  # Same draw as SVReg: Gaussian columns normalized to unit length.
+    proj = proj / proj.norm(dim=0, keepdim=True)
+    reference = _svreg_eq1(z, proj, eps=1e-4)
+    (grad_ref,) = torch.autograd.grad(reference, z)
+    assert 0 < ours.item() == pytest.approx(reference.item(), rel=1e-5)
+    assert torch.allclose(grad_ours, grad_ref, rtol=1e-4, atol=1e-7)
+    assert stats["svreg_floor"].item() == pytest.approx(ours.item())
+
+
+@pytest.mark.parametrize(("correction", "std"), [(1, math.sqrt(1 / 3)), (0, 0.5)])
+def test_svreg_matches_hand_computation(correction, std):
+    # One column [0, 0, 1, 1]: centered values +-0.5, sum of squares 1. With D = 1 every direction
+    # is +-1, so the slice count does not matter.
+    x = torch.tensor([[0.0], [0.0], [1.0], [1.0]])
+    loss, stats = SVReg(num_proj=3, eps=0.0, correction=correction)(x)
+    assert loss.item() == pytest.approx((1 - std) ** 2, rel=1e-6)
+    assert stats["svreg_proj_std"].item() == pytest.approx(std, rel=1e-6)
+    # Above the floor the hinge is inactive; target_std moves the floor.
+    assert SVReg(num_proj=3, eps=0.0)(3 * x)[0].item() == 0.0
+    floor_2 = SVReg(num_proj=3, eps=0.0, target_std=2.0, correction=correction)
+    assert floor_2(x)[0].item() == pytest.approx((2 - std) ** 2)
+
+
+def test_svreg_isotropic_batch_has_the_same_std_on_every_direction():
+    # Rows +-a e_1, +-a e_2 have covariance (2 a^2 / 3) I, so std(z . u) = 0.5 for every unit u.
+    a = math.sqrt(0.375)
+    gen = torch.Generator().manual_seed(4)  # Any rotation of these rows gives the same answer.
+    rotation = torch.linalg.qr(torch.randn(2, 2, generator=gen))[0]
+    x = torch.tensor([[a, 0.0], [-a, 0.0], [0.0, a], [0.0, -a]]) @ rotation
+    loss, stats = SVReg(num_proj=7, eps=0.0)(x)
+    assert loss.item() == pytest.approx(0.25, rel=1e-5)
+    assert stats["svreg_proj_std"].item() == pytest.approx(0.5, rel=1e-5)
+
+
+def test_svreg_samples_directions_uniformly_on_the_sphere():
+    # Diagonal covariance (0.3^2, 1.6^2) in D = 2: u = (cos t, sin t) with t ~ U[0, 2 pi), so the
+    # loss is the circle average of max(0, 1 - sqrt(0.09 cos^2 t + 2.56 sin^2 t))^2.
+    s = torch.tensor([0.3, 1.6], dtype=torch.float64)
+    t = (torch.arange(100_000, dtype=torch.float64) + 0.5) * (2 * math.pi / 100_000)
+    std = (s[0] ** 2 * t.cos() ** 2 + s[1] ** 2 * t.sin() ** 2).sqrt()
+    expected = torch.clamp(1 - std, min=0).pow(2).mean().item()
+    # Rows +-sqrt(2) s_j e_j have exactly this covariance under the unbiased estimator.
+    a = (1.5 * s.square()).sqrt().float()
+    x = torch.tensor([[a[0], 0.0], [-a[0], 0.0], [0.0, a[1]], [0.0, -a[1]]])
+    torch.manual_seed(0)
+    loss, _ = SVReg(num_proj=200_000, eps=0.0)(x)
+    assert loss.item() == pytest.approx(expected, rel=1e-2)
+    # The coordinate axes alone would give ((1 - 0.3)^2 + 0) / 2, a different value.
+    assert abs(expected - 0.245) > 0.05
+
+
+def test_svreg_collapse_is_closed_form_and_has_finite_gradients():
+    # Identical rows: zero spread on every direction, so std = sqrt(eps).
+    eps = 1e-4
+    x = torch.tensor([0.5, -1.0, 2.0]).expand(16, 3).clone().requires_grad_(True)
+    loss, stats = SVReg(num_proj=8, eps=eps)(x)
+    assert loss.item() == pytest.approx((1 - math.sqrt(eps)) ** 2, rel=1e-6)
+    loss.backward()
+    assert torch.isfinite(x.grad).all()
+    assert torch.isfinite(SVReg(num_proj=8)(x[:1])[0])  # One sample falls back to dividing by B.
+
+
+def test_svreg_regularizes_each_time_step_and_token_across_the_batch():
+    # With D = 1 the result does not depend on the random directions, so groups compare exactly.
+    gen = torch.Generator().manual_seed(2)
+    x = torch.randn(32, 2, 3, 1, generator=gen) * torch.tensor([0.5, 3.0, 0.2]).view(1, 1, 3, 1)
+    reg = SVReg(num_proj=4)
+    per_group = [reg(x[:, t, n])[0] for t in range(2) for n in range(3)]
+    assert reg(x)[0].item() == pytest.approx(torch.stack(per_group).mean().item(), rel=1e-6)
+    # A background that is the same in every image but differs across tokens is fully collapsed.
+    static = x[:1].expand(32, 2, 3, 1)
+    assert reg(static)[0].item() > 0.97
+    # pool_time takes std over B * T: a latent that only moves over time is not collapsed there.
+    moving = torch.tensor([-2.0, 2.0]).view(1, 2, 1).expand(32, 2, 1)
+    assert reg(moving)[0].item() > 0.97
+    assert SVReg(num_proj=4, pool_time=True)(moving)[0].item() == 0.0
+    pooled = SVReg(num_proj=4, pool_time=True)
+    per_token = torch.stack([reg(x.flatten(0, 1)[:, n])[0] for n in range(3)])
+    assert pooled(x)[0].item() == pytest.approx(per_token.mean().item(), rel=1e-6)
+    with pytest.raises(ValueError, match="2D, 3D, or 4D"):
+        reg(torch.zeros(4))
+    with pytest.raises(ValueError, match="correction"):
+        SVReg(correction=2)
+
+
+@pytest.mark.parametrize("inner", ["vicreg", "visreg", "svreg", "rdmreg"])
 def test_sadl_accepts_inner_regularizers_that_return_stats(inner):
     # The registry lets SADL wrap any output regularizer; these return (loss, stats).
     from cleanjepa.regularizers.registry import build_objective

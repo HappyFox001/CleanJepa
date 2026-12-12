@@ -47,6 +47,7 @@ from cleanjepa.regularizers import (
     EMAEncoder,
     RDMReg,
     SIGReg,
+    SVReg,
     VICReg,
     VISReg,
     build_objective,
@@ -254,7 +255,7 @@ def test_predictor_registry(monkeypatch: pytest.MonkeyPatch):
 
 
 def test_objective_registry(monkeypatch: pytest.MonkeyPatch):
-    assert {"sigreg", "rdmreg", "vicreg", "visreg", "dsreg", "sadl", "ema"}.issubset(set(list_objectives()))
+    assert {"sigreg", "rdmreg", "vicreg", "visreg", "svreg", "dsreg", "sadl", "ema"}.issubset(set(list_objectives()))
 
     assert isinstance(build_objective(ObjectiveConfig(name="sigreg", num_proj=32)), SIGReg)
     assert isinstance(build_objective(ObjectiveConfig(name="rdmreg", p=2.0, num_proj=32)), RDMReg)
@@ -264,6 +265,10 @@ def test_objective_registry(monkeypatch: pytest.MonkeyPatch):
     assert isinstance(visreg, VISReg)
     assert (visreg.num_proj, visreg.shape_weight, visreg.scale_weight, visreg.eps) == (64, 2.0, 1.0, 0.0)
     assert build_objective({"objective": "visreg"}).num_proj == 2048
+    svreg = build_objective(ObjectiveConfig(name="svreg", num_proj=64, extra={"correction": 0, "pool_time": True}))
+    assert isinstance(svreg, SVReg)
+    assert (svreg.num_proj, svreg.correction, svreg.pool_time, svreg.eps, svreg.target_std) == (64, 0, True, 1e-4, 1.0)
+    assert build_objective({"objective": "svreg"}).num_proj == 1024
     assert isinstance(build_objective({"objective": "sadl", "output_regularizer": {"objective": "sigreg", "num_proj": 16}}), SADL)
 
     with pytest.raises(ValueError, match="online_encoder"):

@@ -5,6 +5,7 @@ Built-in objectives:
   - `rdmreg`: `RDMReg` (Rectified LpJEPA / LpWM generalized Gaussian regularizer)
   - `vicreg`: `VICReg` (variance + covariance regularizer)
   - `visreg`: `VISReg` (scale + sliced-Wasserstein shape + center regularizer toward N(0, I))
+  - `svreg`: `SVReg` (squared hinge floor on the std along random directions)
   - `dsreg`: `DSReg` (orthogonal rotation head for disentangled coordinates)
   - `sadl`: `SADL` (encoder-to-latent information bridge wrapping an output regularizer)
   - `ema`: `EMAEncoder` (exponential moving average target encoder; requires `online_encoder`)
@@ -24,6 +25,7 @@ from cleanjepa.regularizers.ema import EMAEncoder
 from cleanjepa.regularizers.rdmreg import RDMReg
 from cleanjepa.regularizers.sadl import SADL
 from cleanjepa.regularizers.sigreg import SIGReg
+from cleanjepa.regularizers.svreg import SVReg
 from cleanjepa.regularizers.vicreg import VICReg
 from cleanjepa.regularizers.visreg import VISReg
 
@@ -132,6 +134,16 @@ def _build_visreg(cfg: Mapping[str, object]) -> nn.Module:
     )
 
 
+def _build_svreg(cfg: Mapping[str, object]) -> nn.Module:
+    return SVReg(
+        num_proj=int(cfg.get("num_proj", 1024)),
+        target_std=float(cfg.get("target_std", 1.0)),
+        eps=float(cfg.get("eps", 1e-4)),
+        correction=int(cfg.get("correction", 1)),
+        pool_time=bool(cfg.get("pool_time", False)),
+    )
+
+
 def _build_dsreg(cfg: Mapping[str, object]) -> nn.Module:
     return DSReg(
         dim=int(cfg["dim"]),
@@ -173,6 +185,7 @@ register_objective("sigreg", _build_sigreg)
 register_objective("rdmreg", _build_rdmreg)
 register_objective("vicreg", _build_vicreg)
 register_objective("visreg", _build_visreg)
+register_objective("svreg", _build_svreg)
 register_objective("dsreg", _build_dsreg)
 register_objective("sadl", _build_sadl)
 register_objective("ema", _build_ema)
