@@ -48,6 +48,9 @@ jobs:
           TOY=CleanJepa/toy-square/toy.h5
           SMOKE_DIR=$(mktemp -d)
           python recipes/train_wm.py --data $TOY --preset toy --epochs 1 --batch-size 64 --log-every 100
+          python recipes/train_hjepa.py --data $TOY --preset toy --epochs 1 --batch-size 64 --log-every 100 --save-dir "$SMOKE_DIR/hjepa"
+          python recipes/eval_plan.py --env toy --ckpt "$SMOKE_DIR/hjepa/epoch_01.pt" --planner hjepa --num-eval 2 --horizon 2 --upper-horizon 2 --budget 4 --num-samples 4 --n-steps 2 --device cpu --out "$SMOKE_DIR/hjepa_plan.json"
+          python recipes/eval_health.py --ckpt "$SMOKE_DIR/hjepa/epoch_01.pt" --synthetic-video --num-samples 4 --frames 4 --img-size 16 --batch-size 2 --device cpu --out "$SMOKE_DIR/hjepa_health.json"
           python recipes/train_vjepa2_ac.py --data $TOY --frameskip 1 --img-size 16 --patch-size 4 --epochs 1 --batch-size 64 --enc-dim 32 --enc-depth 1 --enc-heads 4 --pred-dim 48 --pred-depth 2 --pred-heads 4 --log-every 100
           python recipes/train_lewam.py --data $TOY --frameskip 1 --img-size 16 --patch-size 4 --embed-dim 32 --enc-depth 1 --enc-heads 4 --z-dim 32 --proj-hidden 64 --d-model 32 --depth 2 --epochs 1 --batch-size 64 --steps-per-epoch 20 --log-every 100
           python recipes/pretrain_image.py --config configs/ijepa_vit_b.yaml --data.source synthetic --data.batch_size 16 --data.num_workers 0 --encoder.img_size 16 --encoder.patch_size 4 --encoder.embed_dim 32 --encoder.depth 1 --encoder.heads 4 --predictor.embed_dim 32 --predictor.pred_dim 32 --predictor.depth 1 --predictor.heads 4 --masking.num_targets 2 --masking.min_keep 2 --epochs 1 --save_dir "$SMOKE_DIR/ijepa" --system.device cpu --system.amp none
