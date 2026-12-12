@@ -222,8 +222,8 @@ def _benchmark_image_pretrain(
             heads=args.enc_heads,
             use_cls_token=False,
         ).to(device)
-        encoder = _maybe_apply_fp8(encoder, args)
         ema = EMAEncoder(encoder).to(device)
+        encoder = _maybe_apply_fp8(encoder, args)
         pred_dim = args.pred_dim if args.pred_dim is not None else args.embed_dim
         pred_heads = args.pred_heads if pred_dim % args.pred_heads == 0 else args.enc_heads
         predictor = _maybe_apply_fp8(
@@ -397,8 +397,8 @@ def _benchmark_video_pretrain(
         depth=args.enc_depth,
         heads=args.enc_heads,
     ).to(device)
-    encoder = _maybe_apply_fp8(encoder, args)
     ema = EMAEncoder(encoder).to(device)
+    encoder = _maybe_apply_fp8(encoder, args)
     pred_dim = args.pred_dim if args.pred_dim is not None else args.embed_dim
     pred_heads = args.pred_heads if pred_dim % args.pred_heads == 0 else args.enc_heads
     predictor = _maybe_apply_fp8(
