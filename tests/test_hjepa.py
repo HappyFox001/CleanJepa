@@ -213,6 +213,47 @@ def test_end_to_end_gradients_hwm_and_action_queue():
     assert "reg_loss_l2" not in stats_hwm and math.isfinite(loss_hwm.item())
 
 
+def test_hjepa_bf16_autocast_forward_backward_finite():
+    model = _tiny_hjepa(num_levels=2, strides=(2,), windows=(1,), queue_size=8).train()
+    pixels = torch.randn(2, model.required_level1_steps(1), 3, 16, 16)
+    actions = torch.randn(2, pixels.size(1), 2)
+    with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+        encoded = model.encode_hierarchical(pixels, actions, rollout_steps=1)
+        loss, stats = hjepa_level_losses(
+            model,
+            encoded,
+            rollout_steps=1,
+            reg_fns={1: SIGReg(num_proj=16), 2: SIGReg(num_proj=16)},
+            reg_weights={1: 0.09, 2: 0.09},
+        )
+    assert torch.isfinite(loss).all()
+    assert {"pred_loss_l1", "pred_loss_l2", "reg_loss_l1", "reg_loss_l2"} <= set(stats)
+    loss.backward()
+    grads = [p.grad for p in model.parameters() if p.grad is not None]
+    assert grads and all(torch.isfinite(grad).all() for grad in grads)
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.level1.encoder.parameters())
+
+
+def test_hierarchical_planner_bf16_costs_stay_fp32():
+    model = _tiny_hjepa(num_levels=2, strides=(2,), windows=(1,), queue_size=8)
+    planner = HierarchicalPlanner(
+        model, horizon=2, upper_horizon=2, num_samples=4, n_steps=2, amp="bf16", seed=0
+    )
+    seen: list[tuple[torch.dtype, torch.dtype]] = []
+    original = planner._score_states
+
+    def spy(pred_states, goal_target, *, cost_last_n):
+        seen.append((pred_states.dtype, goal_target.dtype))
+        return original(pred_states, goal_target, cost_last_n=cost_last_n)
+
+    planner._score_states = spy  # type: ignore[method-assign]
+    init_px = torch.randn(2, 1, 3, 16, 16)
+    goal_px = torch.randn(2, 1, 3, 16, 16)
+    actions = planner.plan(init_px, goal_px, action_dim=2, steps_taken=0, eval_budget=6)
+    assert torch.isfinite(actions).all()
+    assert seen and all(pair == (torch.float32, torch.float32) for pair in seen)
+
+
 def test_hjepa_checkpoint_v1_and_v2_round_trip_with_dynamic_queue(tmp_path):
     model = _tiny_hjepa(num_levels=2, strides=(2,), windows=(1,), queue_size=16)
     pixels = torch.randn(3, model.required_level1_steps(1), 3, 16, 16)
