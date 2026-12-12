@@ -11,10 +11,15 @@ synchronized `plan()` calls. `--amp bf16` measures the planner's bf16 rollout, a
 records the setting. `--compile-rollout` compiles the CEM/MPPI rollout on CUDA (eager on CPU),
 which captures CUDA graphs for the fixed benchmark shapes.
 
-Image JEPA pretraining mode (`--mode image_pretrain`): benchmark one full pretraining step for
-`--method ijepa` (multi-block masking + `MaskedPredictor` + EMA update), `--method lejepa`
-(multi-view GPU crops + `MLPProjector` + `SIGReg`), or `--method rdmreg` (multi-view GPU crops +
-non-negative `MLPProjector` + `RDMReg`), reporting step ms, `images_per_s`, and peak GPU memory.
+Image JEPA pretraining mode (`--mode image_pretrain`, or the `--mode pretrain` alias): benchmark
+one full pretraining step for `--method ijepa` (multi-block masking + `MaskedPredictor` + EMA
+update), `--method lejepa` (multi-view GPU crops + `MLPProjector` + `SIGReg`), `--method rdmreg`
+(multi-view GPU crops + non-negative `MLPProjector` + `RDMReg`), or `--method visreg` (multi-view
+crops + `MLPProjector` + `VISReg`), reporting step ms, `images_per_s`, and peak GPU memory.
+
+FP8 (`--amp fp8`, with `--fp8-recipe`) converts eligible linear layers through
+`cleanjepa.apply_fp8` before compilation. It needs the optional `torchao` dependency; without it
+the command fails with the install message from `apply_fp8`.
 
 Video JEPA pretraining mode (`--mode video_pretrain`): benchmark one full V-JEPA 3D tubelet
 pretraining step (`VideoViTEncoder` + `MaskedPredictor` + `EMAEncoder` + `MultiBlock3DMasker`
@@ -33,6 +38,9 @@ Examples:
   python recipes/bench_speed.py --mode image_pretrain --method ijepa --amp bf16 --compile default \\
       --img-size 224 --patch-size 16 --embed-dim 768 --enc-depth 12 --enc-heads 12 \\
       --pred-dim 384 --pred-depth 6 --pred-heads 12 --batch-size 64 --out bench_ijepa.json
+  python recipes/bench_speed.py --mode pretrain --method visreg --amp fp8 --fp8-recipe rowwise \\
+      --img-size 224 --patch-size 16 --embed-dim 384 --enc-depth 12 --enc-heads 6 \\
+      --batch-size 64 --out bench_visreg_fp8.json
   python recipes/bench_speed.py --mode video_pretrain --amp bf16 --compile default \\
       --num-frames 16 --tubelet-size 2 --img-size 224 --patch-size 16 --embed-dim 384 \\
       --enc-depth 12 --enc-heads 6 --pred-dim 192 --pred-depth 6 --pred-heads 6 \\
@@ -50,13 +58,16 @@ import torch
 import torch.nn.functional as F
 
 from cleanjepa import (
+    FP8_RECIPES,
     EMAEncoder,
     JEPAWorldModel,
     MLPProjector,
     RDMReg,
     SIGReg,
     VideoViTEncoder,
+    VISReg,
     ViTEncoder,
+    apply_fp8,
     build_planner,
     enable_fast_math,
     gpu_normalize_pixels,
@@ -73,9 +84,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument(
         "--mode",
-        choices=["train", "plan", "image_pretrain", "video_pretrain"],
+        choices=["train", "plan", "pretrain", "image_pretrain", "video_pretrain"],
         default="train",
-        help="What to time (default: train).",
+        help="What to time (default: train). `pretrain` aliases image_pretrain.",
     )
     p.add_argument("--img-size", type=int, default=224)
     p.add_argument("--patch-size", type=int, default=14)
@@ -99,7 +110,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--history-size", type=int, default=3)
     p.add_argument("--action-dim", type=int, default=10)
-    p.add_argument("--amp", choices=["none", "bf16", "fp16"], default="none")
+    p.add_argument("--amp", choices=["none", "bf16", "fp16", "fp8"], default="none")
+    p.add_argument("--fp8-recipe", choices=FP8_RECIPES, default="tensorwise",
+                   help="FP8 scaling recipe when --amp fp8 (default: tensorwise).")  # fmt: skip
     p.add_argument(
         "--compile",
         nargs="?",
@@ -118,7 +131,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="plan mode: compile the CEM/MPPI rollout (CUDA; eager on CPU).")  # fmt: skip
     p.add_argument(
         "--method",
-        choices=["ijepa", "lejepa", "rdmreg"],
+        choices=["ijepa", "lejepa", "rdmreg", "visreg"],
         default="ijepa",
         help="image_pretrain mode: pretraining method (default: ijepa).",
     )
@@ -179,6 +192,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+def _maybe_apply_fp8(module: torch.nn.Module, args: argparse.Namespace) -> torch.nn.Module:
+    """Convert eligible linears to FP8 before compilation when `--amp fp8` is selected."""
+    if args.amp == "fp8":
+        return apply_fp8(module, recipe=args.fp8_recipe)
+    return module
+
+
 def _benchmark_image_pretrain(
     args: argparse.Namespace,
     device: torch.device,
@@ -202,16 +222,20 @@ def _benchmark_image_pretrain(
             heads=args.enc_heads,
             use_cls_token=False,
         ).to(device)
+        encoder = _maybe_apply_fp8(encoder, args)
         ema = EMAEncoder(encoder).to(device)
         pred_dim = args.pred_dim if args.pred_dim is not None else args.embed_dim
         pred_heads = args.pred_heads if pred_dim % args.pred_heads == 0 else args.enc_heads
-        predictor = MaskedPredictor(
-            encoder.num_patches,
-            args.embed_dim,
-            pred_dim=pred_dim,
-            depth=args.pred_depth,
-            heads=pred_heads,
-        ).to(device)
+        predictor = _maybe_apply_fp8(
+            MaskedPredictor(
+                encoder.num_patches,
+                args.embed_dim,
+                pred_dim=pred_dim,
+                depth=args.pred_depth,
+                heads=pred_heads,
+            ).to(device),
+            args,
+        )
         min_keep = min(10, max(1, encoder.num_patches // 4))
         k_targets = max(1, args.num_targets)
         keep_floor = min(max(1, min_keep), max(1, encoder.num_patches - k_targets))
@@ -271,25 +295,30 @@ def _benchmark_image_pretrain(
             heads=args.enc_heads,
             use_cls_token=True,
         ).to(device)
+        encoder = _maybe_apply_fp8(encoder, args)
         pred_dim = args.pred_dim if args.pred_dim is not None else args.embed_dim
-        projector = MLPProjector(
-            args.embed_dim,
-            pred_dim,
-            hidden_dim=args.projector_hidden_dim,
-            relu_out=(args.method == "rdmreg"),
-        ).to(device)
+        projector = _maybe_apply_fp8(
+            MLPProjector(
+                args.embed_dim,
+                pred_dim,
+                hidden_dim=args.projector_hidden_dim,
+                relu_out=(args.method == "rdmreg"),
+            ).to(device),
+            args,
+        )
         masker = MultiViewGenerator(
             num_global_views=args.num_global_views,
             num_local_views=args.num_local_views,
             global_size=args.img_size,
             local_size=args.img_size,
         )
-        reg = (
-            SIGReg(num_proj=args.num_proj, use_triton=args.use_triton).to(device)
-            if args.method == "lejepa"
-            else RDMReg(num_proj=args.num_proj).to(device)
-        )
-        reg_weight = 0.05 if args.method == "lejepa" else 0.5
+        if args.method == "lejepa":
+            reg = SIGReg(num_proj=args.num_proj, use_triton=args.use_triton).to(device)
+        elif args.method == "rdmreg":
+            reg = RDMReg(num_proj=args.num_proj).to(device)
+        else:
+            reg = VISReg(num_proj=args.num_proj).to(device)
+        reg_weight = {"lejepa": 0.05, "rdmreg": 0.5, "visreg": 0.5}[args.method]
         enc_run = maybe_compile(encoder, args.compile)
         proj_run = maybe_compile(projector, args.compile)
         params = list(encoder.parameters()) + list(projector.parameters())
@@ -368,18 +397,22 @@ def _benchmark_video_pretrain(
         depth=args.enc_depth,
         heads=args.enc_heads,
     ).to(device)
+    encoder = _maybe_apply_fp8(encoder, args)
     ema = EMAEncoder(encoder).to(device)
     pred_dim = args.pred_dim if args.pred_dim is not None else args.embed_dim
     pred_heads = args.pred_heads if pred_dim % args.pred_heads == 0 else args.enc_heads
-    predictor = MaskedPredictor(
-        encoder.num_tokens,
-        args.embed_dim,
-        pred_dim=pred_dim,
-        depth=args.pred_depth,
-        heads=pred_heads,
-        num_mask_tokens=1,
-        zero_init_mask_tokens=True,
-    ).to(device)
+    predictor = _maybe_apply_fp8(
+        MaskedPredictor(
+            encoder.num_tokens,
+            args.embed_dim,
+            pred_dim=pred_dim,
+            depth=args.pred_depth,
+            heads=pred_heads,
+            num_mask_tokens=1,
+            zero_init_mask_tokens=True,
+        ).to(device),
+        args,
+    )
 
     grid_3d = (encoder.t_grid, encoder.h_grid, encoder.w_grid)
     num_tokens = encoder.num_tokens
@@ -457,8 +490,8 @@ def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     if args.steps < 1:
         raise SystemExit("--steps must be at least 1.")
-    if args.mode == "plan" and args.amp == "fp16":
-        raise SystemExit("--mode plan supports --amp none or bf16; fp16 is a training-only option here.")
+    if args.mode == "plan" and args.amp in ("fp16", "fp8"):
+        raise SystemExit("--mode plan supports --amp none or bf16; fp16/fp8 are training-only options here.")
     torch.manual_seed(0)
     enable_fast_math()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -466,8 +499,8 @@ def main(argv: list[str] | None = None) -> None:
     if args.amp == "fp16" and not cuda:
         raise SystemExit("--amp fp16 needs CUDA.")
     # "none" disables autocast; its placeholder dtype is bfloat16 because PyTorch 2.1 rejects any other
-    # CPU autocast dtype even when autocast is disabled.
-    dtype = {"none": torch.bfloat16, "bf16": torch.bfloat16, "fp16": torch.float16}[args.amp]
+    # CPU autocast dtype even when autocast is disabled. FP8 uses BF16 autocast around converted linears.
+    dtype = {"none": torch.bfloat16, "bf16": torch.bfloat16, "fp16": torch.float16, "fp8": torch.bfloat16}[args.amp]
 
     def sync() -> None:
         if cuda:
@@ -487,8 +520,10 @@ def main(argv: list[str] | None = None) -> None:
             times.append((time.perf_counter() - start) * 1000)
         return times
 
-    if args.mode == "image_pretrain":
+    if args.mode in ("image_pretrain", "pretrain"):
         result = _benchmark_image_pretrain(args, device, dtype, measure)
+        if args.mode == "pretrain":
+            result["mode"] = "pretrain"
         print(json.dumps(result, indent=2))
         if args.out:
             Path(args.out).write_text(json.dumps(result, indent=2) + "\n")
@@ -507,6 +542,7 @@ def main(argv: list[str] | None = None) -> None:
         predictor_dim_head=args.pred_dim_head, predictor_mlp_dim=args.pred_mlp_dim,
         projector_hidden_dim=args.projector_hidden_dim,
     ).to(device)  # fmt: skip
+    model = _maybe_apply_fp8(model, args)
     model.encoder = maybe_compile(model.encoder, args.compile)
     model.predictor = maybe_compile(model.predictor, args.compile)
 
