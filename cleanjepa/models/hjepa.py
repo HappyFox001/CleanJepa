@@ -160,9 +160,12 @@ class SequenceActionEncoder(nn.Module):
             pad_cls = torch.zeros(B * T, 1, dtype=torch.bool, device=x.device)
             src_key_padding_mask = torch.cat([pad_cls, padding_mask.reshape(B * T, L)], dim=1)
 
-        y = self.encoder(x, src_key_padding_mask=src_key_padding_mask)
-        out = self.final_ln(self.head(y[:, 0]))
-        return out.reshape(B, T, self.output_dim)
+        # PyTorch 2.1 builds a float key-padding mask in nn.MultiheadAttention and rejects a BF16
+        # query under autocast. This small encoder runs in FP32 to keep the mask and query aligned.
+        with disable_autocast(x.device):
+            y = self.encoder(x.float(), src_key_padding_mask=src_key_padding_mask)
+            out = self.final_ln(self.head(y[:, 0]))
+        return out.reshape(B, T, self.output_dim).to(dtype=inputs.dtype)
 
 
 class HierarchicalLevel(nn.Module):
