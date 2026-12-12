@@ -20,11 +20,14 @@ from helpers import (
 from cleanjepa import FrozenEyesAdapter, JEPAWorldModel, ViTEncoder, from_pretrained
 from cleanjepa.checkpoint import load_world_model, save_world_model
 from cleanjepa.configs import WorldModelConfig, load_config
+from cleanjepa.training import export_pretrained_bundle
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def _model(state_dim: int = 16, **kwargs) -> JEPAWorldModel:
+def _model(
+    state_dim: int = 16, frozen_readout: str = "grid", frozen_adapter: str = "mlp", **kwargs
+) -> JEPAWorldModel:
     torch.manual_seed(0)
     return JEPAWorldModel(
         ViTEncoder(img_size=28, patch_size=7, embed_dim=32, depth=1, heads=4),
@@ -33,9 +36,9 @@ def _model(state_dim: int = 16, **kwargs) -> JEPAWorldModel:
         history_size=3,
         representation="cls",
         frozen_eyes=True,
-        frozen_readout="grid",
+        frozen_readout=frozen_readout,
         frozen_grid=2,
-        frozen_adapter="mlp",
+        frozen_adapter=frozen_adapter,
         frozen_adapter_hidden=32,
         predictor_depth=1,
         predictor_heads=4,
@@ -43,6 +46,32 @@ def _model(state_dim: int = 16, **kwargs) -> JEPAWorldModel:
         predictor_head="linear",
         **kwargs,
     )
+
+
+def _frozen_args(readout: str = "grid", adapter: str = "mlp") -> dict:
+    return {
+        "arch": "jepa", "encoder": "vit", "img_size": 28, "patch_size": 7, "embed_dim": 32,
+        "enc_depth": 1, "enc_heads": 4, "state_dim": 16, "history_size": 3, "rep": "cls",
+        "head": "direct", "pred_depth": 1, "pred_heads": 4, "reg": "sigreg", "frozen_eyes": True,
+        "frozen_readout": readout, "frozen_grid": 2, "frozen_adapter": adapter,
+        "frozen_adapter_hidden": 32, "predictor_head": "linear",
+    }  # fmt: skip
+
+
+def test_frozen_eyes_bf16_autocast_forward_backward_finite():
+    model = _model().train()
+    pixels = torch.randn(2, 4, 3, 28, 28)
+    actions = torch.randn(2, 4, 2)
+    with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+        _, emb = model.encode_features(pixels)
+        pred = model.predict(emb[:, :3], model.encode_actions(actions[:, :3]))
+        loss = (pred.float() - emb[:, 1:4].float()).pow(2).mean()
+    assert torch.isfinite(emb.float()).all() and torch.isfinite(pred.float()).all()
+    assert torch.isfinite(loss).all()
+    loss.backward()
+    grads = [p.grad for p in model.parameters() if p.grad is not None]
+    assert grads and all(torch.isfinite(grad).all() for grad in grads)
+    assert not any(p.grad is not None for p in model.encoder.parameters())
 
 
 def test_frozen_eyes_grid_readout_known_values():
@@ -137,15 +166,24 @@ def test_frozen_eyes_cached_readout_matches_online_forward_and_gradients():
         torch.testing.assert_close(model.get_parameter(name).grad, value, atol=1e-5, rtol=0, msg=name)
 
 
+@pytest.mark.parametrize("readout", ["cls", "mean", "grid"])
+@pytest.mark.parametrize("adapter", ["linear", "mlp"])
+def test_frozen_eyes_v2_round_trip_all_readouts_and_adapters(tmp_path, readout, adapter):
+    model = _model(frozen_readout=readout, frozen_adapter=adapter)
+    args = _frozen_args(readout, adapter)
+    run = tmp_path / f"run_{readout}_{adapter}"
+    export_pretrained_bundle(model, run, args, kind="world_model", subdir="pretrained")
+    reloaded, bundle = from_pretrained(run / "pretrained", return_config=True)
+    assert isinstance(reloaded.projector, FrozenEyesAdapter)
+    assert (reloaded.projector.readout, reloaded.projector.mode) == (readout, adapter)
+    assert bundle["config"]["frozen_readout"] == readout
+    assert bundle["config"]["frozen_adapter"] == adapter
+    assert all(torch.equal(value, reloaded.state_dict()[key]) for key, value in model.state_dict().items())
+
+
 def test_frozen_eyes_checkpoint_round_trip_and_v2(tmp_path):
     model = _model()
-    args = {
-        "arch": "jepa", "encoder": "vit", "img_size": 28, "patch_size": 7, "embed_dim": 32,
-        "enc_depth": 1, "enc_heads": 4, "state_dim": 16, "history_size": 3, "rep": "cls",
-        "head": "direct", "pred_depth": 1, "pred_heads": 4, "reg": "sigreg", "frozen_eyes": True,
-        "frozen_readout": "grid", "frozen_grid": 2, "frozen_adapter": "mlp",
-        "frozen_adapter_hidden": 32, "predictor_head": "linear",
-    }  # fmt: skip
+    args = _frozen_args()
     stats = {"mean": torch.zeros(2), "std": torch.ones(2)}
     path = tmp_path / "frozen.pt"
     save_world_model(path, model, args, stats)
@@ -155,8 +193,6 @@ def test_frozen_eyes_checkpoint_round_trip_and_v2(tmp_path):
     assert all(torch.equal(v, loaded.state_dict()[k]) for k, v in model.state_dict().items())
 
     # from_pretrained reads the v2 bundle exported by train_wm.
-    from cleanjepa.training import export_pretrained_bundle
-
     run = tmp_path / "run"
     run.mkdir()
     export_pretrained_bundle(model, run, args, kind="world_model", subdir="pretrained")
