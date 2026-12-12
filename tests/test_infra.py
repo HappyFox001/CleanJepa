@@ -161,11 +161,70 @@ def test_bench_speed_plan_compiled_rollout_flag(monkeypatch, tmp_path):
     assert result["mode"] == "plan" and result["planner"] == "cem"
 
 
-def test_bench_speed_plan_mode_rejects_fp16(monkeypatch):
-    argv = ["bench_speed.py", "--mode", "plan", "--amp", "fp16"]
+@pytest.mark.parametrize("amp", ["fp16", "fp8"])
+def test_bench_speed_plan_mode_rejects_training_only_amp(monkeypatch, amp):
+    argv = ["bench_speed.py", "--mode", "plan", "--amp", amp]
     monkeypatch.setattr(sys, "argv", argv)
-    with pytest.raises(SystemExit, match="fp16"):
+    with pytest.raises(SystemExit, match=amp):
         _load_recipe("bench_speed").main()
+
+
+def test_bench_speed_pretrain_visreg_protocol(monkeypatch, tmp_path):
+    out = tmp_path / "bench_pretrain.json"
+    argv = [
+        "bench_speed.py", "--mode", "pretrain", "--method", "visreg",
+        "--img-size", "16", "--patch-size", "8", "--embed-dim", "16", "--enc-depth", "1",
+        "--enc-heads", "2", "--pred-dim", "16", "--pred-depth", "1", "--pred-heads", "2",
+        "--num-global-views", "2", "--num-local-views", "2", "--num-proj", "8",
+        "--batch-size", "2", "--warmup", "0", "--steps", "2", "--out", str(out),
+    ]  # fmt: skip
+    monkeypatch.setattr(sys, "argv", argv)
+    _load_recipe("bench_speed").main()
+    result = json.loads(out.read_text())
+    assert result["mode"] == "pretrain" and result["method"] == "visreg"
+    assert result["p10_ms"] <= result["median_ms"] <= result["p90_ms"]
+    assert "images_per_s" in result and "provenance" in result
+
+
+def test_bench_speed_fp8_missing_torchao(monkeypatch):
+    from cleanjepa.systems import scaling
+
+    def missing():
+        raise ImportError("apply_fp8 requires optional dependency 'torchao'. Install it with `pip install torchao`.")
+
+    monkeypatch.setattr(scaling, "_resolve_torchao_fp8", missing)
+    argv = [
+        "bench_speed.py", "--mode", "train", "--amp", "fp8",
+        "--img-size", "16", "--patch-size", "8", "--embed-dim", "16", "--enc-depth", "1",
+        "--enc-heads", "2", "--pred-depth", "1", "--batch-size", "2", "--warmup", "0", "--steps", "1",
+    ]  # fmt: skip
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(ImportError, match="pip install torchao"):
+        _load_recipe("bench_speed").main()
+
+
+def test_bench_speed_fp8_mocked_conversion(monkeypatch, tmp_path):
+    bench = _load_recipe("bench_speed")
+    converted: list[str] = []
+
+    def fake_apply(module, *, recipe="tensorwise", **kwargs):
+        converted.append(recipe)
+        return module
+
+    monkeypatch.setattr(bench, "apply_fp8", fake_apply)
+    out = tmp_path / "bench_fp8.json"
+    argv = [
+        "bench_speed.py", "--mode", "image_pretrain", "--method", "lejepa", "--amp", "fp8",
+        "--fp8-recipe", "rowwise", "--img-size", "16", "--patch-size", "8", "--embed-dim", "16",
+        "--enc-depth", "1", "--enc-heads", "2", "--pred-dim", "16", "--pred-depth", "1",
+        "--pred-heads", "2", "--num-global-views", "2", "--num-local-views", "2",
+        "--num-proj", "8", "--batch-size", "2", "--warmup", "0", "--steps", "2", "--out", str(out),
+    ]  # fmt: skip
+    monkeypatch.setattr(sys, "argv", argv)
+    bench.main()
+    result = json.loads(out.read_text())
+    assert converted and set(converted) == {"rowwise"}
+    assert result["config"]["amp"] == "fp8" and result["config"]["fp8_recipe"] == "rowwise"
 
 
 def test_public_api_exports_resolve():
