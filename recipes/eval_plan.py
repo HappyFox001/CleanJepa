@@ -32,6 +32,15 @@ only the episodes that the checkpoint trained on); the world's final distance (`
 `final_l1`); and `plan_ms`, the mean wall time of one planner call for all tasks that replan at once.
 Without `--ckpt` only the baselines run.
 
+Uncertainty: the `--num-eval` tasks are a sample, so a success rate over them is uncertain for a
+single checkpoint too. Outside the metrics, the result keeps whether each policy solved each task
+(`episode_successes`, `random/episode_successes`, `lookup/episode_successes`) and an `uncertainty`
+entry: `ci95`, the 95% Wilson interval of each success rate over its tasks (`wilson`), printed after
+the rate; and `paired_p`, for each baseline the exact p-value of McNemar's test that the model and
+the baseline are equally good, from their outcomes on the same tasks (`paired_p`), printed as
+`p vs <baseline>`. Both count the tasks as independent draws. Neither covers the spread across
+training seeds, which `summarize_results.py` reports.
+
 Planners: `cem` (`--topk` elites, the best tenth by default; LeWM's 30 on swm; `--warm-start`
 carries the unexecuted plan tail into the next initial mean), `mppi` (`--mppi-noise-std`, the
 fixed sampling std), `grad`
@@ -96,7 +105,7 @@ from cleanjepa.planners import (
     MPCPolicy,
     build_planner,
 )
-from cleanjepa.results import make_result, write_result
+from cleanjepa.results import make_result, paired_p, wilson, write_result
 from cleanjepa.worlds import (
     Grid9PlanningWorld,
     LookupPolicy,
@@ -455,9 +464,12 @@ def main(argv: list[str] | None = None) -> None:
 
     metrics: dict[str, float] = {}
     extra: dict[str, object] = {}
+    solved: dict[str, list[bool]] = {}  # Success rate -> whether its policy solved each task.
+    paired: dict[str, float] = {}  # Baseline's success rate -> p-value of the model against it.
     if world.random_actions(torch.Generator()) is not None:
         chance = world.rollout(RandomPolicy(world, torch.Generator().manual_seed(args.seed + 2)), args.budget)
         metrics["random/success_rate"] = chance["success"].float().mean().item()
+        solved["random/success_rate"] = chance["success"].tolist()
     kind = family(args.env)
     if (kind == "grid9" and args.data is not None) or args.lookup:
         path, source = resolve_data(args.data)
@@ -468,7 +480,9 @@ def main(argv: list[str] | None = None) -> None:
         skip = held_out_episodes(args.ckpt, path) if args.held_out else ()
         recording = load_recording(path, pool, skip, None if kind == "grid9" else args.img_size)
         lookup = LookupPolicy(*recording, args.budget, torch.Generator().manual_seed(args.seed + 3), pool)
-        metrics["lookup/success_rate"] = world.rollout(lookup, args.budget)["success"].float().mean().item()
+        copied = world.rollout(lookup, args.budget)
+        metrics["lookup/success_rate"] = copied["success"].float().mean().item()
+        solved["lookup/success_rate"] = copied["success"].tolist()
 
     if model is not None:
         if action_stats is None:
@@ -486,19 +500,25 @@ def main(argv: list[str] | None = None) -> None:
         )  # fmt: skip
         out = world.rollout(policy, args.budget)
         metrics["success_rate"] = out["success"].float().mean().item()
+        paired = {name: paired_p(out["success"].tolist(), baseline) for name, baseline in solved.items()}
+        solved["success_rate"] = out["success"].tolist()
         for k, v in out.items():
             if k not in ("success", "steps", "env_seeds"):
                 metrics[k] = v.float().mean().item()
         metrics["plan_ms"] = 1000 * sum(policy.plan_seconds) / max(len(policy.plan_seconds), 1)
-        extra["episode_successes"] = out["success"].tolist()
         extra["planner_calls"] = len(policy.plan_seconds)
         if "env_seeds" in out:
             extra["env_seeds"] = out["env_seeds"].tolist()
 
+    ci95 = {name: list(wilson(sum(outcomes), len(outcomes))) for name, outcomes in solved.items()}
     result = make_result(world.kind, metrics, config, world.data, device=device)
-    result.update(extra)
+    result.update({name.replace("success_rate", "episode_successes"): outcomes for name, outcomes in solved.items()})
+    result.update(extra, uncertainty={"ci95": ci95, "paired_p": paired})
     for k, v in metrics.items():
-        print(f"{k:28s} {v:.4f}")
+        interval = f" ({ci95[k][0]:.2f} to {ci95[k][1]:.2f})" if k in ci95 else ""
+        print(f"{k:28s} {v:.4f}{interval}")
+    for k, p in paired.items():
+        print(f"{'p vs ' + k:28s} {p:.2g}")
     if args.out:
         write_result(args.out, result)
 

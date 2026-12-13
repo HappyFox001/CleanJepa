@@ -11,6 +11,7 @@ from helpers import _load_recipe, _toy_episodes, _toy_h5, _train
 
 from cleanjepa.checkpoint import export_world_model, load_world_model
 from cleanjepa.planners import MPCPolicy
+from cleanjepa.results import paired_p, wilson
 from cleanjepa.worlds import ToyPlanningWorld
 from cleanjepa.worlds.toy import oracle_action, render, step
 
@@ -154,6 +155,14 @@ def test_toy_pipeline_train_plan(monkeypatch, tmp_path):
         assert set(metrics) == {"success_rate", "random/success_rate", "final_dist", "plan_ms"}
         assert metrics["success_rate"] in {0.0, 0.25, 0.5, 0.75, 1.0} and metrics["plan_ms"] > 0
         assert all(math.isfinite(v) for v in metrics.values())
+        # What the 4 tasks leave open: each rate comes with its outcomes per task and their interval.
+        names = ("random/success_rate", "success_rate")
+        solved = {name: result[name.replace("success_rate", "episode_successes")] for name in names}
+        assert all(len(solved[name]) == 4 and metrics[name] == sum(solved[name]) / 4 for name in names)
+        assert result["uncertainty"] == {
+            "ci95": {name: list(wilson(sum(solved[name]), 4)) for name in names},
+            "paired_p": {"random/success_rate": paired_p(solved["success_rate"], solved["random/success_rate"])},
+        }
 
 
 def test_mpc_policy_maps_normalized_plans_back_to_actions():
