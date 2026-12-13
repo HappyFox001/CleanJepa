@@ -7,7 +7,7 @@ import pytest
 import torch
 from helpers import _held_out_group, _load_recipe, _replay_toy_data, _toy_data
 
-from cleanjepa import LeWAM
+from cleanjepa import LeWAM, from_pretrained
 from cleanjepa.checkpoint import load_world_model
 
 TINY = [
@@ -117,6 +117,14 @@ def test_train_lewam_end_to_end_and_exact_resume(tmp_path):
     model, cfg, stats = load_world_model(save / "epoch_02.pt")
     assert isinstance(model, LeWAM) and cfg["arch"] == "lewam" and cfg["history_stride"] == 1
     assert model.action_raw_dim == 2 and set(stats) == {"mean", "std"}
+
+    bundle = save / "pretrained"
+    bundle_cfg = json.loads((bundle / "config.json").read_text(encoding="utf-8"))
+    assert bundle_cfg["kind"] == "world_model"
+    assert set(bundle_cfg["metadata"]["action_stats"]) == {"mean", "std"}
+    reloaded, _ = from_pretrained(bundle, return_config=True)
+    assert isinstance(reloaded, LeWAM)
+    assert all(torch.equal(value, full["model"][key]) for key, value in reloaded.state_dict().items())
 
     # Resuming from epoch 1 repeats epoch 2 bit for bit: shuffling, goals, flow draws, SIGReg projections.
     train_lewam.main([*common, "--resume", str(save / "epoch_01.pt")])

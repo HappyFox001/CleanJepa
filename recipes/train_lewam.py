@@ -78,6 +78,7 @@ from cleanjepa.checkpoint import check_format, save_world_model
 from cleanjepa.data import episode_groups, resolve_data, split_episodes
 from cleanjepa.training import (
     append_jsonl,
+    export_pretrained_bundle,
     prepare_save_dir,
     resolve_amp,
     resume_mismatches,
@@ -502,6 +503,12 @@ def main(argv: list[str] | None = None) -> None:
                 global_step=global_step, provenance=provenance, data_fingerprint=data_fingerprint,
                 extra={"scheduler": scheduler.state_dict(), "steps_per_epoch": len(loader)},
             )  # fmt: skip
+
+    if save_dir is not None:
+        export_pretrained_bundle(
+            model, save_dir, vars(args), kind="world_model", subdir="pretrained",
+            metadata={"action_stats": action_stats, "data_fingerprint": data_fingerprint},
+        )  # fmt: skip
 
 
 if __name__ == "__main__":
