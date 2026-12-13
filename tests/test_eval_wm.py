@@ -812,6 +812,146 @@ def test_eval_plan_grid9_reports_the_lookup_baseline(tmp_path):
     assert set(result["metrics"]) == {"random/success_rate"} and "lookup_data" not in result["config"]
 
 
+def test_load_recording_reads_lewm_files(tmp_path):
+    """LeWM's rows name their episode and step; the lookup reads them as padded episodes in order of id."""
+    h5py = pytest.importorskip("h5py")
+    pytest.importorskip("hdf5plugin")
+    from cleanjepa.worlds import thumbnails
+
+    data = _write_eval_h5(tmp_path / "data.h5")  # Episode 7 is rows 0..27, episode 3 rows 28..37; row r is gray r.
+    actions = torch.arange(76.0).reshape(38, 2)
+    with h5py.File(data, "r+") as f:
+        f["action"][...] = actions.numpy()
+        pixels = torch.from_numpy(f["pixels"][:]).permute(0, 3, 1, 2)  # (38, 3, 8, 8)
+    eval_plan = _load_recipe("eval_plan")
+    frames, recorded, lengths = eval_plan.load_recording(data, pool=4)
+    assert frames.shape == (2, 28, 12) and torch.equal(lengths, torch.tensor([10, 28]))
+    assert torch.equal(frames[0, :10], thumbnails(pixels[28:], 4)) and torch.equal(frames[1], thumbnails(pixels[:28], 4))
+    assert torch.equal(recorded[0, :10], actions[28:]) and torch.equal(recorded[1], actions[:28])
+
+    frames, recorded, lengths = eval_plan.load_recording(data, pool=4, skip=[7])
+    assert frames.shape == (1, 10, 12) and torch.equal(lengths, torch.tensor([10]))
+    assert torch.equal(frames[0], thumbnails(pixels[28:], 4)) and torch.equal(recorded[0], actions[28:])
+    with pytest.raises(SystemExit, match="8x8"):
+        eval_plan.load_recording(data, pool=4, size=224)
+
+
+def _write_walks(path, walks, length=12):
+    """A LeWM-format file of walks on a line, for `_walking_swm`.
+
+    Args:
+        walks: {episode id: (start, move)}: the episode starts at position `start` and moves by `move`
+            at every step. A frame shows position p as gray level 8p, the state is the position, and
+            the action of an episode's last step is NaN, as in LeWM's files.
+    """
+    import h5py
+    import numpy as np
+
+    steps = np.tile(np.arange(length), len(walks))
+    start, move = (np.repeat([walk[i] for walk in walks.values()], length) for i in (0, 1))
+    position = (start + move * steps).astype(np.float32)
+    action = np.stack([move, np.zeros(len(move))], 1).astype(np.float32)
+    action[steps == length - 1] = np.nan
+    with h5py.File(path, "w") as f:
+        f["episode_idx"], f["step_idx"] = np.repeat(list(walks), length), steps
+        f["state"], f["action"] = position[:, None], action
+        f["pixels"] = (8 * position).astype(np.uint8)[:, None, None, None] * np.ones((1, 8, 8, 3), np.uint8)
+    return str(path)
+
+
+def _walking_swm():
+    """A stand-in for stable_worldmodel whose envs walk on a line, like the episodes of `_write_walks`.
+
+    An action (a, _) moves an env by round(a); an env succeeds once it stands where its goal row was.
+    """
+    import numpy as np
+
+    def frames(position):  # (num_envs,) -> (num_envs, 1, 8, 8, 3) uint8, as swm's info dict holds them.
+        gray = np.clip(8 * position, 0, 255).astype(np.uint8)
+        return gray[:, None, None, None, None] * np.ones((1, 1, 8, 8, 3), np.uint8)
+
+    class World:
+        def __init__(self, env_name, num_envs, image_shape, max_episode_steps):
+            self.envs = _fake_env(num_envs, 2)
+
+        def set_policy(self, policy):
+            self.policy = policy
+            policy.set_env(self.envs)
+
+        def evaluate(self, dataset, episodes_idx, start_steps, goal_offset, eval_budget, callables, video):
+            starts = np.asarray(start_steps)
+            chunks = dataset.load_chunk(np.asarray(episodes_idx), starts, starts + goal_offset + 1)
+            position = np.array([float(c["state"][0, 0]) for c in chunks])
+            goal = np.array([float(c["state"][-1, 0]) for c in chunks])
+            done = np.zeros(len(chunks), dtype=bool)
+            for _ in range(eval_budget):
+                info = {"pixels": frames(position), "goal": frames(goal), "terminated": done.copy()}
+                action = self.policy.get_action(info)
+                assert np.isfinite(action[~done]).all()
+                position = np.where(done, position, position + np.round(np.nan_to_num(action[:, 0])))
+                done |= position == goal
+            return {"episode_successes": done, "seeds": None}
+
+    return types.SimpleNamespace(World=World)
+
+
+def test_eval_plan_swm_reports_the_lookup_baseline(monkeypatch, tmp_path, capsys):
+    """Every task's way to its goal is recorded, so the lookup solves them all; it runs only with --lookup."""
+    pytest.importorskip("h5py")
+    pytest.importorskip("hdf5plugin")
+    pytest.importorskip("numpy")
+    data = _write_walks(tmp_path / "walks.h5", {0: (0, 1), 1: (30, -1), 2: (0, 1), 3: (30, -1)})
+    monkeypatch.setitem(sys.modules, "stable_worldmodel", _walking_swm())
+    eval_plan, out = _load_recipe("eval_plan"), tmp_path / "plan.json"
+    argv = ["--env", "pusht", "--data", data, "--num-eval", "4", "--goal-offset", "5", "--budget", "6", "--out", str(out)]
+
+    eval_plan.main([*argv, "--lookup", "--lookup-pool", "4", "--img-size", "8"])
+    result = json.loads(out.read_text())
+    assert result["metrics"]["lookup/success_rate"] == 1.0 and result["config"]["lookup_pool"] == 4
+    assert result["config"]["lookup_data"]["fingerprint"] == result["data"]["fingerprint"]
+
+    eval_plan.main(argv)
+    assert set(json.loads(out.read_text())["metrics"]) == {"random/success_rate"}
+    with pytest.raises(SystemExit, match="same size"):
+        eval_plan.main([*argv, "--lookup", "--lookup-pool", "4"])  # The envs render 224 x 224 frames.
+    with pytest.raises(SystemExit):
+        eval_plan.parse_args(["--env", "grid9-l1", "--lookup"])
+    assert "--lookup applies to the swm worlds" in capsys.readouterr().err
+
+
+def test_eval_plan_held_out_lookup_copies_only_trained_episodes(monkeypatch, tmp_path):
+    """The episodes held out from training walk down and the others up, so under --held-out the lookup fails."""
+    pytest.importorskip("h5py")
+    pytest.importorskip("hdf5plugin")
+    pytest.importorskip("numpy")
+    train_wm = _load_recipe("train_wm")
+    monkeypatch.setattr(train_wm, "HDF5TrajectoryDataset", _NormalizedDataset)
+    _train(monkeypatch, train_wm, "--data", _placeholder_data(tmp_path), "--epochs", "1", "--save-dir", str(tmp_path))
+    held = split_episodes(range(4), 0.5)[1]
+    data = _write_walks(tmp_path / "walks.h5", {e: (30, -1) if e in held else (0, 1) for e in range(4)})
+    payload = torch.load(tmp_path / "epoch_01.pt", map_location="cpu")
+    payload["args"].update(val_fraction=0.5, val_split_seed=0, val_group_key="")
+    payload["data_fingerprint"] = file_fingerprint(data)
+    torch.save(payload, tmp_path / "trained_on_walks.pt")
+    monkeypatch.setitem(sys.modules, "stable_worldmodel", _walking_swm())
+    eval_plan, out = _load_recipe("eval_plan"), tmp_path / "plan.json"
+
+    def run(*extra):
+        eval_plan.main([
+            "--env", "pusht", "--ckpt", str(tmp_path / "trained_on_walks.pt"), "--data", data, "--num-eval", "4",
+            "--goal-offset", "5", "--budget", "6", "--lookup", "--lookup-pool", "4", "--img-size", "8",
+            "--num-samples", "4", "--topk", "2", "--n-steps", "1", "--out", str(out), *extra,
+        ])  # fmt: skip
+        result = json.loads(out.read_text())
+        return result["metrics"]["lookup/success_rate"], set(result["config"]["tasks"]["episodes"])
+
+    # Without --held-out, tasks walk both ways, and the lookup copies the held-out episodes too.
+    solved, episodes = run()
+    assert solved == 1.0 and episodes & set(held) and episodes - set(held)
+    solved, episodes = run("--held-out")
+    assert solved == 0.0 and episodes <= set(held)  # Every episode it may copy walks up.
+
+
 def test_grid9_push_tasks_move_the_block():
     from cleanjepa.worlds.grid9 import sample_tasks
 

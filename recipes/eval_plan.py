@@ -27,7 +27,8 @@ Unset flags take the world's defaults (`WORLD_DEFAULTS`, and `ENV_PRESETS` for s
 Metrics: `success_rate`; `random/success_rate`, uniform random actions on the same tasks with the
 same dynamics draws (the chance level, all worlds); `lookup/success_rate`, `LookupPolicy`
 copying the actions recorded in the training file `--data` on the same tasks, with no model (the
-memory level; Grid9 only, and only with `--data`); the world's final distance (`final_dist`,
+memory level: on Grid9 with `--data`; on swm with `--lookup`, where under `--held-out` it copies
+only the episodes that the checkpoint trained on); the world's final distance (`final_dist`,
 `final_l1`); and `plan_ms`, the mean wall time of one planner call for all tasks that replan at once.
 Without `--ckpt` only the baselines run.
 
@@ -54,6 +55,9 @@ peak-memory knob; it splits the rollouts into chunks and leaves the plan unchang
 need far more memory per candidate than CLS. When planning runs out of memory, lower `--max-batch`
 first, for example:
   python recipes/eval_plan.py --env grid9-l1 --ckpt runs/grid9_l1/epoch_10.pt --max-batch 4
+The swm lookup (`--lookup`) holds the `thumbnails` of every frame of `--data`, its episodes padded
+to the longest: 3 * (`--img-size` / `--lookup-pool`)^2 float64 numbers per frame. While it runs, it
+also holds a few float64 distances from every task to every frame.
 
 Toy and Grid9 have no official evaluation code: their protocol follows LeWM's MPC evaluation on
 worlds whose dynamics are known exactly.
@@ -68,12 +72,15 @@ Examples:
 
   MUJOCO_GL=egl python recipes/eval_plan.py --env pusht --ckpt runs/pusht_lewm/epoch_10.pt \\
       --data /path/to/pusht_expert_train.h5 --out runs/pusht_lewm/eval_seed42.json
+  MUJOCO_GL=egl python recipes/eval_plan.py --env pusht --data /path/to/pusht_expert_train.h5 \\
+      --lookup  # Random and lookup baselines.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+from collections.abc import Collection
 from pathlib import Path
 
 import torch
@@ -100,7 +107,7 @@ from cleanjepa.worlds import (
     thumbnails,
 )
 from cleanjepa.worlds.grid9 import LEVELS
-from cleanjepa.worlds.swm import ENV_PRESETS
+from cleanjepa.worlds.swm import ENV_PRESETS, HDF5EvalDataset
 
 GRID9_ENVS = tuple(f"grid9-{level}" for level in LEVELS)
 # Distant goals only measure planning where the baselines do not already solve the level: L3's block
@@ -129,7 +136,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )  # fmt: skip
     p.add_argument(
         "--data", type=str, default=None,
-        help="HDF5 file, a local path or <owner>/<repo>/<file> on the Hub. swm: the start and goal states come from it. "
+        help="HDF5 file, a local path or <owner>/<repo>/<file> on the Hub. swm: the start and goal states come from it, "
+        "and the actions that --lookup copies. "
         "Grid9: the training file whose recorded actions the lookup baseline copies (omit to skip that baseline).",
     )  # fmt: skip
     p.add_argument(
@@ -180,6 +188,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     swm.add_argument("--img-size", type=int, default=224, help="Env render size (frames are resized to the model's).")
     swm.add_argument("--held-out", action="store_true",
                      help="Draw the tasks only from the episodes the checkpoint held out for validation.")  # fmt: skip
+    swm.add_argument("--lookup", action="store_true",
+                     help="Also run the lookup baseline, which copies the actions recorded in --data.")  # fmt: skip
+    swm.add_argument("--lookup-pool", type=int, default=28,
+                     help="Side in pixels of the squares whose mean colors the lookup compares (default: 28; larger squares need less memory).")  # fmt: skip
     args = p.parse_args(argv)
 
     kind = family(args.env)
@@ -215,6 +227,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         p.error("--held-out applies to the swm worlds, whose tasks come from --data")
     if args.held_out and args.ckpt is None:
         p.error("--held-out needs --ckpt to know which episodes were held out for validation")
+    if args.lookup and kind != "swm":
+        p.error("--lookup applies to the swm worlds; on Grid9 the lookup runs whenever --data is given")
     if kind == "swm" and not 1 <= args.receding_horizon <= args.horizon:
         p.error(f"--receding-horizon={args.receding_horizon} must be in [1, --horizon={args.horizon}]")
     return args
@@ -277,20 +291,42 @@ def held_out_episodes(ckpt: str, path: str) -> list[int]:
     return split_episodes(list(groups), cfg["val_fraction"], cfg.get("val_split_seed", 0), groups)[1]
 
 
-def load_recording(path: str, pool: int = 8) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def load_recording(
+    path: str, pool: int = 8, skip: Collection[int] = (), size: int | None = None
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Read a training file as the padded episodes that `LookupPolicy` takes.
+
+    Grid9's files list their episodes in `ep_len` and `ep_offset`. LeWM's give every row its
+    `episode_idx` and `step_idx`, and store NaN as the action of an episode's last step, which
+    `LookupPolicy` never plays: no stretch starts at an episode's last frame.
+
+    Args:
+        path: HDF5 file with `pixels` (N, H, W, 3) uint8 and `action` (N, A).
+        pool: The `thumbnails` pool.
+        skip: Episodes to leave out: `episode_idx` values, or for Grid9 positions in `ep_len`.
+        size: H and W that the frames must have, those of the frames the lookup compares them with.
 
     Returns:
         `thumbnails` (E, T, D) of the frames, actions (E, T, A), and lengths (E,), where T is the
-        longest episode. Rows after an episode's length are padding.
+        longest episode. Rows after an episode's length are padding. LeWM's episodes are in order
+        of `episode_idx`.
     """
     try:
         import h5py
         import hdf5plugin  # noqa: F401
     except ImportError as exc:
         raise SystemExit(f"Install the HDF5 extras (`pip install -e '.[wm]'`) for the lookup baseline ({exc}).") from exc
+    skipped = set(skip)
     with h5py.File(path, "r") as f:
-        lengths, offsets = torch.from_numpy(f["ep_len"][:]).long(), torch.from_numpy(f["ep_offset"][:]).long()
+        if size is not None and f["pixels"].shape[1:3] != (size, size):
+            raise SystemExit(f"The lookup compares {size}x{size} frames (--img-size) with those of {path}, which "
+                             f"are {f['pixels'].shape[1]}x{f['pixels'].shape[2]}; they must be the same size.")  # fmt: skip
+        if "ep_len" in f:
+            episodes = dict(enumerate(zip(f["ep_offset"][:].tolist(), f["ep_len"][:].tolist(), strict=True)))
+        else:  # LeWM's layout: `HDF5EvalDataset` finds the rows of each episode and checks they are contiguous.
+            lewm = HDF5EvalDataset(path)
+            episodes = {e: (lewm.offsets[e], lewm.lengths[e]) for e in sorted(lewm.offsets)}
+        offsets, lengths = torch.tensor([rows for e, rows in episodes.items() if e not in skipped]).T  # (2, E)
         actions = torch.from_numpy(f["action"][:]).float()  # (N, A)
         chunks = (torch.from_numpy(f["pixels"][i : i + 1000]) for i in range(0, len(actions), 1000))  # (n, H, W, 3)
         frames = torch.cat([thumbnails(chunk.permute(0, 3, 1, 2), pool) for chunk in chunks])  # (N, D)
@@ -422,10 +458,16 @@ def main(argv: list[str] | None = None) -> None:
     if world.random_actions(torch.Generator()) is not None:
         chance = world.rollout(RandomPolicy(world, torch.Generator().manual_seed(args.seed + 2)), args.budget)
         metrics["random/success_rate"] = chance["success"].float().mean().item()
-    if family(args.env) == "grid9" and args.data is not None:
+    kind = family(args.env)
+    if (kind == "grid9" and args.data is not None) or args.lookup:
         path, source = resolve_data(args.data)
+        pool = 8 if kind == "grid9" else args.lookup_pool  # Grid9: one square per cell.
         config["lookup_data"] = {"path": args.data, "fingerprint": file_fingerprint(path), "source": source}
-        lookup = LookupPolicy(*load_recording(path), args.budget, torch.Generator().manual_seed(args.seed + 3))
+        config["lookup_pool"] = pool
+        # The model never trained on the episodes held out from its run, so the lookup may not copy them either.
+        skip = held_out_episodes(args.ckpt, path) if args.held_out else ()
+        recording = load_recording(path, pool, skip, None if kind == "grid9" else args.img_size)
+        lookup = LookupPolicy(*recording, args.budget, torch.Generator().manual_seed(args.seed + 3), pool)
         metrics["lookup/success_rate"] = world.rollout(lookup, args.budget)["success"].float().mean().item()
 
     if model is not None:
