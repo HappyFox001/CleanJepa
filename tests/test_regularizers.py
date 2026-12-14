@@ -837,3 +837,39 @@ def test_sigreg_use_triton_cuda_matches_reference():
     assert torch.allclose(loss_tri, loss_ref, atol=1e-5, rtol=1e-5)
     assert emb_ref.grad is not None and emb_tri.grad is not None
     assert torch.allclose(emb_tri.grad, emb_ref.grad, atol=1e-5, rtol=1e-5)
+
+
+def test_visreg_caches_gaussian_quantiles():
+    reg = VISReg(num_proj=16)
+    x1 = torch.randn(12, 8)
+    x2 = torch.randn(12, 8)
+    x3 = torch.randn(20, 8)
+    reg(x1)
+    cached = reg._quantile_cache[(12, x1.device)]
+    reg(x2)
+    assert reg._quantile_cache[(12, x2.device)] is cached
+    reg(x3)
+    assert torch.equal(reg._quantile_cache[(20, x3.device)], VISReg.gaussian_quantiles(20, x3.device))
+
+
+@pytest.mark.skipif(
+    not (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()),
+    reason="MPS regularizer test requires Apple Silicon MPS",
+)
+@pytest.mark.parametrize("p", [1.0, 1.5, 2.0])
+def test_rdmreg_sample_target_and_forward_on_mps(p: float):
+    device = torch.device("mps")
+    torch.manual_seed(71)
+    reg = RDMReg(p=p, num_proj=64).to(device)
+    samples = reg.sample_target((100_000,), device)
+    assert samples.device.type == "mps" and samples.dtype == torch.float32
+    assert torch.isfinite(samples).all()
+    assert (samples >= 0).all()
+    # Half of symmetric zero-mean GN_p lies above 0; active fraction is 0.5.
+    assert (samples > 0).float().mean().item() == pytest.approx(0.5, abs=0.02)
+
+    emb = torch.relu(torch.randn(16, 4, 32, device=device)).requires_grad_(True)
+    loss, stats = reg(emb)
+    loss.backward()
+    assert torch.isfinite(loss) and torch.isfinite(emb.grad).all()
+    assert 0.0 <= stats["rdm_active_frac"].item() <= 1.0

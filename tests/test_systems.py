@@ -716,3 +716,155 @@ def test_apply_fp8_missing_torchao_and_mock_conversion_with_clean_export(monkeyp
     reloaded = from_pretrained(tmp_path / "fp8_bundle")
     assert all(type(v) is torch.Tensor for v in reloaded.state_dict().values())
     assert all(torch.equal(plain_sd[k], reloaded.state_dict()[k]) for k in plain_sd)
+
+
+def test_mps_kernels_cpu_fallback_and_validation():
+    from cleanjepa import VISReg
+    from cleanjepa.systems import (
+        mps_rdmreg_loss,
+        mps_sigreg_epps_pulley,
+        mps_visreg_shape_loss,
+    )
+
+    torch.manual_seed(51)
+    sig = SIGReg(num_proj=16)
+    proj = torch.randn(3, 12, 16, requires_grad=True)
+    proj_ref = proj.detach().clone().requires_grad_(True)
+    loss_mps_fb = mps_sigreg_epps_pulley(
+        proj, sig.t, sig.weights, sig.phi, uniform_step=sig._uniform_step
+    )
+    loss_ref = fused_sigreg_epps_pulley(
+        proj_ref, sig.t, sig.weights, sig.phi, use_triton=False, uniform_step=sig._uniform_step
+    )
+    loss_mps_fb.backward()
+    loss_ref.backward()
+    assert torch.allclose(loss_mps_fb, loss_ref, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(proj.grad, proj_ref.grad, atol=1e-6, rtol=1e-6)
+
+    z = torch.relu(torch.randn(2, 15, 8)).requires_grad_(True)
+    z_ref = z.detach().clone().requires_grad_(True)
+    target = torch.relu(torch.randn(2, 15, 8))
+    dirs = torch.randn(8, 20)
+    dirs = dirs / dirs.norm(dim=0, keepdim=True)
+    l_rdm = mps_rdmreg_loss(z, target, dirs, proj_chunk_size=8)
+    l_rdm_ref = ((z_ref @ dirs).sort(dim=1).values - (target @ dirs).sort(dim=1).values).square().mean()
+    l_rdm.backward()
+    l_rdm_ref.backward()
+    assert torch.allclose(l_rdm, l_rdm_ref, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(z.grad, z_ref.grad, atol=1e-5, rtol=1e-5)
+
+    norm = torch.randn(2, 15, 8, requires_grad=True)
+    norm_ref = norm.detach().clone().requires_grad_(True)
+    q = VISReg.gaussian_quantiles(15)
+    l_vis = mps_visreg_shape_loss(norm, dirs, q, proj_chunk_size=8)
+    l_vis_ref = ((norm_ref @ dirs).sort(dim=1).values - q.view(1, 15, 1)).square().mean()
+    l_vis.backward()
+    l_vis_ref.backward()
+    assert torch.allclose(l_vis, l_vis_ref, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(norm.grad, norm_ref.grad, atol=1e-5, rtol=1e-5)
+
+    with pytest.raises(ValueError, match="Expected 2D"):
+        mps_sigreg_epps_pulley(torch.randn(4), sig.t, sig.weights, sig.phi)
+    with pytest.raises(ValueError, match="uniform_step"):
+        mps_sigreg_epps_pulley(torch.randn(4, 4), sig.t, sig.weights, sig.phi, uniform_step=0.0)
+    with pytest.raises(ValueError, match="target shape"):
+        mps_rdmreg_loss(torch.randn(2, 4, 8), torch.randn(2, 5, 8), dirs)
+    with pytest.raises(ValueError, match="target_quantiles"):
+        mps_visreg_shape_loss(torch.randn(2, 15, 8), dirs, torch.randn(10))
+
+
+@pytest.mark.skipif(
+    not (
+        hasattr(torch.backends, "mps")
+        and torch.backends.mps.is_available()
+        and hasattr(torch.mps, "compile_shader")
+    ),
+    reason="MPS Metal kernel equivalence test requires MPS + torch.mps.compile_shader",
+)
+@pytest.mark.parametrize("quadrature", ["trapezoid", "hermite"])
+@pytest.mark.parametrize("batch_size", [16, 64, 128])
+def test_mps_sigreg_metal_forward_and_backward_equivalence(quadrature: str, batch_size: int):
+    from cleanjepa.systems import mps_sigreg_epps_pulley
+
+    device = torch.device("mps")
+    torch.manual_seed(61)
+    sig = SIGReg(quadrature=quadrature, num_proj=130).to(device)
+    # 10x outlier scale stresses phasor recurrence stability.
+    proj_ref = (torch.randn(3, batch_size, 130, device=device) * 10.0).requires_grad_(True)
+    proj_mps = proj_ref.detach().clone().requires_grad_(True)
+
+    loss_ref = mps_sigreg_epps_pulley(
+        proj_ref, sig.t, sig.weights, sig.phi, use_mps=False, uniform_step=sig._uniform_step
+    )
+    loss_mps = mps_sigreg_epps_pulley(
+        proj_mps, sig.t, sig.weights, sig.phi, use_mps=True, uniform_step=sig._uniform_step
+    )
+    loss_ref.backward()
+    loss_mps.backward()
+
+    assert torch.allclose(loss_mps, loss_ref, atol=1e-4, rtol=1e-4)
+    assert proj_ref.grad is not None and proj_mps.grad is not None
+    assert torch.allclose(proj_mps.grad, proj_ref.grad, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.skipif(
+    not (
+        hasattr(torch.backends, "mps")
+        and torch.backends.mps.is_available()
+        and hasattr(torch.mps, "compile_shader")
+    ),
+    reason="MPS Metal kernel equivalence test requires MPS + torch.mps.compile_shader",
+)
+@pytest.mark.parametrize("batch_size", [1, 17, 64, 128, 257])
+@pytest.mark.parametrize("chunk_size", [64, 512])
+def test_mps_rdmreg_metal_forward_and_backward_equivalence(batch_size: int, chunk_size: int):
+    from cleanjepa.systems import mps_rdmreg_loss
+
+    device = torch.device("mps")
+    torch.manual_seed(62)
+    z_ref = torch.relu(torch.randn(3, batch_size, 32, device=device)).requires_grad_(True)
+    z_mps = z_ref.detach().clone().requires_grad_(True)
+    target = torch.relu(torch.randn(3, batch_size, 32, device=device))
+    proj = torch.randn(32, 130, device=device)
+    proj = proj / proj.norm(dim=0, keepdim=True)
+
+    loss_ref = mps_rdmreg_loss(z_ref, target, proj, proj_chunk_size=chunk_size, use_mps=False)
+    loss_mps = mps_rdmreg_loss(z_mps, target, proj, proj_chunk_size=chunk_size, use_mps=True)
+    loss_ref.backward()
+    loss_mps.backward()
+
+    assert torch.allclose(loss_mps, loss_ref, atol=1e-4, rtol=1e-4)
+    assert z_ref.grad is not None and z_mps.grad is not None
+    assert torch.allclose(z_mps.grad, z_ref.grad, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.skipif(
+    not (
+        hasattr(torch.backends, "mps")
+        and torch.backends.mps.is_available()
+        and hasattr(torch.mps, "compile_shader")
+    ),
+    reason="MPS Metal kernel equivalence test requires MPS + torch.mps.compile_shader",
+)
+@pytest.mark.parametrize("batch_size", [1, 17, 64, 128, 257])
+@pytest.mark.parametrize("groups", [1, 4])
+def test_mps_visreg_metal_forward_and_backward_equivalence(batch_size: int, groups: int):
+    from cleanjepa import VISReg
+    from cleanjepa.systems import mps_visreg_shape_loss
+
+    device = torch.device("mps")
+    torch.manual_seed(63)
+    norm_ref = torch.randn(groups, batch_size, 32, device=device, requires_grad=True)
+    norm_mps = norm_ref.detach().clone().requires_grad_(True)
+    proj = torch.randn(32, 130, device=device)
+    proj = proj / proj.norm(dim=0, keepdim=True)
+    q = VISReg.gaussian_quantiles(batch_size, device)
+
+    loss_ref = mps_visreg_shape_loss(norm_ref, proj, q, proj_chunk_size=64, use_mps=False)
+    loss_mps = mps_visreg_shape_loss(norm_mps, proj, q, proj_chunk_size=64, use_mps=True)
+    loss_ref.backward()
+    loss_mps.backward()
+
+    assert torch.allclose(loss_mps, loss_ref, atol=1e-4, rtol=1e-4)
+    assert norm_ref.grad is not None and norm_mps.grad is not None
+    assert torch.allclose(norm_mps.grad, norm_ref.grad, atol=1e-4, rtol=1e-4)

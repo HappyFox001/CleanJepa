@@ -52,6 +52,7 @@ from __future__ import annotations
 import argparse
 import json
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 import torch
@@ -75,6 +76,7 @@ from cleanjepa import (
     maybe_compile,
     run_metadata,
 )
+from cleanjepa.accel import pick_device, synchronize
 from cleanjepa.models import MaskedPredictor
 
 
@@ -188,8 +190,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=2,
         help="video_pretrain mode: temporal tubelet size.",
     )
+    p.add_argument(
+        "--device",
+        type=str,
+        default="auto",
+        help="Device: auto (CUDA, then MPS, then CPU), cpu, mps, or cuda.",
+    )
     p.add_argument("--out", type=str, default=None)
     return p.parse_args(argv)
+
+
+def _autocast_ctx(device: torch.device, dtype: torch.dtype, enabled: bool):
+    if not enabled:
+        return nullcontext()
+    return torch.autocast(device_type=device.type, dtype=dtype, enabled=True)
 
 
 def _maybe_apply_fp8(module: torch.nn.Module, args: argparse.Namespace) -> torch.nn.Module:
@@ -266,12 +280,12 @@ def _benchmark_image_pretrain(
             ctx_idx, tgt_idx = masker(args.batch_size, generator=mask_gen, device=device)
             with (
                 torch.no_grad(),
-                torch.autocast(device_type=device.type, dtype=dtype, enabled=use_amp),
+                _autocast_ctx(device, dtype, use_amp),
             ):
                 h = ema(pixels, return_tokens="patches")
                 h = F.layer_norm(h.float(), (h.size(-1),))
                 tgt = torch.gather(h, 1, tgt_idx.unsqueeze(-1).expand(-1, -1, h.size(-1)))
-            with torch.autocast(device_type=device.type, dtype=dtype, enabled=use_amp):
+            with _autocast_ctx(device, dtype, use_amp):
                 ctx = enc_run(pixels, mask_indices=ctx_idx, return_tokens="patches")
                 pred = pred_run(ctx, ctx_idx, tgt_idx)
                 loss = F.smooth_l1_loss(pred.float(), tgt)
@@ -337,7 +351,7 @@ def _benchmark_image_pretrain(
             num_views = len(all_views)
             num_global = len(global_views)
             stacked = gpu_normalize_pixels(torch.cat(all_views, dim=0))
-            with torch.autocast(device_type=device.type, dtype=dtype, enabled=use_amp):
+            with _autocast_ctx(device, dtype, use_amp):
                 feats = enc_run(stacked, return_tokens="cls")
                 z = (
                     proj_run(feats).reshape(num_views, args.batch_size, -1).transpose(0, 1)
@@ -449,12 +463,12 @@ def _benchmark_video_pretrain(
         ctx_idx, tgt_idx = masker(args.batch_size, generator=mask_gen, device=device)
         with (
             torch.no_grad(),
-            torch.autocast(device_type=device.type, dtype=dtype, enabled=use_amp),
+            _autocast_ctx(device, dtype, use_amp),
         ):
             h = ema(video)
             h = F.layer_norm(h.float(), (h.size(-1),))
             tgt = torch.gather(h, 1, tgt_idx.unsqueeze(-1).expand(-1, -1, h.size(-1)))
-        with torch.autocast(device_type=device.type, dtype=dtype, enabled=use_amp):
+        with _autocast_ctx(device, dtype, use_amp):
             ctx = enc_run(video, mask_indices=ctx_idx)
             pred = pred_run(ctx, ctx_idx, tgt_idx)
             loss = F.l1_loss(pred.float(), tgt)
@@ -494,7 +508,7 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit("--mode plan supports --amp none or bf16; fp16/fp8 are training-only options here.")
     torch.manual_seed(0)
     enable_fast_math()
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = pick_device(args.device)
     cuda = device.type == "cuda"
     if args.amp == "fp16" and not cuda:
         raise SystemExit("--amp fp16 needs CUDA.")
@@ -503,8 +517,7 @@ def main(argv: list[str] | None = None) -> None:
     dtype = {"none": torch.bfloat16, "bf16": torch.bfloat16, "fp16": torch.float16, "fp8": torch.bfloat16}[args.amp]
 
     def sync() -> None:
-        if cuda:
-            torch.cuda.synchronize()
+        synchronize(device)
 
     def measure(fn) -> list[float]:
         for _ in range(args.warmup):
@@ -556,7 +569,7 @@ def main(argv: list[str] | None = None) -> None:
         actions = torch.randn(args.batch_size, T, args.action_dim, device=device)
 
         def train_step() -> None:
-            with torch.autocast(device_type=device.type, dtype=dtype, enabled=args.amp != "none"):
+            with _autocast_ctx(device, dtype, args.amp != "none"):
                 emb = model.encode_pixels(pixels)
                 pred = model.predict(emb[:, : args.history_size], model.encode_actions(actions)[:, : args.history_size])
                 loss = (pred.float() - emb[:, 1:].float()).pow(2).mean() + 0.09 * sigreg(emb)
@@ -580,7 +593,7 @@ def main(argv: list[str] | None = None) -> None:
             "trajectories_per_s": round(args.batch_size / (times_t.median().item() / 1000), 1),
             "peak_memory_mb": round(torch.cuda.max_memory_allocated() / 2**20, 1) if cuda else None,
             "params_m": round(sum(p.numel() for p in model.parameters()) / 1e6, 2),
-            "provenance": run_metadata(),
+            "provenance": run_metadata(device),
         }
     else:
         model.eval()
@@ -606,7 +619,7 @@ def main(argv: list[str] | None = None) -> None:
             "plans_per_s": round(1000 / times_t.median().item(), 2),
             "peak_memory_mb": round(torch.cuda.max_memory_allocated() / 2**20, 1) if cuda else None,
             "params_m": round(sum(p.numel() for p in model.parameters()) / 1e6, 2),
-            "provenance": run_metadata(),
+            "provenance": run_metadata(device),
         }
     print(json.dumps(result, indent=2))
     if args.out:
