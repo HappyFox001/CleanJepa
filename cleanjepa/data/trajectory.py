@@ -5,8 +5,9 @@ Files come from `resolve_data` (`cleanjepa.data.hub`): a local path or a dataset
 
 from __future__ import annotations
 
-from collections.abc import Collection, Hashable, Mapping
+from collections.abc import Collection, Hashable, Iterable, Mapping
 
+import numpy as np
 import torch
 from torch.utils.data import Dataset
 
@@ -164,6 +165,35 @@ class HDF5TrajectoryDataset(Dataset):
     def __len__(self) -> int:
         return len(self.indices)
 
+    def frame_indices(self, i: int) -> np.ndarray:
+        """Absolute frame rows read by window `i`: `(num_steps,)` int64 indices."""
+        start = int(self.indices[i])
+        return start + np.arange(self.num_steps, dtype=np.int64) * self.frameskip
+
+    def _prepare_pixels(self, px: torch.Tensor) -> torch.Tensor:
+        """Raw `(N, H, W, C)` frames -> `(N, C, H, W)` uint8 or normalized float."""
+        px = px.permute(0, 3, 1, 2)
+        if not self.return_uint8:
+            px = px.float() / 255.0
+            if px.shape[-1] != self.img_size or px.shape[-2] != self.img_size:
+                px = torch.nn.functional.interpolate(
+                    px, size=(self.img_size, self.img_size), mode="bilinear", align_corners=False
+                )
+            px = (px - self.mean) / self.std
+        return px
+
+    def read_frames(self, rows: Iterable[int]) -> torch.Tensor:
+        """Read absolute frame rows -> `(len(rows), C, H, W)` pixels, prepared like `__getitem__`."""
+        rows = np.asarray(list(rows), dtype=np.int64)
+        if rows.size == 0:
+            dtype = torch.uint8 if self.return_uint8 else torch.float32
+            return torch.empty((0, 3, self.img_size, self.img_size), dtype=dtype)
+        if (rows < 0).any():
+            raise IndexError("frame rows must be non-negative")
+        unique, inverse = np.unique(rows, return_inverse=True)
+        raw = torch.from_numpy(self._open()["pixels"][unique])  # (U, H, W, C)
+        return self._prepare_pixels(raw)[torch.from_numpy(inverse)]
+
     def __getitem__(self, i: int) -> dict[str, torch.Tensor]:
         """Window i -> pixels (T, C, H, W) (uint8 or normalized float) and actions (T, frameskip * A)."""
         f = self._open()
@@ -172,15 +202,9 @@ class HDF5TrajectoryDataset(Dataset):
         # One strided read for the frames and one slice for the actions. Pixels are stored in compressed
         # chunks of many frames that do not fit the default 1 MB HDF5 chunk cache, so a separate read
         # per frame decompressed the same chunk again for every frame of the window.
-        px = torch.from_numpy(f["pixels"][start : start + (T - 1) * fs + 1 : fs])  # (T, H, W, C)
-        px = px.permute(0, 3, 1, 2)  # (T, C, H, W)
-        if not self.return_uint8:
-            px = px.float() / 255.0
-            if px.shape[-1] != self.img_size or px.shape[-2] != self.img_size:
-                px = torch.nn.functional.interpolate(
-                    px, size=(self.img_size, self.img_size), mode="bilinear", align_corners=False
-                )
-            px = (px - self.mean) / self.std
+        px = self._prepare_pixels(
+            torch.from_numpy(f["pixels"][start : start + (T - 1) * fs + 1 : fs])  # (T, H, W, C)
+        )
 
         act = torch.from_numpy(f["action"][start : start + T * fs]).float()  # (T * frameskip, A)
         # Normalize first (as LeWM does), so a missing action becomes the mean action.

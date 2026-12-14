@@ -7,6 +7,7 @@ import math
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 from helpers import (
@@ -14,10 +15,19 @@ from helpers import (
     _NormalizedDataset,
     _placeholder_data,
     _toy_args,
+    _toy_h5,
     _train,
 )
 
-from cleanjepa import FrozenEyesAdapter, JEPAWorldModel, ViTEncoder, from_pretrained
+from cleanjepa import (
+    FrozenEyesAdapter,
+    FrozenFeatureDataset,
+    JEPAWorldModel,
+    ViTEncoder,
+    build_frozen_feature_cache,
+    from_pretrained,
+    frozen_cache_key,
+)
 from cleanjepa.checkpoint import load_world_model, save_world_model
 from cleanjepa.configs import WorldModelConfig, load_config
 from cleanjepa.training import export_pretrained_bundle
@@ -255,6 +265,70 @@ def test_frozen_eyes_train_wm_rollout_resume_and_v2(monkeypatch, tmp_path):
     assert isinstance(exported.projector, FrozenEyesAdapter)
     assert bundle["config"]["frozen_eyes"] is True
     assert all(torch.equal(v, exported.state_dict()[k]) for k, v in full.items())
+
+
+def test_frozen_eyes_frame_cache_shares_overlapping_frame_rows(tmp_path):
+    h5py = pytest.importorskip("h5py")
+    pytest.importorskip("hdf5plugin")
+    from cleanjepa.data import HDF5TrajectoryDataset
+
+    assert h5py  # the dataset opens the file through h5py
+    path = _toy_h5(tmp_path / "toy.h5", episodes=4, steps=12, size=28)
+    dataset = HDF5TrajectoryDataset(str(path), num_steps=4, frameskip=1, img_size=28)
+    model = _model().eval()
+    config = {
+        **_frozen_args(),
+        "frameskip": 1,
+        "encoder_module": (),
+        "dinov2_model": "dinov2_vits14",
+    }
+    key = frozen_cache_key(model, {"path": str(path)}, None, len(dataset), dataset.num_steps, config)
+    cache = tmp_path / "cache"
+    build_frozen_feature_cache(model, dataset, cache, key, batch_size=8, num_workers=2)
+
+    metadata = json.loads((cache / "metadata.json").read_text())
+    assert metadata["format"] == "cleanjepa.frozen_features/v2"
+    assert metadata["layout"] == "frames"
+    mapping = np.load(cache / "window_frames.npy")
+    assert mapping.shape == (len(dataset), dataset.num_steps)
+    assert metadata["shape"][0] == len(np.unique(mapping))
+    assert metadata["shape"][0] < len(dataset) * dataset.num_steps
+
+    wrapped = FrozenFeatureDataset(dataset, cache, key)
+    for index in (0, len(dataset) // 2, len(dataset) - 1):
+        expected = model.frozen_encoder_readout(dataset[index]["pixels"].unsqueeze(0))[0]
+        torch.testing.assert_close(wrapped[index]["features"], expected, atol=1e-6, rtol=0)
+
+
+def test_frozen_eyes_frame_cache_matches_online_training(monkeypatch, tmp_path):
+    pytest.importorskip("h5py")
+    pytest.importorskip("hdf5plugin")
+    train_wm = _load_recipe("train_wm")
+    path = _toy_h5(tmp_path / "overlap.h5", episodes=4, steps=12, size=28)
+    common = [
+        "--data", path, "--frameskip", "1",
+        "--frozen-eyes", "--state-dim", "16", "--frozen-adapter-hidden", "32",
+        "--predictor-head", "linear", "--rollout-steps", "2",
+        "--epochs", "2", "--batch-size", "8",
+    ]  # fmt: skip
+    _train(monkeypatch, train_wm, *common, "--save-dir", str(tmp_path / "online"))
+    cache = tmp_path / "cache"
+    _train(monkeypatch, train_wm, *common, "--frozen-cache-dir", str(cache),
+           "--save-dir", str(tmp_path / "cached"))  # fmt: skip
+    metadata = json.loads((cache / "metadata.json").read_text())
+    assert metadata["layout"] == "frames"
+    assert metadata["shape"][0] < metadata["window_count"] * metadata["steps"]
+
+    online = torch.load(tmp_path / "online" / "epoch_02.pt", map_location="cpu")["model"]
+    cached = torch.load(tmp_path / "cached" / "epoch_02.pt", map_location="cpu")["model"]
+    for key, value in online.items():
+        torch.testing.assert_close(cached[key], value, atol=1e-5, rtol=0, msg=key)
+
+    _train(monkeypatch, train_wm, *common, "--frozen-cache-dir", str(cache),
+           "--resume", str(tmp_path / "cached" / "epoch_01.pt"),
+           "--save-dir", str(tmp_path / "resumed"))  # fmt: skip
+    resumed = torch.load(tmp_path / "resumed" / "epoch_02.pt", map_location="cpu")["model"]
+    assert all(torch.equal(cached[key], resumed[key]) for key in cached)
 
 
 def test_frozen_eyes_feature_cache_matches_online_and_resumes(monkeypatch, tmp_path):

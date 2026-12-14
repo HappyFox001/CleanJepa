@@ -1,9 +1,11 @@
 """Disk-backed cache of fixed Frozen Eyes readouts for repeated adapter/predictor training.
 
 Frozen Eyes (arXiv:2612.06637) keeps the visual encoder fixed, so its readout for a frame never
-changes during a run. `build_frozen_feature_cache` encodes the training windows once with
-`JEPAWorldModel.frozen_encoder_readout` and stores the float32 readouts in a memory-mapped `.npy`
-file; `FrozenFeatureDataset` adds each window's cached readout under `"features"`.
+changes during a run. `build_frozen_feature_cache` encodes the training data once with
+`JEPAWorldModel.frozen_encoder_readout`. Datasets that expose `frame_indices` get a per-frame
+cache `(num_frames, m)` plus a `window_frames.npy` mapping, so overlapping windows share one
+readout per frame; other datasets fall back to per-window `(num_windows, num_steps, m)` rows.
+`FrozenFeatureDataset` adds each window's readout under `"features"`.
 
 The cache is keyed by the dataset fingerprint, training split, and encoder/readout settings, so a
 stale cache is refused instead of silently training on different features. Evaluation still
@@ -25,13 +27,20 @@ from torch.utils.data import DataLoader, Dataset
 
 from cleanjepa.accel import gpu_normalize_pixels
 
-CACHE_FORMAT = "cleanjepa.frozen_features/v1"
+CACHE_FORMAT = "cleanjepa.frozen_features/v2"
 FEATURES_FILENAME = "features.npy"
+WINDOW_FRAMES_FILENAME = "window_frames.npy"
 METADATA_FILENAME = "metadata.json"
+WINDOW_LAYOUT = "windows"
+FRAME_LAYOUT = "frames"
 
 
 def _features_path(cache_dir: str | Path) -> Path:
     return Path(cache_dir) / FEATURES_FILENAME
+
+
+def _window_frames_path(cache_dir: str | Path) -> Path:
+    return Path(cache_dir) / WINDOW_FRAMES_FILENAME
 
 
 def _metadata_path(cache_dir: str | Path) -> Path:
@@ -45,7 +54,36 @@ def _read_metadata(cache_dir: str | Path) -> dict[str, Any] | None:
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
     if not isinstance(metadata, dict) or metadata.get("format") != CACHE_FORMAT:
         raise ValueError(f"{cache_dir!r} is not a {CACHE_FORMAT} cache.")
+    if metadata.get("layout") == FRAME_LAYOUT and not _window_frames_path(cache_dir).is_file():
+        return None
     return metadata
+
+
+def _window_frame_indices(dataset: Dataset) -> np.ndarray | None:
+    """Return the dataset's `(num_windows, num_steps)` frame mapping, or None if it has none."""
+    frame_indices = getattr(dataset, "frame_indices", None)
+    if not callable(frame_indices):
+        return None
+    mapping = np.asarray([frame_indices(i) for i in range(len(dataset))], dtype=np.int64)
+    if mapping.ndim != 2 or mapping.shape[0] != len(dataset) or mapping.shape[1] == 0:
+        raise ValueError("dataset.frame_indices must return a non-empty 1-D row array per window.")
+    if mapping.min() < 0:
+        raise ValueError("dataset.frame_indices returned negative frame rows.")
+    return mapping
+
+
+class _FrameRowsDataset(Dataset):
+    """Expose selected absolute frame rows through `dataset.read_frames` for DataLoader batching."""
+
+    def __init__(self, dataset: Dataset, rows: np.ndarray):
+        self.dataset = dataset
+        self.rows = rows
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+    def __getitem__(self, index: int) -> torch.Tensor:
+        return self.dataset.read_frames([int(self.rows[index])])[0]  # type: ignore[attr-defined]
 
 
 def _write_metadata(cache_dir: Path, metadata: Mapping[str, Any]) -> None:
@@ -117,17 +155,18 @@ def build_frozen_feature_cache(
     device: torch.device | str = "cpu",
     log_every: int = 0,
 ) -> Path:
-    """Encode and store the training windows' fixed Frozen Eyes readouts.
+    """Encode and store the training data's fixed Frozen Eyes readouts.
 
     Args:
         model: A `JEPAWorldModel` with `frozen_eyes=True`, on `device`.
         dataset: The training dataset whose item order defines the cache rows.
-        cache_dir: Directory for `features.npy` and `metadata.json`.
+        cache_dir: Directory for `features.npy`, `metadata.json`, and (for frame datasets)
+            `window_frames.npy`.
         key: JSON-serializable fingerprint of the dataset, split, encoder, and readout.
-        batch_size: Windows encoded per forward pass.
+        batch_size: Frames or windows encoded per forward pass.
         num_workers: DataLoader workers while encoding.
         device: Device for the encoder forward passes.
-        log_every: Print progress every N cached windows (0 disables).
+        log_every: Print progress every N cached rows (0 disables).
 
     Returns:
         Path to `features.npy`.
@@ -152,49 +191,97 @@ def build_frozen_feature_cache(
 
     cache_dir.mkdir(parents=True, exist_ok=True)
     temp_path = cache_dir / (FEATURES_FILENAME + ".tmp")
+    mapping_temp = cache_dir / (WINDOW_FRAMES_FILENAME + ".tmp")
     device = torch.device(device)
-    loader = DataLoader(
-        dataset, batch_size=batch_size, shuffle=False, num_workers=num_workers,
-        pin_memory=(device.type == "cuda"),
-    )  # fmt: skip
     was_training = model.training
     model.eval()
+    frame_map = _window_frame_indices(dataset)
     try:
-        batches = iter(loader)
-        first = _normalize(next(batches)["pixels"], model, device)
-        with torch.no_grad():
-            features = model.frozen_encoder_readout(first)
-        count, steps, dim = len(dataset), features.size(1), features.size(-1)
-        cache = np.lib.format.open_memmap(temp_path, mode="w+", dtype="float32", shape=(count, steps, dim))
-        offset = 0
-        while True:
-            end = offset + features.size(0)
-            cache[offset:end] = features.detach().cpu().float().numpy()
-            offset = end
-            if log_every and offset % log_every == 0:
-                print(f"[CleanJepa] cached frozen features {offset}/{count}")
-            try:
-                batch = _normalize(next(batches)["pixels"], model, device)
-            except StopIteration:
-                break
+        if frame_map is not None:
+            unique_frames, inverse = np.unique(frame_map, return_inverse=True)
+            window_frames = inverse.reshape(frame_map.shape).astype(np.int64)
+            loader = DataLoader(
+                _FrameRowsDataset(dataset, unique_frames), batch_size=batch_size, shuffle=False,
+                num_workers=num_workers, pin_memory=(device.type == "cuda"),
+            )  # fmt: skip
+            batches = iter(loader)
+            first = _normalize(next(batches), model, device)
             with torch.no_grad():
-                features = model.frozen_encoder_readout(batch)
-        if offset != count:
-            raise RuntimeError(f"cached {offset} windows but the dataset has {count}.")
-        cache.flush()
-        del cache  # flush and close the memmap before the atomic rename
-        os.replace(temp_path, _features_path(cache_dir))
-        _write_metadata(
-            cache_dir,
-            {
+                features = model.frozen_encoder_readout(first.unsqueeze(1)).squeeze(1)
+            count, dim = len(unique_frames), features.size(-1)
+            cache = np.lib.format.open_memmap(temp_path, mode="w+", dtype="float32", shape=(count, dim))
+            offset = 0
+            while True:
+                end = offset + features.size(0)
+                cache[offset:end] = features.detach().cpu().float().numpy()
+                offset = end
+                if log_every and offset % log_every == 0:
+                    print(f"[CleanJepa] cached frozen frame features {offset}/{count}")
+                try:
+                    batch = _normalize(next(batches), model, device)
+                except StopIteration:
+                    break
+                with torch.no_grad():
+                    features = model.frozen_encoder_readout(batch.unsqueeze(1)).squeeze(1)
+            if offset != count:
+                raise RuntimeError(f"cached {offset} frames but the dataset has {count}.")
+            cache.flush()
+            del cache  # flush and close the memmap before the atomic rename
+            os.replace(temp_path, _features_path(cache_dir))
+            with open(mapping_temp, "wb") as handle:
+                np.save(handle, window_frames)
+            os.replace(mapping_temp, _window_frames_path(cache_dir))
+            metadata = {
                 "format": CACHE_FORMAT,
                 "key": dict(key),
+                "layout": FRAME_LAYOUT,
+                "shape": [count, dim],
+                "dtype": "float32",
+                "window_count": len(dataset),
+                "steps": int(window_frames.shape[1]),
+            }
+        else:
+            loader = DataLoader(
+                dataset, batch_size=batch_size, shuffle=False, num_workers=num_workers,
+                pin_memory=(device.type == "cuda"),
+            )  # fmt: skip
+            batches = iter(loader)
+            first = _normalize(next(batches)["pixels"], model, device)
+            with torch.no_grad():
+                features = model.frozen_encoder_readout(first)
+            count, steps, dim = len(dataset), features.size(1), features.size(-1)
+            cache = np.lib.format.open_memmap(
+                temp_path, mode="w+", dtype="float32", shape=(count, steps, dim)
+            )
+            offset = 0
+            while True:
+                end = offset + features.size(0)
+                cache[offset:end] = features.detach().cpu().float().numpy()
+                offset = end
+                if log_every and offset % log_every == 0:
+                    print(f"[CleanJepa] cached frozen features {offset}/{count}")
+                try:
+                    batch = _normalize(next(batches)["pixels"], model, device)
+                except StopIteration:
+                    break
+                with torch.no_grad():
+                    features = model.frozen_encoder_readout(batch)
+            if offset != count:
+                raise RuntimeError(f"cached {offset} windows but the dataset has {count}.")
+            cache.flush()
+            del cache  # flush and close the memmap before the atomic rename
+            os.replace(temp_path, _features_path(cache_dir))
+            metadata = {
+                "format": CACHE_FORMAT,
+                "key": dict(key),
+                "layout": WINDOW_LAYOUT,
                 "shape": [count, steps, dim],
                 "dtype": "float32",
-            },
-        )
+            }
+        _write_metadata(cache_dir, metadata)
     except BaseException:
         temp_path.unlink(missing_ok=True)
+        mapping_temp.unlink(missing_ok=True)
         raise
     finally:
         model.train(was_training)
@@ -220,15 +307,40 @@ class FrozenFeatureDataset(Dataset):
                 f"frozen-feature cache {cache_dir} belongs to a different dataset, split, encoder, "
                 "or readout; use a new --frozen-cache-dir or delete it."
             )
+        layout = metadata.get("layout", WINDOW_LAYOUT)
         shape = tuple(metadata["shape"])
-        self.features = np.load(_features_path(cache_dir), mmap_mode="r")
-        if tuple(self.features.shape) != shape or shape[0] != len(dataset):
+        self.features = np.load(_features_path(cache_dir), mmap_mode="r", allow_pickle=False)
+        if tuple(self.features.shape) != shape:
             raise ValueError(f"frozen-feature cache {cache_dir} has shape {self.features.shape}, not {shape}.")
+        if layout == WINDOW_LAYOUT:
+            if len(shape) != 3 or shape[0] != len(dataset):
+                raise ValueError(f"frozen-feature cache {cache_dir} shape {shape} does not match {len(dataset)} windows.")
+            self.window_frames: np.ndarray | None = None
+        elif layout == FRAME_LAYOUT:
+            if len(shape) != 2:
+                raise ValueError(f"frozen-feature frame cache {cache_dir} must have shape (num_frames, m).")
+            window_frames = np.load(_window_frames_path(cache_dir), mmap_mode="r", allow_pickle=False)
+            if window_frames.ndim != 2 or window_frames.shape[0] != len(dataset):
+                raise ValueError(
+                    f"frozen-feature cache {cache_dir} window mapping {window_frames.shape} "
+                    f"does not match {len(dataset)} windows."
+                )
+            if window_frames.shape[1] != metadata.get("steps"):
+                raise ValueError(f"frozen-feature cache {cache_dir} window mapping has the wrong step count.")
+            if window_frames.size and (window_frames.min() < 0 or window_frames.max() >= shape[0]):
+                raise ValueError(f"frozen-feature cache {cache_dir} window mapping references missing frames.")
+            self.window_frames = window_frames
+        else:
+            raise ValueError(f"frozen-feature cache {cache_dir} has unknown layout {layout!r}.")
 
     def __len__(self) -> int:
         return len(self.dataset)
 
     def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
         item = dict(self.dataset[index])
-        item["features"] = torch.from_numpy(np.array(self.features[index], dtype="float32"))
+        if self.window_frames is None:
+            readout = self.features[index]
+        else:
+            readout = self.features[np.asarray(self.window_frames[index], dtype=np.int64)]
+        item["features"] = torch.from_numpy(np.array(readout, dtype="float32"))
         return item
