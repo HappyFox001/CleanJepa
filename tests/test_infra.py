@@ -234,7 +234,7 @@ def test_public_api_exports_resolve():
     assert all(hasattr(cleanjepa, name) for name in cleanjepa.__all__)
     expected = {
         "latent_diagnostics", "effective_rank", "rollout_mse",
-        "make_result", "write_result", "load_results", "summarize",
+        "make_result", "write_result", "load_results", "summarize", "wilson", "paired_p",
         "build_world_model", "load_world_model", "save_world_model", "load_world_model_for_eval",
         "FrozenFeatureDataset", "build_frozen_feature_cache", "frozen_cache_key",
         "HDF5TrajectoryDataset", "HFImageDataset", "ImageFolderDataset", "SyntheticImageDataset",

@@ -23,6 +23,7 @@ from cleanjepa.checkpoint import (
 from cleanjepa.data import split_episodes
 from cleanjepa.hub import load_world_model_for_eval
 from cleanjepa.planners import MPCPolicy
+from cleanjepa.results import wilson
 from cleanjepa.training import export_pretrained_bundle
 from cleanjepa.worlds import Grid9PlanningWorld
 from cleanjepa.worlds.swm import STATE_CALLABLES, HDF5EvalDataset, SwmPolicyAdapter, select_starts
@@ -806,6 +807,13 @@ def test_eval_plan_grid9_reports_the_lookup_baseline(tmp_path):
     assert set(result["metrics"]) == {"random/success_rate", "lookup/success_rate"}
     assert result["metrics"]["lookup/success_rate"] == 1.0
     assert result["config"]["lookup_data"]["path"] == str(data) and result["config"]["lookup_data"]["fingerprint"]
+    # Without a model there is nothing to pair: the outcomes of both baselines and their intervals.
+    chance = result["random/episode_successes"]
+    assert result["lookup/episode_successes"] == [True] * 4 and "episode_successes" not in result
+    assert len(chance) == 4 and result["metrics"]["random/success_rate"] == sum(chance) / 4
+    assert result["uncertainty"]["ci95"]["lookup/success_rate"] == pytest.approx([0.5101, 1.0], abs=1e-4)
+    assert result["uncertainty"]["ci95"]["random/success_rate"] == list(wilson(sum(chance), 4))
+    assert result["uncertainty"]["paired_p"] == {}
 
     eval_plan.main(["--env", "grid9-l0", "--num-eval", "4", "--budget", "12", "--out", str(out)])
     result = json.loads(out.read_text())
@@ -950,6 +958,58 @@ def test_eval_plan_held_out_lookup_copies_only_trained_episodes(monkeypatch, tmp
     assert solved == 1.0 and episodes & set(held) and episodes - set(held)
     solved, episodes = run("--held-out")
     assert solved == 0.0 and episodes <= set(held)  # Every episode it may copy walks up.
+
+
+def _scripted_swm(outcomes):
+    """A stand-in for stable_worldmodel where the k-th policy evaluated solves the tasks `outcomes[k]` (B,) bool."""
+    import numpy as np
+
+    script = iter(outcomes)
+
+    class World:
+        def __init__(self, env_name, num_envs, image_shape, max_episode_steps):
+            self.envs = _fake_env(num_envs, 2)
+
+        def set_policy(self, policy):
+            policy.set_env(self.envs)
+
+        def evaluate(self, **kwargs):
+            return {"episode_successes": np.array(next(script)), "seeds": None}
+
+    return types.SimpleNamespace(World=World)
+
+
+def test_eval_plan_reports_the_uncertainty_its_tasks_leave(monkeypatch, tmp_path, capsys):
+    """Of 8 tasks, random actions solve one, the lookup four, and the model seven, so every answer is known."""
+    pytest.importorskip("h5py")
+    pytest.importorskip("hdf5plugin")
+    pytest.importorskip("numpy")
+    train_wm = _load_recipe("train_wm")
+    monkeypatch.setattr(train_wm, "HDF5TrajectoryDataset", _NormalizedDataset)
+    _train(monkeypatch, train_wm, "--data", _placeholder_data(tmp_path), "--epochs", "1", "--save-dir", str(tmp_path))
+    data = _write_walks(tmp_path / "walks.h5", {e: (0, 1) for e in range(8)})
+    chance, copied, planned = ([task in solved for task in range(8)] for solved in ((6,), range(4), range(7)))
+    monkeypatch.setitem(sys.modules, "stable_worldmodel", _scripted_swm([chance, copied, planned]))
+    eval_plan, out = _load_recipe("eval_plan"), tmp_path / "plan.json"
+    capsys.readouterr()
+    eval_plan.main([
+        "--env", "pusht", "--ckpt", str(tmp_path / "epoch_01.pt"), "--data", data, "--num-eval", "8",
+        "--goal-offset", "5", "--lookup", "--lookup-pool", "4", "--img-size", "8", "--out", str(out),
+    ])  # fmt: skip
+    result = json.loads(out.read_text())
+    assert result["random/episode_successes"] == chance and result["lookup/episode_successes"] == copied
+    assert result["episode_successes"] == planned
+    assert [result["metrics"][name] for name in ("random/success_rate", "lookup/success_rate", "success_rate")] == [0.125, 0.5, 0.875]
+    ci95 = result["uncertainty"]["ci95"]
+    assert ci95["random/success_rate"] == pytest.approx([0.0224, 0.4709], abs=1e-4)  # 1 of 8.
+    assert ci95["lookup/success_rate"] == pytest.approx([0.2152, 0.7848], abs=1e-4)  # 4 of 8.
+    assert ci95["success_rate"] == pytest.approx([0.5291, 0.9776], abs=1e-4)  # 7 of 8, the mirror image of 1 of 8.
+    # Only the model solves tasks 0 to 5 against random actions (6 to 0), and tasks 4 to 6 against the lookup (3 to 0).
+    assert result["uncertainty"]["paired_p"] == {"random/success_rate": 2 / 2**6, "lookup/success_rate": 2 / 2**3}
+    printed = capsys.readouterr().out.splitlines()
+    assert f"{'random/success_rate':28s} 0.1250 (0.02 to 0.47)" in printed
+    assert f"{'success_rate':28s} 0.8750 (0.53 to 0.98)" in printed
+    assert f"{'p vs random/success_rate':28s} 0.031" in printed and f"{'p vs lookup/success_rate':28s} 0.25" in printed
 
 
 def test_grid9_push_tasks_move_the_block():

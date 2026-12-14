@@ -137,6 +137,28 @@ def test_summarize_results_planning_table(tmp_path, monkeypatch, capsys):
     )
 
 
+def test_wilson_and_paired_p_known_answers():
+    from cleanjepa.results import paired_p, wilson
+
+    # With z = 1.96: no task of 50 solved gives (0, z^2 / (50 + z^2)), all 50 its mirror image, and
+    # 25 give 0.5 -+ z / (2 sqrt(50 + z^2)). 44 of 50 is the example of the docstring.
+    assert wilson(0, 50) == pytest.approx((0.0, 0.0713), abs=1e-4)
+    assert wilson(25, 50) == pytest.approx((0.3664, 0.6336), abs=1e-4)
+    assert wilson(50, 50) == pytest.approx((0.9287, 1.0), abs=1e-4)
+    assert wilson(44, 50) == pytest.approx((0.7620, 0.9438), abs=1e-4)
+    assert wilson(0, 50)[0] == 0.0 and wilson(50, 50)[1] == 1.0 and wilson(0, 0) == (0.0, 1.0)
+    with pytest.raises(ValueError, match="3 successes in 2 tasks"):
+        wilson(3, 2)
+
+    # McNemar's exact test counts only the tasks that one policy solves and the other does not.
+    a, b = [True] * 7 + [False], [False] * 6 + [True, False]
+    assert paired_p(a, b) == paired_p(b, a) == 2 / 2**6  # 6 tasks to 0.
+    assert paired_p([True, True, True, False, True], [False, False, False, True, True]) == 2 * (1 + 4) / 2**4  # 3 to 1.
+    assert paired_p([True, False], [False, True]) == 1.0 and paired_p(a, a) == 1.0  # 1 to 1, and no such task.
+    with pytest.raises(ValueError):
+        paired_p([True], [True, False])
+
+
 # DSReg (cleanjepa.disentangle). The linear worlds below observe x = A z through h = Q z with a
 # random orthogonal Q, so the local Jacobians are A Q^T everywhere and the fitted R makes
 # dx/d(R h) = A (R Q)^T sparsest; R Q is what DSReg recovers the latents through.

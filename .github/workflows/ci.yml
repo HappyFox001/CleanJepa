@@ -5,13 +5,14 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
   workflow_call:
 
 permissions:
   contents: read
 
 jobs:
-  test:
+  test-linux:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -42,6 +43,9 @@ jobs:
       - name: Run unit tests
         run: pytest -v
 
+      - name: Run MPS-marked tests and CPU fallbacks
+        run: pytest -v tests/test_systems.py -k mps
+
       - name: Smoke test training and evaluation recipes
         run: |
           # The toy dataset from the Hub (downloaded once by the first command, then read from the cache)
@@ -60,8 +64,7 @@ jobs:
           python recipes/eval_probe.py --synthetic --synthetic-train-samples 32 --synthetic-val-samples 16 --img-size 16 --patch-size 8 --embed-dim 24 --depth 1 --heads 3 --probe-epochs 3 --attentive-epochs 3 --device cpu --out "$SMOKE_DIR/probe.json"
           python recipes/eval_retrieval.py --synthetic --synthetic-samples 24 --img-size 16 --patch-size 8 --embed-dim 24 --depth 1 --heads 3 --vocab-size 256 --device cpu --out "$SMOKE_DIR/retrieval.json"
 
-  # The oldest versions pyproject.toml promises (python >= 3.10, torch >= 2.1). A separate job keeps
-  # the required "test" check name unchanged.
+  # The oldest versions pyproject.toml promises (python >= 3.10, torch >= 2.1).
   test-min-versions:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -81,3 +84,120 @@ jobs:
 
       - name: Run unit tests
         run: pytest -v
+
+  # Hosted macOS arm64 capacity is constrained; only run the MPS job for changes that can touch
+  # MPS kernels/regularizers or their CI/tests. The required `test` job still gates on it when selected.
+  mps-changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      mps: ${{ steps.filter.outputs.mps }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Detect MPS-related changes
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          mps=false
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            mps=true
+          elif [ "$EVENT_NAME" = "pull_request" ]; then
+            git fetch --no-tags --depth=1 origin "$BASE_REF"
+            if git diff --name-only FETCH_HEAD HEAD | grep -Eq '^(cleanjepa/systems/|cleanjepa/regularizers/(sigreg|rdmreg|visreg)\.py$|tests/(conftest\.py|test_systems\.py|test_regularizers\.py)$|recipes/bench_speed\.py$|\.github/workflows/ci\.yml$)'; then
+              mps=true
+            fi
+          fi
+          echo "mps=$mps" >> "$GITHUB_OUTPUT"
+
+  test-mps:
+    needs: mps-changes
+    if: needs.mps-changes.outputs.mps == 'true'
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install PyTorch (MPS) and CleanJepa
+        run: |
+          python -m pip install --upgrade pip
+          # PyTorch 2.15 rejects the paravirtual GPU on GitHub-hosted macOS runners
+          # (pytorch/pytorch#202529); pin the last release that supports it.
+          pip install "torch==2.14.1"
+          pip install -e ".[dev,wm]"
+
+      - name: Verify MPS runtime
+        run: |
+          python - <<'PY'
+          import torch
+          if not torch.backends.mps.is_available():
+              raise SystemExit("MPS is not available on this runner")
+          if not hasattr(torch.mps, "compile_shader"):
+              raise SystemExit("torch.mps.compile_shader is missing")
+          lib = torch.mps.compile_shader(
+              "kernel void fill(device float* out [[buffer(0)]], constant float& val [[buffer(1)]],"
+              " uint i [[thread_position_in_grid]]) { out[i] = val; }"
+          )
+          out = torch.zeros(64, device="mps")
+          lib.fill(out, 3.5)
+          torch.mps.synchronize()
+          if float(out[0].item()) != 3.5:
+              raise SystemExit("compiled Metal shader returned the wrong value")
+          x = torch.randn(64, 64, device="mps")
+          if not torch.isfinite(x @ x).all():
+              raise SystemExit("MPS matmul produced non-finite values")
+          print(f"MPS ready with torch {torch.__version__}")
+          PY
+
+      - name: Run MPS tests (zero skips required)
+        run: |
+          pytest -v tests/test_systems.py tests/test_regularizers.py -k mps \
+            --junitxml="$RUNNER_TEMP/mps-junit.xml"
+          python - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+          path = os.path.join(os.environ["RUNNER_TEMP"], "mps-junit.xml")
+          root = ET.parse(path).getroot()
+          suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
+          counts = {
+              key: sum(int(s.attrib.get(key, 0)) for s in suites)
+              for key in ("tests", "skipped", "failures", "errors")
+          }
+          print(f"MPS test counts: {counts}")
+          if counts["tests"] == 0 or any(counts[key] for key in ("skipped", "failures", "errors")):
+              raise SystemExit("MPS gate requires executed tests with zero skips/failures/errors")
+          PY
+
+  # Keep the required "test" check name, gated on Linux and, when selected, macOS/MPS results.
+  test:
+    if: always()
+    needs: [test-linux, mps-changes, test-mps]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require Linux and selected MPS test jobs
+        env:
+          LINUX_RESULT: ${{ needs.test-linux.result }}
+          CHANGES_RESULT: ${{ needs.mps-changes.result }}
+          MPS_CHANGED: ${{ needs.mps-changes.outputs.mps }}
+          MPS_RESULT: ${{ needs.test-mps.result }}
+        run: |
+          if [ "$LINUX_RESULT" != "success" ] || [ "$CHANGES_RESULT" != "success" ]; then
+            echo "Required jobs did not pass: linux=$LINUX_RESULT changes=$CHANGES_RESULT" >&2
+            exit 1
+          fi
+          if [ "$MPS_CHANGED" = "true" ]; then
+            if [ "$MPS_RESULT" != "success" ]; then
+              echo "MPS tests required for these changes did not pass: $MPS_RESULT" >&2
+              exit 1
+            fi
+          elif [ "$MPS_RESULT" != "skipped" ]; then
+            echo "Unexpected MPS job result without MPS changes: $MPS_RESULT" >&2
+            exit 1
+          fi

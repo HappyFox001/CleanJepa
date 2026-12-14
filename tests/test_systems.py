@@ -868,3 +868,15 @@ def test_mps_visreg_metal_forward_and_backward_equivalence(batch_size: int, grou
     assert torch.allclose(loss_mps, loss_ref, atol=1e-4, rtol=1e-4)
     assert norm_ref.grad is not None and norm_mps.grad is not None
     assert torch.allclose(norm_mps.grad, norm_ref.grad, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.skipif(
+    not (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()),
+    reason="MPS smoke test requires Apple Silicon MPS",
+)
+def test_mps_matmul_matches_cpu():
+    torch.manual_seed(0)
+    x = torch.randn(64, 64, device="mps")
+    torch.mps.synchronize()
+    expected = x.cpu() @ x.cpu()
+    assert torch.allclose((x @ x).cpu(), expected, atol=1e-4, rtol=1e-4)

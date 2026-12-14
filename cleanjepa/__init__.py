@@ -229,7 +229,7 @@ from cleanjepa.regularizers import (
 )
 
 # Result files
-from cleanjepa.results import load_results, make_result, summarize, write_result
+from cleanjepa.results import load_results, make_result, paired_p, summarize, wilson, write_result
 
 # Retrieval & zero-shot evaluation
 from cleanjepa.retrieval import (
@@ -449,7 +449,9 @@ __all__ = [
     # Result files
     "load_results",
     "make_result",
+    "paired_p",
     "summarize",
+    "wilson",
     "write_result",
     # Retrieval & zero-shot evaluation
     "extract_multimodal_features",
