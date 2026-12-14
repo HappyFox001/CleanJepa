@@ -8,6 +8,12 @@ from cleanjepa.systems.kernels import (
     fused_apply_rope_qk,
     fused_sigreg_epps_pulley,
 )
+from cleanjepa.systems.mps_kernels import (
+    HAS_MPS_SHADERS,
+    mps_rdmreg_loss,
+    mps_sigreg_epps_pulley,
+    mps_visreg_shape_loss,
+)
 from cleanjepa.systems.rdmreg_kernel import fused_rdmreg_loss
 from cleanjepa.systems.scaling import (
     FP8_RECIPES,
@@ -22,6 +28,7 @@ from cleanjepa.systems.scaling import (
 
 __all__ = [
     "FP8_RECIPES",
+    "HAS_MPS_SHADERS",
     "HAS_TRITON",
     "apply_activation_checkpointing",
     "apply_fp8",
@@ -32,6 +39,9 @@ __all__ = [
     "fused_apply_rope_qk",
     "fused_rdmreg_loss",
     "fused_sigreg_epps_pulley",
+    "mps_rdmreg_loss",
+    "mps_sigreg_epps_pulley",
+    "mps_visreg_shape_loss",
     "remove_activation_checkpointing",
     "strip_fp8_tensor",
 ]

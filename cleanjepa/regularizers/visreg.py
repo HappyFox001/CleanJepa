@@ -110,9 +110,18 @@ class VISReg(nn.Module):
         normalized = centered / std.detach()  # (2)
         proj = torch.randn(D, self.num_proj, device=z.device)
         proj = proj / proj.norm(p=2, dim=0, keepdim=True).clamp_min(1e-12)
-        projected = (normalized @ proj).sort(dim=1).values  # (G, B, K), sorted along B
-        target = self._get_quantiles(B, z.device).view(1, B, 1)
-        shape_loss = (projected - target).square().mean()  # (5)
+        target_q = self._get_quantiles(B, z.device)
+        if z.device.type == "mps":
+            from cleanjepa.systems.mps_kernels import HAS_MPS_SHADERS, mps_visreg_shape_loss
+
+            if HAS_MPS_SHADERS:
+                shape_loss = mps_visreg_shape_loss(normalized, proj, target_q)
+            else:
+                projected = (normalized @ proj).sort(dim=1).values
+                shape_loss = (projected - target_q.view(1, B, 1)).square().mean()
+        else:
+            projected = (normalized @ proj).sort(dim=1).values  # (G, B, K), sorted along B
+            shape_loss = (projected - target_q.view(1, B, 1)).square().mean()  # (5)
 
         loss = self.scale_weight * scale_loss + self.shape_weight * shape_loss + self.center_weight * center_loss
         stats = {

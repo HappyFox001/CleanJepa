@@ -86,6 +86,12 @@ class RDMReg(nn.Module):
         """z: (G, B, D) -> scalar. Each of the G groups is matched on its own across the batch B."""
         proj = torch.randn(z.size(-1), self.num_proj, device=z.device)
         proj = proj / proj.norm(p=2, dim=0, keepdim=True).clamp_min(1e-12)
+        if z.device.type == "mps":
+            from cleanjepa.systems.mps_kernels import HAS_MPS_SHADERS, mps_rdmreg_loss
+
+            if HAS_MPS_SHADERS:
+                target = self.sample_target(tuple(z.shape), z.device)
+                return mps_rdmreg_loss(z, target, proj, proj_chunk_size=self.proj_chunk_size)
         if self._fused_rdmreg_loss is not None:
             target = self.sample_target(tuple(z.shape), z.device)
             return self._fused_rdmreg_loss(

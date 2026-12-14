@@ -111,6 +111,17 @@ class SIGReg(nn.Module):
         proj_dirs = proj_dirs / proj_dirs.norm(p=2, dim=0, keepdim=True).clamp_min(1e-12)
 
         proj = x @ proj_dirs  # (G, B, num_proj)
+        if proj.device.type == "mps":
+            from cleanjepa.systems.mps_kernels import HAS_MPS_SHADERS, mps_sigreg_epps_pulley
+
+            if HAS_MPS_SHADERS:
+                return mps_sigreg_epps_pulley(
+                    proj,
+                    self.t,
+                    self.weights,
+                    self.phi,
+                    uniform_step=self._uniform_step,
+                )
         if self._fused_epps_pulley is not None:
             return self._fused_epps_pulley(
                 proj,
