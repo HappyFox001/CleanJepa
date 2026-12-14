@@ -72,6 +72,7 @@ class VISReg(nn.Module):
         self.shape_weight = shape_weight
         self.center_weight = center_weight
         self.eps = eps
+        self._quantile_cache: dict[tuple[int, torch.device], torch.Tensor] = {}
 
     @staticmethod
     def gaussian_quantiles(n: int, device: torch.device | None = None) -> torch.Tensor:
@@ -79,6 +80,14 @@ class VISReg(nn.Module):
         # Compute in FP64 on CPU before moving to `device`, because MPS does not support float64.
         levels = torch.arange(1, n + 1, dtype=torch.float64) / (n + 1)
         return torch.special.ndtri(levels).to(device=device, dtype=torch.float32)
+
+    def _get_quantiles(self, n: int, device: torch.device) -> torch.Tensor:
+        key = (n, device)
+        quantiles = self._quantile_cache.get(key)
+        if quantiles is None:
+            quantiles = self.gaussian_quantiles(n, device)
+            self._quantile_cache[key] = quantiles
+        return quantiles
 
     def forward(self, emb: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Accepts (B, D), (B, T, D), or (B, T, N, D). Computes FP32 stats across B, even under AMP."""
@@ -102,7 +111,7 @@ class VISReg(nn.Module):
         proj = torch.randn(D, self.num_proj, device=z.device)
         proj = proj / proj.norm(p=2, dim=0, keepdim=True).clamp_min(1e-12)
         projected = (normalized @ proj).sort(dim=1).values  # (G, B, K), sorted along B
-        target = self.gaussian_quantiles(B, z.device).view(1, B, 1)
+        target = self._get_quantiles(B, z.device).view(1, B, 1)
         shape_loss = (projected - target).square().mean()  # (5)
 
         loss = self.scale_weight * scale_loss + self.shape_weight * shape_loss + self.center_weight * center_loss

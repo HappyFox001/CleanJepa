@@ -66,9 +66,19 @@ class RDMReg(nn.Module):
     @torch.no_grad()
     def sample_target(self, shape: tuple[int, ...], device: torch.device) -> torch.Tensor:
         """Draw FP32 samples of the given shape from ReLU(mu + GN_p(0, sigma))."""
-        # If G ~ Gamma(1/p, 1), then sigma * (p * G)^(1/p) with a random sign follows GN_p(0, sigma).
-        concentration = torch.full(shape, 1.0 / self.p, device=device)
-        gamma = torch.distributions.Gamma(concentration, torch.ones_like(concentration)).sample()
+        if self.p == 2.0:
+            return torch.relu(self.mu + self.sigma * torch.randn(shape, device=device))
+        if self.p == 1.0:
+            gamma = torch.empty(shape, device=device).exponential_(1.0)
+        else:
+            # MPS lacks aten::_standard_gamma; draw on CPU and transfer to avoid runtime failure.
+            sample_device = torch.device("cpu") if device.type == "mps" else device
+            concentration = torch.full(shape, 1.0 / self.p, device=sample_device)
+            gamma = torch.distributions.Gamma(
+                concentration, torch.ones_like(concentration)
+            ).sample()
+            if sample_device != device:
+                gamma = gamma.to(device)
         sign = torch.randint(0, 2, shape, device=device) * 2 - 1
         return torch.relu(self.mu + sign * self.sigma * (self.p * gamma).pow(1.0 / self.p))
 
