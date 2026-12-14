@@ -1,8 +1,10 @@
 """Run the whole suite on the CPU, also on a machine with a GPU.
 
 The recipes pick CUDA (or MPS) when it is available, where TF32, autotuned kernels and
-nondeterministic reductions break the suite's bitwise resume checks and known answers. CI is
-CPU-only, so the suite is pinned to the CPU everywhere; GPU paths are checked by manual smoke runs.
+nondeterministic reductions break the suite's bitwise resume checks and known answers. The full
+suite is pinned to the CPU everywhere; the macOS MPS CI job selects `-k mps` tests and checks
+their collection-time `skipif` conditions before this fixture runs. Other GPU paths are checked by
+manual smoke runs.
 """
 
 from __future__ import annotations

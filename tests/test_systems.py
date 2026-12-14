@@ -716,3 +716,15 @@ def test_apply_fp8_missing_torchao_and_mock_conversion_with_clean_export(monkeyp
     reloaded = from_pretrained(tmp_path / "fp8_bundle")
     assert all(type(v) is torch.Tensor for v in reloaded.state_dict().values())
     assert all(torch.equal(plain_sd[k], reloaded.state_dict()[k]) for k in plain_sd)
+
+
+@pytest.mark.skipif(
+    not (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()),
+    reason="MPS smoke test requires Apple Silicon MPS",
+)
+def test_mps_matmul_matches_cpu():
+    torch.manual_seed(0)
+    x = torch.randn(64, 64, device="mps")
+    torch.mps.synchronize()
+    expected = x.cpu() @ x.cpu()
+    assert torch.allclose((x @ x).cpu(), expected, atol=1e-4, rtol=1e-4)
