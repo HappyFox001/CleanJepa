@@ -207,6 +207,14 @@ def test_presets_load_and_resolve_and_validate() -> None:
     assert rdm_cfg.objective.p == pytest.approx(1.0)
     assert rdm_cfg.objective.extra["use_projector"] is True
 
+    svreg_cfg = mod.resolve_config(
+        load_config(TrainConfig, REPO_ROOT / "configs" / "svreg_vit_s.yaml")
+    )
+    assert svreg_cfg.masking.name == "multiview"
+    assert svreg_cfg.objective.name == "svreg"
+    assert svreg_cfg.objective.weight == pytest.approx(1.0)
+    assert svreg_cfg.objective.extra["use_projector"] is True
+
     # Invalid combinations are rejected loudly.
     bad_ema = TrainConfig()
     bad_ema.masking.name = "multiview"
@@ -356,6 +364,7 @@ def test_pretrain_image_imagefolder_temp_tensors(tmp_path: Path) -> None:
         ("lejepa_vit_s.yaml", "sigreg", {}),
         ("rdmreg_vit_s.yaml", "rdmreg", {}),
         ("visreg_vit_s.yaml", "visreg", {}),
+        ("svreg_vit_s.yaml", "svreg", {}),
         ("lejepa_vit_s.yaml", "vicreg", {"objective.name": "vicreg", "objective.weight": "0.04"}),
     ],
 )

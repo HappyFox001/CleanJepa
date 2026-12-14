@@ -137,6 +137,11 @@ terms to the compact CLS states per frame, at weight 0.5 by default. The image p
 `pred + weight * reg`. There is no official VISReg world-model recipe; this is a CleanJepa
 extension of the image objective.
 
+SVReg (`--reg svreg`, arXiv:2611.35007) applies its squared hinge floor on the standard deviation
+along random unit directions to the compact states at weight 0.5 by default. The image preset
+`configs/svreg_vit_s.yaml` uses the paper's per-task lambda range starting value of 1.0. There is
+no official SVReg world-model recipe; this is a CleanJepa extension.
+
 The `toy` preset is CleanJepa-only; it has no official counterpart.
 
 SADL (`--sadl-weight`, arXiv:2611.21596) adds `sadl_weight * bridge` to the LeWM loss, where the
@@ -221,6 +226,7 @@ from cleanjepa import (
     JEPAWorldModel,
     RDMReg,
     SIGReg,
+    SVReg,
     VICReg,
     VISReg,
     all_gather_with_grad,
@@ -652,6 +658,8 @@ def main() -> None:
         reg_fn = VICReg(std_correction=args.vicreg_std_correction).to(device)
     elif args.reg == "visreg":
         reg_fn = VISReg().to(device)
+    elif args.reg == "svreg":
+        reg_fn = SVReg().to(device)
     else:
         reg_fn = None
         if main_rank and not (args.encoder == "dinov2" and args.no_projector):

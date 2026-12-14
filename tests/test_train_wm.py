@@ -1141,6 +1141,26 @@ def test_train_wm_visreg_preset_and_resume(monkeypatch, tmp_path):
     assert all(torch.equal(full_model[key], resumed_model[key]) for key in full_model)
 
 
+def test_train_wm_svreg_preset_and_resume(monkeypatch, tmp_path):
+    train_wm = _load_recipe("train_wm")
+    monkeypatch.setattr(train_wm, "HDF5TrajectoryDataset", _NormalizedDataset)
+    common = [*_toy_args(tmp_path), "--preset", "toy,svreg", "--batch-size", "8",
+              "--epochs", "2", "--val-fraction", "0.1"]  # fmt: skip
+    full = tmp_path / "full"
+    _train(monkeypatch, train_wm, *common, "--save-dir", str(full))
+    ckpt = torch.load(full / "epoch_02.pt", map_location="cpu")
+    assert ckpt["args"]["reg"] == "svreg"
+    rows = [json.loads(line) for line in (full / "metrics.jsonl").read_text().splitlines()]
+    assert any("svreg_floor" in row and "svreg_proj_std" in row for row in rows)
+
+    resumed = tmp_path / "resumed"
+    _train(monkeypatch, train_wm, *common, "--resume", str(full / "epoch_01.pt"),
+           "--save-dir", str(resumed))  # fmt: skip
+    full_model = ckpt["model"]
+    resumed_model = torch.load(resumed / "epoch_02.pt", map_location="cpu")["model"]
+    assert all(torch.equal(full_model[key], resumed_model[key]) for key in full_model)
+
+
 def test_v2_bundle_strips_compile_prefixes(monkeypatch, tmp_path):
     train_wm = _load_recipe("train_wm")
     monkeypatch.setattr(train_wm, "HDF5TrajectoryDataset", _NormalizedDataset)
