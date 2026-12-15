@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Microduck Ice Soccer: walking, kicking a soccer ball, and sticking the landing on slippery ice.
 
-Extends `examples/microduck_ice_jepa.py` by combining Pollen Robotics' official walking policy
+Extends `examples/microduck_ice/microduck_ice_jepa.py` by combining Pollen Robotics' official walking policy
 (`velstand.onnx`) and right-foot kicking policy (`ball_kick_right.onnx`) with the same frozen
 CleanJepa proprioceptive sidecar (`JEPAWorldModel(LatentMLPEncoder(...))` + `SIGReg` + `SADL`).
 
@@ -14,10 +14,10 @@ Why kicking on ice is hard:
     is_kicking)` gated by CleanJepa surprise stabilizes both the approach and the one-legged kick
     recoil on ice while remaining silent on grippy flat ground.
 
-Example workflow (reusing `jepa_sidecar.pt` from `examples/microduck_ice_jepa.py train-jepa`):
-  python examples/microduck_ice_soccer.py train-soccer --microduck-rl /path/to/microduck_rl
-  python examples/microduck_ice_soccer.py eval --microduck-rl /path/to/microduck_rl
-  MUJOCO_GL=egl python examples/microduck_ice_soccer.py render --microduck-rl /path/to/microduck_rl
+Example workflow (reusing `jepa_sidecar.pt` from `examples/microduck_ice/microduck_ice_jepa.py train-jepa`):
+  python examples/microduck_ice/microduck_ice_soccer.py train-soccer --microduck-rl /path/to/microduck_rl
+  python examples/microduck_ice/microduck_ice_soccer.py eval --microduck-rl /path/to/microduck_rl
+  MUJOCO_GL=egl python examples/microduck_ice/microduck_ice_soccer.py render --microduck-rl /path/to/microduck_rl
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ import torch.nn.functional as F
 
 from cleanjepa import make_adamw, pick_device
 
-# Allow running directly as `python examples/microduck_ice_soccer.py`.
+# Allow running directly as `python examples/microduck_ice/microduck_ice_soccer.py`.
 _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))

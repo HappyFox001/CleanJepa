@@ -19,14 +19,16 @@ cleanjepa/            # Library: clean PyTorch modeling core + lightweight unive
   masking/            # Multi-block 2D/3D maskers and multi-view generators
   optim/              # Muon/LARS optimizers, WSD/cosine/WD/EMA/loss-weight schedules
   regularizers/       # SIGReg, RDMReg, VICReg, VISReg, SVReg, SADL, DSReg rotation head, EMA target encoder
-  systems/            # Activation checkpointing, FSDP2 wrapper, optional Triton kernels (SIGReg, RDMReg, 3D RoPE)
+  systems/            # Activation checkpointing, FSDP2 wrapper, optional Triton kernels (SIGReg, RDMReg,
+                      # 3D RoPE) and Metal kernels (SIGReg, RDMReg, VISReg)
   planners/           # CEM, MPPI, gradient planner, LeWAM planner, MPC policy, build_planner
   data/               # Image, video, multimodal, and HDF5 datasets; --data resolution (local/Hub)
   worlds/             # Planning worlds behind one interface (toy square, Grid9, swm adapter)
   accel.py            # Fast math, determinism, compile, fused AdamW, GPU pixel normalization
   checkpoint.py       # Legacy v1 world-model checkpoints: build_world_model, load_world_model
   hub/                # cleanjepa/v2 safetensors Hub format (bundle.py) and official Meta loaders (official.py)
-  probes/             # Frozen feature/token/grid extraction, kNN, linear, attentive, and dense probes
+  probes/             # Frozen feature/token/grid extraction, kNN, linear, attentive, and dense probes,
+                      # probe checkpoint loading
   retrieval.py        # Multimodal retrieval (R@k, MedR) and zero-shot classification evaluation
   disentangle.py      # Post-hoc rotations of a frozen representation (DSReg, SplitJEPA), recovery scores
   distributed.py      # DDP setup and the differentiable all-gather
@@ -38,6 +40,7 @@ cleanjepa/            # Library: clean PyTorch modeling core + lightweight unive
 configs/              # Flat YAML presets for Image, Video, Multimodal, and World-Model JEPA recipes
 recipes/              # Explicit training, probing, retrieval, planning, and benchmarking scripts;
                       # recipes import only public library names, never another recipe
+examples/             # One folder per showcase (e.g. microduck_ice/); not part of the library
 tests/                # One test file per area; shared fixtures in tests/helpers.py
 ```
 
@@ -50,7 +53,7 @@ pip install -e ".[dev,wm]"     # dev: pytest, ruff; wm: h5py, hdf5plugin
 Core dependencies (`torch`, `safetensors`, `huggingface_hub`, `pyyaml`, `numpy`) install with
 `pip install -e .`. Optional extras: `vision` (`pillow`, `datasets`, `webdataset`), `video` (`av`),
 `multimodal` (`pillow`, `datasets`, `transformers`), `wm` (`h5py`, `hdf5plugin`), `kernels`
-(`triton`), `logging` (`wandb`), `dev` (`pytest`, `ruff`).
+(`triton`), `fp8` (`torchao`), `logging` (`wandb`), `dev` (`pytest`, `ruff`).
 
 ## Commands
 
@@ -63,13 +66,14 @@ python recipes/train_wm.py --data CleanJepa/toy-square/toy.h5 --preset toy --epo
 ```
 
 CI (`.github/workflows/ci.yml`) runs lint, tests, and recipe smoke runs on Python 3.12 with the
-latest PyTorch (the required `test` job), and the tests on the minimum versions, Python 3.10 with
-PyTorch 2.1 (`test-min-versions`). CI is CPU-only.
+latest PyTorch (`test-linux`), and the tests on the minimum versions, Python 3.10 with PyTorch 2.1
+(`test-min-versions`). A macOS job (`test-mps`) runs the Metal kernel tests when a pull request
+touches them. The required `test` check gates on these jobs. CI has no CUDA GPU.
 
 ## Architecture rules
 
 - **Minimal effective change, zero redundancy & prompt pruning**:
-  - Keep the codebase lean as it approaches `v1.0`. Do not add speculative abstractions, dead
+  - Keep the codebase lean. Do not add speculative abstractions, dead
     fallback stubs, or copy-pasted helpers across recipes (reuse shared plain functions in
     `cleanjepa/training.py`, `cleanjepa/hub/`, and `cleanjepa/models/`).
   - Keep files compact and single-responsibility; split large modules cleanly rather than letting
@@ -121,14 +125,22 @@ PyTorch 2.1 (`test-min-versions`). CI is CPU-only.
   - Record provenance and the dataset fingerprint in checkpoints.
   - Compile after loading a checkpoint.
   - Log validation on held-out data/episodes and latent health metrics.
-- **Minimal legacy compatibility (pre-1.0)**: while evolving toward `v1.0`, prefer one clean,
-  direct code path over carrying heavy backward-compatibility bridges, dual CLI/config translation
-  layers, or growing `LEGACY_ARGS` shims. Break cleanly on a minor version bump rather than
+- **Minimal legacy compatibility**: prefer one clean, direct code path over carrying heavy
+  backward-compatibility bridges, dual CLI/config translation layers, or growing `LEGACY_ARGS` shims. Break cleanly on a minor version bump rather than
   accumulating permanent compatibility bloat; preserve compatibility only where it is cheap or
   explicitly required for `cleanjepa/v2` bundles and official pretrained weights.
 - **Fidelity**: every method states its paper in the module docstring, and every recipe lists its
   remaining differences from the official code in its docstring. Prioritize exact compatibility when
   it enables loading official pretrained checkpoints (e.g. I-JEPA, V-JEPA, V-JEPA 2).
+
+- **Examples (`examples/`)**: each showcase lives in its own folder, `examples/<case>/`, and is a
+  single case study, not part of the library. An example may use external simulators and its own
+  scripts, and is exempt from the recipe contract, but:
+  - the library, recipes, and CI smoke runs never import from `examples/`;
+  - its dependencies are not added to `pyproject.toml`; the example's docstring lists them;
+  - reusable pieces (a model, regularizer, or planner) move into `cleanjepa/` with tests rather
+    than staying in an example;
+  - `tests/test_examples.py` keeps a CPU test of the parts that run without the simulator.
 
 ## Performance implementation rules
 
@@ -209,6 +221,8 @@ PyTorch 2.1 (`test-min-versions`). CI is CPU-only.
   - `test_evaluation.py`, `test_train_wm.py`, `test_eval_wm.py`, `test_eval_latents.py`,
     `test_masked_recipes.py`, `test_train_lewam.py`, `test_training.py`, `test_toy.py`,
     `test_infra.py`
+  - `test_hjepa.py`, `test_playwm.py`, `test_frozen_eyes.py`, `test_rdmreg_fused.py`,
+    `test_eval_health.py`, `test_examples.py`
 - Prefer known-answer tests (closed forms, exact dynamics, hand-computed values) over shape and
   finiteness checks. Bugs here have passed shape-only tests before.
 - Recipe changes need an end-to-end test, and exact resume where the recipe supports resume.
@@ -274,8 +288,8 @@ PyTorch 2.1 (`test-min-versions`). CI is CPU-only.
 - **Releases**: the agent carries out the whole release once the maintainer asks for one. The
   maintainer's request is the go-ahead for every step below, including approving the `pypi`
   environment. A release is finished only when both PyPI and the GitHub Release are published.
-  1. **Version**: follow SemVer. While the version is `0.x`, bump the minor version for new
-     features or breaking changes and the patch version for fixes only.
+  1. **Version**: bump the patch version for fixes only, and the minor version for new features
+     or for a clean break of a legacy code path (see "Minimal legacy compatibility").
   2. **Release PR**: bump `version` in `pyproject.toml` and `__version__` in
      `cleanjepa/__init__.py` in a `chore(repo): release vX.Y.Z` PR. `README.md` becomes the PyPI
      page, so check it first: links and images use absolute GitHub URLs.

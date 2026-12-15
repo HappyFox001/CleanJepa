@@ -26,8 +26,8 @@ in `pyproject.toml`.
    modality-specific packages in `pyproject.toml` optional extras behind lazy imports.
 2. **Minimal effective change, zero redundancy & prompt pruning**: Keep PRs lean and focused.
    Do not add speculative abstractions, dead fallback stubs, or copy-pasted helpers across recipes
-   (reuse shared plain functions in `cleanjepa/training.py` and `cleanjepa/hub/`). While evolving
-   toward `v1.0`, prefer one clean code path over legacy compatibility bridges or dual-CLI shims,
+   (reuse shared plain functions in `cleanjepa/training.py` and `cleanjepa/hub/`). Prefer one
+   clean code path over legacy compatibility bridges or dual-CLI shims,
    keep modules concise (split before files grow past ~800 lines), and prune superseded scripts or
    code paths in the same PR.
 3. **Localized, composable methods only**: New methods should plug directly into CleanJepa's

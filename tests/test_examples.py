@@ -7,7 +7,7 @@ from pathlib import Path
 
 import torch
 
-EXAMPLE_PATH = Path(__file__).resolve().parent.parent / "examples" / "microduck_ice_jepa.py"
+EXAMPLE_PATH = Path(__file__).resolve().parent.parent / "examples" / "microduck_ice" / "microduck_ice_jepa.py"
 
 
 def _load_example_module():

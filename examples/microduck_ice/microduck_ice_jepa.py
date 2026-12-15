@@ -27,10 +27,10 @@ Prerequisites (optional, only needed when running simulation subcommands):
     unless `--velstand-onnx` is passed explicitly.
 
 Example workflow (single CUDA GPU):
-  python examples/microduck_ice_jepa.py train-jepa --microduck-rl /path/to/microduck_rl
-  python examples/microduck_ice_jepa.py train-adapter --microduck-rl /path/to/microduck_rl
-  python examples/microduck_ice_jepa.py eval --microduck-rl /path/to/microduck_rl
-  MUJOCO_GL=egl python examples/microduck_ice_jepa.py render --microduck-rl /path/to/microduck_rl
+  python examples/microduck_ice/microduck_ice_jepa.py train-jepa --microduck-rl /path/to/microduck_rl
+  python examples/microduck_ice/microduck_ice_jepa.py train-adapter --microduck-rl /path/to/microduck_rl
+  python examples/microduck_ice/microduck_ice_jepa.py eval --microduck-rl /path/to/microduck_rl
+  MUJOCO_GL=egl python examples/microduck_ice/microduck_ice_jepa.py render --microduck-rl /path/to/microduck_rl
 """
 
 from __future__ import annotations
