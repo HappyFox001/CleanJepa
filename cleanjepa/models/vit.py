@@ -201,6 +201,25 @@ class TransformerBlock(nn.Module):
         return x
 
 
+def _encode_last_blocks(
+    x: torch.Tensor,
+    blocks: nn.ModuleList,
+    norm: nn.LayerNorm,
+    n_last_blocks: int,
+    rope: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> torch.Tensor:
+    """Normalize each selected block independently, then concatenate in depth order."""
+    if not 1 <= n_last_blocks <= len(blocks):
+        raise ValueError(f"n_last_blocks must be between 1 and {len(blocks)}, got {n_last_blocks}")
+    first = len(blocks) - n_last_blocks
+    outputs = []
+    for i, block in enumerate(blocks):
+        x = block(x) if rope is None else block(x, rope=rope)
+        if i >= first:
+            outputs.append(norm(x))
+    return outputs[0] if n_last_blocks == 1 else torch.cat(outputs, dim=-1)
+
+
 class ViTEncoder(nn.Module):
     """Standard ViT encoder supporting CLS or spatial patch token outputs.
 
@@ -300,6 +319,7 @@ class ViTEncoder(nn.Module):
         mask_indices: torch.Tensor | None = None,
         return_tokens: str = "cls",
         pool: int = 1,
+        n_last_blocks: int = 1,
     ) -> torch.Tensor:
         """Encode images of shape (B, C, H, W).
 
@@ -309,6 +329,7 @@ class ViTEncoder(nn.Module):
             return_tokens: "cls" -> (B, D), "patches" -> (B, N, D), "all" -> (B, num_prefix + N, D).
                 Register tokens are never returned; with `mask_indices`, `N` is `M`.
             pool: Spatial avg-pooling factor applied to patches when return_tokens == "patches".
+            n_last_blocks: Concatenate the last k normalized blocks, widening D to k * D.
         """
         B = pixels.size(0)
         patches = self.patch_embed(pixels).flatten(2).transpose(1, 2)  # (B, N, D)
@@ -327,9 +348,7 @@ class ViTEncoder(nn.Module):
         if self.register_tokens is not None:
             regs = self.register_tokens.expand(B, -1, -1)  # (B, R, D)
             x = torch.cat([x[:, : self.num_prefix], regs, x[:, self.num_prefix :]], dim=1)
-        for blk in self.blocks:
-            x = blk(x)
-        x = self.norm(x)
+        x = _encode_last_blocks(x, self.blocks, self.norm, n_last_blocks)
         if self.register_tokens is not None:
             # Drop registers so every output keeps its register-free layout.
             r_end = self.num_prefix + self.num_register_tokens

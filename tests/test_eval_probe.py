@@ -217,7 +217,21 @@ def test_extract_features_pools_eval_mode_uint8_and_bf16():
         extract_features(no_cls, loader, device="cpu", pool="cls")
 
 
-def test_eval_probe_recipe_synthetic_end_to_end(tmp_path):
+def test_last_layers_flow_through_pooled_token_and_dense_extraction():
+    encoder = ViTEncoder(img_size=16, patch_size=8, embed_dim=24, depth=2, heads=2).eval()
+    images = torch.randn(2, 3, 16, 16)
+    batches = [(images, torch.tensor([0, 1]))]
+    expected = encoder(images, return_tokens="patches", n_last_blocks=2)
+    pooled, _ = extract_features(encoder, batches, last_n_layers=2)
+    tokens, _ = extract_token_features(encoder, batches, last_n_layers=2)
+    grids, _ = extract_patch_grids(encoder, batches, last_n_layers=2)
+    assert torch.equal(pooled, expected.mean(dim=1))
+    assert torch.equal(tokens, expected)
+    assert torch.equal(grids, expected.reshape(2, 2, 2, 48))
+
+
+@pytest.mark.parametrize("layers", [1, 2])
+def test_eval_probe_recipe_synthetic_end_to_end(tmp_path, layers):
     out_file = tmp_path / "probe_result.json"
     repo_root = Path(__file__).resolve().parents[1]
     cmd = [
@@ -237,7 +251,7 @@ def test_eval_probe_recipe_synthetic_end_to_end(tmp_path):
         "--embed-dim",
         "32",
         "--depth",
-        "1",
+        str(layers),
         "--heads",
         "2",
         "--probe-epochs",
@@ -251,6 +265,8 @@ def test_eval_probe_recipe_synthetic_end_to_end(tmp_path):
         "--out",
         str(out_file),
     ]
+    if layers > 1:
+        cmd.extend(["--probe", "all", "--last-n-layers", str(layers)])
     env = {**os.environ, "PYTHONPATH": str(repo_root)}
     proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60)
     assert proc.returncode == 0, proc.stderr
@@ -261,6 +277,7 @@ def test_eval_probe_recipe_synthetic_end_to_end(tmp_path):
     res = loaded[0]
     assert res["schema"] == SCHEMA
     assert res["kind"] == "eval_probe"
+    assert res["config"]["last_n_layers"] == layers
     assert res["data"]["source"] == "synthetic"
     assert res["data"]["num_classes"] == 4
 

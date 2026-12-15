@@ -97,21 +97,27 @@ def _prepare_batch_inputs(
     return inputs.to(device)
 
 
+def _layer_kwargs(last_n_layers: int) -> dict[str, int]:
+    # Preserve the default call for third-party encoders without n_last_blocks.
+    return {"n_last_blocks": last_n_layers} if last_n_layers != 1 else {}
+
+
 def _encode_batch(
     encoder: nn.Module,
     images: torch.Tensor,
     pool: str,
     accepts_return_tokens: bool,
+    **encoder_kwargs: int,
 ) -> torch.Tensor:
     """Encode a batch `(B, ...)` into `(B, D)` pooled features."""
     if accepts_return_tokens:
         if pool == "cls":
-            out = encoder(images, return_tokens="cls")
+            out = encoder(images, return_tokens="cls", **encoder_kwargs)
             if out.ndim != 2:
                 raise ValueError(f"Expected (B, D) CLS output, got shape {tuple(out.shape)}")
             return out
         if pool == "mean":
-            tokens = encoder(images, return_tokens="patches")
+            tokens = encoder(images, return_tokens="patches", **encoder_kwargs)
             if tokens.ndim == 2:
                 return tokens
             if tokens.ndim != 3:
@@ -120,7 +126,7 @@ def _encode_batch(
                 )
             return tokens.mean(dim=1)
         # pool == "concat": CLS token concatenated with mean patch token when CLS exists.
-        tokens = encoder(images, return_tokens="all")
+        tokens = encoder(images, return_tokens="all", **encoder_kwargs)
         if tokens.ndim == 2:
             return tokens
         if tokens.ndim != 3:
@@ -129,7 +135,7 @@ def _encode_batch(
             return torch.cat([tokens[:, 0], tokens[:, 1:].mean(dim=1)], dim=-1)
         return tokens.mean(dim=1)
 
-    out = encoder(images)
+    out = encoder(images, **encoder_kwargs)
     if out.ndim == 2:
         return out
     if out.ndim == 3:
@@ -149,9 +155,14 @@ def _encode_token_batch(
     encoder: nn.Module,
     inputs: torch.Tensor,
     accepts_return_tokens: bool,
+    **encoder_kwargs: int,
 ) -> torch.Tensor:
     """Encode a batch `(B, ...)` into unpooled `(B, N, D)` patch/tubelet token sequences."""
-    tokens = encoder(inputs, return_tokens="patches") if accepts_return_tokens else encoder(inputs)
+    tokens = (
+        encoder(inputs, return_tokens="patches", **encoder_kwargs)
+        if accepts_return_tokens
+        else encoder(inputs, **encoder_kwargs)
+    )
     if tokens.ndim != 3:
         raise ValueError(
             "extract_token_features requires an encoder returning 3D (B, N, D) tokens, "
@@ -188,14 +199,19 @@ def extract_features(
     device: torch.device | str = "cpu",
     pool: str = "mean",
     amp: str = "none",
+    last_n_layers: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Extract frozen pooled FP32 features `(N, D)` and integer labels `(N,)` from a dataloader."""
+    """Extract frozen pooled FP32 features `(N, D)` and integer labels `(N,)` from a dataloader.
+
+    With last_n_layers=k, D includes the concatenated features of all k selected blocks.
+    """
     if pool not in _VALID_POOLS:
         raise ValueError(f"Unknown pool={pool!r}; expected one of {_VALID_POOLS}")
 
     dev = torch.device(device)
     autocast_context(dev, amp)  # validate amp before iterating
     accepts_rt = _accepts_return_tokens(encoder)
+    kwargs = _layer_kwargs(last_n_layers)
     enc_img_size = _encoder_img_size(encoder)
 
     feat_chunks: list[torch.Tensor] = []
@@ -206,7 +222,7 @@ def extract_features(
             inputs, labels = _unpack_batch(batch)
             prepared = _prepare_batch_inputs(inputs, encoder, dev, enc_img_size)
             with autocast_context(dev, amp):
-                feats = _encode_batch(encoder, prepared, pool, accepts_rt)
+                feats = _encode_batch(encoder, prepared, pool, accepts_rt, **kwargs)
 
             feat_chunks.append(feats.detach().float().cpu())
             label_chunks.append(labels.detach().long().reshape(-1).cpu())
@@ -223,11 +239,16 @@ def extract_token_features(
     dataloader: Iterable[Any],
     device: torch.device | str = "cpu",
     amp: str = "none",
+    last_n_layers: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Extract frozen unpooled FP32 token sequences `(N_samples, N_tokens, D)` and labels `(N,)`."""
+    """Extract frozen unpooled FP32 token sequences `(N_samples, N_tokens, D)` and labels `(N,)`.
+
+    With last_n_layers=k, D includes the concatenated features of all k selected blocks.
+    """
     dev = torch.device(device)
     autocast_context(dev, amp)
     accepts_rt = _accepts_return_tokens(encoder)
+    kwargs = _layer_kwargs(last_n_layers)
     enc_img_size = _encoder_img_size(encoder)
 
     token_chunks: list[torch.Tensor] = []
@@ -238,7 +259,7 @@ def extract_token_features(
             inputs, labels = _unpack_batch(batch)
             prepared = _prepare_batch_inputs(inputs, encoder, dev, enc_img_size)
             with autocast_context(dev, amp):
-                tokens = _encode_token_batch(encoder, prepared, accepts_rt)
+                tokens = _encode_token_batch(encoder, prepared, accepts_rt, **kwargs)
 
             token_chunks.append(tokens.detach().float().cpu())
             label_chunks.append(labels.detach().long().reshape(-1).cpu())
@@ -255,11 +276,16 @@ def extract_patch_grids(
     dataloader: Iterable[Any],
     device: torch.device | str = "cpu",
     amp: str = "none",
+    last_n_layers: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Extract frozen FP32 patch grids `(N, H_p, W_p, D)` and dense targets for `DenseLinearProbe`."""
+    """Extract frozen FP32 patch grids `(N, H_p, W_p, D)` and dense targets for `DenseLinearProbe`.
+
+    With last_n_layers=k, D includes the concatenated features of all k selected blocks.
+    """
     dev = torch.device(device)
     autocast_context(dev, amp)
     accepts_rt = _accepts_return_tokens(encoder)
+    kwargs = _layer_kwargs(last_n_layers)
     enc_img_size = _encoder_img_size(encoder)
 
     grid_chunks: list[torch.Tensor] = []
@@ -270,7 +296,7 @@ def extract_patch_grids(
             inputs, targets = _unpack_batch(batch)
             prepared = _prepare_batch_inputs(inputs, encoder, dev, enc_img_size)
             with autocast_context(dev, amp):
-                tokens = _encode_token_batch(encoder, prepared, accepts_rt)
+                tokens = _encode_token_batch(encoder, prepared, accepts_rt, **kwargs)
             grid_chunks.append(_tokens_to_patch_grid(encoder, tokens.detach().float()).cpu())
             target_chunks.append(targets.detach().cpu())
 

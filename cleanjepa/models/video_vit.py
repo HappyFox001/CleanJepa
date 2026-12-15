@@ -15,7 +15,7 @@ import math
 import torch
 from torch import nn
 
-from cleanjepa.models.vit import TransformerBlock, sincos_pos_embed_1d
+from cleanjepa.models.vit import TransformerBlock, _encode_last_blocks, sincos_pos_embed_1d
 
 
 def sincos_pos_embed_3d(
@@ -291,12 +291,14 @@ class VideoViTEncoder(nn.Module):
         self,
         video: torch.Tensor,
         mask_indices: torch.Tensor | None = None,
+        n_last_blocks: int = 1,
     ) -> torch.Tensor:
         """Encode video clips of shape (B, C, T, H, W) -> (B, M, D).
 
         Args:
             video: (B, C, T, H, W) tensor.
             mask_indices: Optional (B, M) indices of visible 3D tubelet tokens to keep.
+            n_last_blocks: Concatenate the last k normalized blocks, widening D to k * D.
 
         Returns:
             (B, M, D) tokens (`M = N` without `mask_indices`); register tokens are never returned.
@@ -334,6 +336,4 @@ class VideoViTEncoder(nn.Module):
                     torch.cat([sin.new_zeros(pad), sin], dim=2),
                 )
 
-        for blk in self.blocks:
-            x = blk(x) if rope is None else blk(x, rope=rope)
-        return self.norm(x)[:, R:]
+        return _encode_last_blocks(x, self.blocks, self.norm, n_last_blocks, rope)[:, R:]

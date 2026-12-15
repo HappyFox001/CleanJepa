@@ -294,13 +294,10 @@ def _evaluate_one_encoder(
     train_feats: torch.Tensor | None = None
     val_feats: torch.Tensor | None = None
 
+    extract_kwargs = dict(device=device, amp=args.amp, last_n_layers=args.last_n_layers)
     if run_attentive:
-        train_tokens, train_labels = extract_token_features(
-            encoder, train_loader, device=device, amp=args.amp
-        )
-        val_tokens, val_labels = extract_token_features(
-            encoder, val_loader, device=device, amp=args.amp
-        )
+        train_tokens, train_labels = extract_token_features(encoder, train_loader, **extract_kwargs)
+        val_tokens, val_labels = extract_token_features(encoder, val_loader, **extract_kwargs)
         if args.pool == "mean":
             # Reuse the single frozen encoder pass for mean-pooled kNN, linear probe, and rank.
             train_feats = train_tokens.mean(dim=1)
@@ -308,10 +305,10 @@ def _evaluate_one_encoder(
 
     if (run_knn or run_linear) and (train_feats is None or val_feats is None):
         train_feats, train_labels = extract_features(
-            encoder, train_loader, device=device, pool=args.pool, amp=args.amp
+            encoder, train_loader, pool=args.pool, **extract_kwargs
         )
         val_feats, val_labels = extract_features(
-            encoder, val_loader, device=device, pool=args.pool, amp=args.amp
+            encoder, val_loader, pool=args.pool, **extract_kwargs
         )
 
     assert val_labels is not None and train_labels is not None
@@ -392,10 +389,9 @@ def _evaluate_dense(
     num_classes: int | None = None,
 ) -> tuple[dict[str, float], int]:
     """Train and score a `DenseLinearProbe` on frozen patch grids against per-pixel masks."""
-    train_grids, train_masks = extract_patch_grids(
-        encoder, train_loader, device=device, amp=args.amp
-    )
-    val_grids, val_masks = extract_patch_grids(encoder, val_loader, device=device, amp=args.amp)
+    extract_kwargs = dict(device=device, amp=args.amp, last_n_layers=args.last_n_layers)
+    train_grids, train_masks = extract_patch_grids(encoder, train_loader, **extract_kwargs)
+    val_grids, val_masks = extract_patch_grids(encoder, val_loader, **extract_kwargs)
     if num_classes is None:
         labeled = torch.cat([train_masks.flatten(), val_masks.flatten()])
         labeled = labeled[labeled != args.dense_ignore_index]
@@ -535,6 +531,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--depth", type=int, default=2)
     p.add_argument("--heads", type=int, default=2)
 
+    p.add_argument(
+        "--last-n-layers",
+        type=int,
+        default=1,
+        help="Concatenate the last N normalized transformer blocks along the feature dimension.",
+    )
     p.add_argument("--pool", choices=["mean", "cls", "concat"], default="mean")
     p.add_argument("--amp", choices=["none", "bf16", "fp16"], default="none")
     p.add_argument("--batch-size", type=int, default=64)
@@ -642,6 +644,7 @@ def main(argv: list[str] | None = None) -> dict[str, object]:
         "which": args.which,
         "probe": args.probe,
         "pool": args.pool,
+        "last_n_layers": args.last_n_layers,
         "amp": args.amp,
         "knn_k": args.knn_k,
         "knn_temp": args.knn_temp,

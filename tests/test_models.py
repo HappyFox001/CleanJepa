@@ -24,6 +24,39 @@ from cleanjepa.models.predictor import ARPredictor, rep_relu
 from cleanjepa.models.vit import TransformerBlock
 
 
+@pytest.mark.parametrize("video", [False, True])
+def test_last_blocks_match_individually_normalized_features(video):
+    kwargs = dict(img_size=16, patch_size=8, embed_dim=24, depth=3, heads=2, num_register_tokens=2)
+    if video:
+        encoder = VideoViTEncoder(**kwargs, num_frames=4, pos_embed_type="rope")
+        inputs = torch.randn(2, 3, 4, 16, 16)
+    else:
+        encoder = ViTEncoder(**kwargs)
+        inputs = torch.randn(2, 3, 16, 16)
+    encoder.eval()
+    visible = torch.tensor([[0, 2], [1, 3]])
+    options = {} if video else {"return_tokens": "patches"}
+    captured = []
+    hooks = [
+        block.register_forward_hook(lambda _block, _inputs, output: captured.append(output))
+        for block in encoder.blocks
+    ]
+    try:
+        default = encoder(inputs, mask_indices=visible, **options)
+    finally:
+        for hook in hooks:
+            hook.remove()
+
+    start = encoder.num_register_tokens + (0 if video else encoder.num_prefix)
+    expected = torch.cat([encoder.norm(x)[:, start:] for x in captured[-2:]], dim=-1)
+    assert torch.equal(default, encoder(inputs, visible, n_last_blocks=1, **options))
+    assert torch.equal(default, expected[..., -24:])
+    assert torch.equal(encoder(inputs, visible, n_last_blocks=2, **options), expected)
+    for invalid in (0, 4):
+        with pytest.raises(ValueError, match="n_last_blocks"):
+            encoder(inputs, n_last_blocks=invalid, **options)
+
+
 def test_cls_world_model_sigreg():
     enc = _tiny_encoder()
     model = JEPAWorldModel(
