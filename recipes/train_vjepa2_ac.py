@@ -185,6 +185,76 @@ def build_encoder(args: argparse.Namespace) -> nn.Module:
                            embed_dim=args.enc_dim, depth=args.enc_depth, heads=args.enc_heads)  # fmt: skip
 
 
+def encoder_config(encoder: nn.Module) -> dict[str, object]:
+    """Resolved config for the frozen encoder, stored in checkpoints for generic loading."""
+    if isinstance(encoder, VideoViTEncoder):
+        blocks = encoder.blocks
+        return {
+            "name": "video_vit",
+            "num_frames": int(encoder.t_grid * encoder.tubelet_size),
+            "img_size": int(encoder.h_grid * encoder.patch_size),
+            "patch_size": int(encoder.patch_size),
+            "tubelet_size": int(encoder.tubelet_size),
+            "in_chans": int(encoder.tubelet_embed.in_channels),
+            "embed_dim": int(encoder.embed_dim),
+            "depth": len(blocks),
+            "heads": int(encoder.heads),
+            "mlp_ratio": (
+                float(blocks[0].mlp[0].out_features) / float(encoder.embed_dim) if blocks else 4.0
+            ),
+            "pos_embed_type": str(encoder.pos_embed_type),
+            "norm_eps": float(encoder.norm_eps),
+            "uniform_power": bool(encoder.uniform_power),
+            "rope_theta": float(encoder.rope_theta),
+            "num_register_tokens": int(encoder.num_register_tokens),
+            "use_triton_rope": bool(encoder.use_triton_rope),
+        }
+    if isinstance(encoder, ViTEncoder):
+        blocks = encoder.blocks
+        return {
+            "name": "vit",
+            "img_size": int(encoder.img_size),
+            "patch_size": int(encoder.patch_size),
+            "in_chans": int(encoder.patch_embed.in_channels),
+            "embed_dim": int(encoder.embed_dim),
+            "depth": len(blocks),
+            "heads": int(blocks[0].heads) if blocks else 1,
+            "mlp_ratio": (
+                float(blocks[0].mlp[0].out_features) / float(encoder.embed_dim) if blocks else 4.0
+            ),
+            "use_cls_token": bool(encoder.use_cls_token),
+            "pos_embed_type": str(encoder.pos_embed_type),
+            "norm_eps": float(encoder.norm_eps),
+            "num_register_tokens": int(encoder.num_register_tokens),
+        }
+    if isinstance(encoder, FrozenDINOv2Encoder):
+        return {
+            "name": "dinov2",
+            "dinov2_model": str(encoder.model_name),
+            "img_size": int(encoder.img_size),
+        }
+    raise TypeError(f"Unsupported V-JEPA 2-AC encoder {type(encoder).__name__}.")
+
+
+def predictor_config(
+    encoder: nn.Module, action_dim: int, args: argparse.Namespace, predictor: ACPredictor
+) -> dict[str, object]:
+    """Resolved config for the ACPredictor, stored in checkpoints and the v2 predictor bundle."""
+    grid = (encoder.h_grid, encoder.w_grid) if isinstance(encoder, VideoViTEncoder) else encoder.grid_size
+    return {
+        "name": "ac",
+        "embed_dim": int(encoder.embed_dim),
+        "action_dim": int(action_dim),
+        "grid_size": list(grid) if isinstance(grid, tuple) else int(grid),
+        "state_dim": 0,
+        "pred_dim": int(args.pred_dim),
+        "depth": int(args.pred_depth),
+        "heads": int(args.pred_heads),
+        "mlp_ratio": 4.0,
+        "rope_layout": str(getattr(predictor, "rope_layout", "interleaved")),
+    }
+
+
 def wsd_lambda(total_steps: int, warmup_steps: int, anneal_steps: int, start: float, final: float):
     """Warmup-stable-decay LR multiplier for LambdaLR, as the official WSDSchedule (LR of step s + 1)."""
 
@@ -356,6 +426,15 @@ def main(argv: list[str] | None = None) -> None:
                             heads=args.pred_heads)  # fmt: skip
     model = VJEPA2ACWorldModel(encoder, predictor, history_size=args.num_frames - 1,
                                normalize_reps=not args.no_normalize_reps).to(device)  # fmt: skip
+    predictor_cfg = predictor_config(encoder, action_dim, args, predictor)
+    model_config = {
+        "arch": "vjepa2_ac",
+        "encoder": encoder_config(encoder),
+        "predictor": predictor_cfg,
+        "history_size": int(model.history_size),
+        "normalize_reps": bool(model.normalize_reps),
+    }
+    action_stats = {"mean": dataset.act_mean, "std": dataset.act_std}
 
     params = [p for p in model.predictor.parameters()]
     groups = [
@@ -452,24 +531,13 @@ def main(argv: list[str] | None = None) -> None:
                 "optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict(), "args": vars(args),
                 "data_fingerprint": data_fingerprint, "encoder_fingerprint": encoder_fingerprint,
                 "provenance": provenance, "steps_per_epoch": len(loader), "epoch": epoch, "global_step": global_step,
+                "model_config": model_config, "action_stats": action_stats,
             }  # fmt: skip
             if scaler is not None:
                 payload["scaler"] = scaler.state_dict()
             torch.save(payload, save_dir / f"epoch_{epoch:02d}.pt")
 
     if save_dir is not None:
-        predictor_cfg = {
-            "name": "ac",
-            "embed_dim": int(encoder.embed_dim),
-            "action_dim": int(action_dim),
-            "grid_size": list(grid) if isinstance(grid, tuple) else int(grid),
-            "state_dim": 0,
-            "pred_dim": int(args.pred_dim),
-            "depth": int(args.pred_depth),
-            "heads": int(args.pred_heads),
-            "mlp_ratio": 4.0,
-            "rope_layout": str(getattr(model.predictor, "rope_layout", "interleaved")),
-        }
         export_pretrained_bundle(
             model.predictor, save_dir, predictor_cfg, kind="predictor", subdir="pretrained",
             metadata={

@@ -38,17 +38,21 @@ from cleanjepa.models import (
     JEPAWorldModel,
     LeWAM,
     ViTEncoder,
+    VJEPA2ACWorldModel,
     build_encoder,
+    build_predictor,
 )
 from cleanjepa.regularizers import DSReg
 
 CHECKPOINT_FORMAT = "cleanjepa.wm/v1"
-_KNOWN_FORMATS = {CHECKPOINT_FORMAT}
+VJEPA2AC_CHECKPOINT_FORMAT = "cleanjepa.vjepa2_ac/v1"
+_KNOWN_FORMATS = {CHECKPOINT_FORMAT, VJEPA2AC_CHECKPOINT_FORMAT}
 # The state_dict key whose input width is the action dimension, per architecture.
 _ACTION_KEY = {
     "jepa": "action_encoder.net.0.weight",
     "lewam": "action_proj.weight",
     "hjepa": "level1.action_encoder.net.0.weight",
+    "vjepa2_ac": "predictor.action_encoder.weight",
 }
 # Arguments build_world_model indexes, per architecture.
 _REQUIRED_ARGS = {
@@ -62,6 +66,7 @@ _REQUIRED_ARGS = {
         "embed_dim", "history_size", "head", "pred_depth", "pred_heads", "num_levels", "strides", "windows",
         "upper_embed_dim", "upper_action_dim", "upper_encoder", "upper_pred_depth", "upper_pred_heads",
     ),
+    "vjepa2_ac": (),
 }  # fmt: skip
 
 
@@ -77,6 +82,7 @@ def check_format(payload: dict) -> None:
     """Raise ValueError if `payload` declares a checkpoint format this version cannot read.
 
     A payload without a "format" key predates versioning and is read as `cleanjepa.wm/v1`.
+    `cleanjepa.vjepa2_ac/v1` checkpoints are accepted and rebuilt as V-JEPA 2-AC world models.
     """
     fmt = payload.get("format", CHECKPOINT_FORMAT)
     if fmt not in _KNOWN_FORMATS:
@@ -86,9 +92,94 @@ def check_format(payload: dict) -> None:
         )
 
 
+def _block_count(state: Mapping[str, torch.Tensor], prefix: str) -> int:
+    """Number of transformer blocks in a state_dict, identified by their qkv weights."""
+    return len({key.split(".")[2] for key in state if key.startswith(prefix) and key.endswith(".qkv.weight")})
+
+
+def _infer_vjepa2ac_model_config(
+    args: Mapping[str, object], state: Mapping[str, torch.Tensor], action_dim: int
+) -> dict[str, object]:
+    """Reconstruct the saved V-JEPA 2-AC encoder/predictor config for older checkpoints."""
+    enc_kind = str(args.get("encoder", "vjepa"))
+    img_size = int(args.get("img_size", 224))
+    patch_size = int(args.get("patch_size", 14))
+    if enc_kind == "dinov2":
+        encoder_cfg: dict[str, object] = {
+            "name": "dinov2",
+            "dinov2_model": str(args.get("dinov2_model", "dinov2_vits14")),
+            "img_size": img_size,
+        }
+        grid = img_size // 14
+    elif enc_kind == "vit":
+        weight = state.get("encoder.patch_embed.weight")
+        if weight is not None:
+            patch_size = int(weight.shape[-1])
+            embed_dim = int(weight.shape[0])
+        else:
+            embed_dim = int(args.get("enc_dim", 192))
+        encoder_cfg = {
+            "name": "vit",
+            "img_size": img_size,
+            "patch_size": patch_size,
+            "embed_dim": embed_dim,
+            "depth": _block_count(state, "encoder.blocks.") or int(args.get("enc_depth", 6)),
+            "heads": int(args.get("enc_heads", 3)),
+            "use_cls_token": "encoder.cls_token" in state,
+            "num_register_tokens": (
+                int(state["encoder.register_tokens"].shape[1]) if "encoder.register_tokens" in state else 0
+            ),
+        }
+        grid = img_size // patch_size
+    else:
+        weight = state.get("encoder.tubelet_embed.weight")
+        if weight is not None:
+            tubelet_size = int(weight.shape[2])
+            patch_size = int(weight.shape[-1])
+            embed_dim = int(weight.shape[0])
+        else:
+            tubelet_size = int(args.get("tubelet_size", 2))
+            embed_dim = int(args.get("enc_dim", 192))
+        encoder_cfg = {
+            "name": "video_vit",
+            "num_frames": tubelet_size,
+            "img_size": img_size,
+            "patch_size": patch_size,
+            "tubelet_size": tubelet_size,
+            "embed_dim": embed_dim,
+            "depth": _block_count(state, "encoder.blocks.") or int(args.get("enc_depth", 6)),
+            "heads": int(args.get("enc_heads", 3)),
+            "pos_embed_type": "rope" if "encoder.pos_embed" not in state else "learned",
+            "num_register_tokens": (
+                int(state["encoder.register_tokens"].shape[1]) if "encoder.register_tokens" in state else 0
+            ),
+        }
+        grid = img_size // patch_size
+    pred_weight = state.get("predictor.predictor_embed.weight")
+    predictor_cfg = {
+        "name": "ac",
+        "embed_dim": int(pred_weight.shape[1]) if pred_weight is not None else int(encoder_cfg["embed_dim"]),
+        "action_dim": int(action_dim),
+        "grid_size": [grid, grid],
+        "state_dim": 0,
+        "pred_dim": int(pred_weight.shape[0]) if pred_weight is not None else int(args.get("pred_dim", 1024)),
+        "depth": _block_count(state, "predictor.blocks.") or int(args.get("pred_depth", 24)),
+        "heads": int(args.get("pred_heads", 16)),
+        "mlp_ratio": 4.0,
+        "rope_layout": "interleaved",
+    }
+    return {
+        "arch": "vjepa2_ac",
+        "encoder": encoder_cfg,
+        "predictor": predictor_cfg,
+        "history_size": int(args.get("num_frames", 4)) - 1,
+        "normalize_reps": not bool(args.get("no_normalize_reps", False)),
+    }
+
+
 def build_world_model(
     cfg: dict, action_dim: int, device: torch.device | str = "cpu"
-) -> JEPAWorldModel | LeWAM | HJEPAWorldModel:
+) -> JEPAWorldModel | LeWAM | HJEPAWorldModel | VJEPA2ACWorldModel:
     """Build an untrained world model with the architecture that a training config describes.
 
     Args:
@@ -98,10 +189,25 @@ def build_world_model(
         device: Device for the parameters.
 
     Returns:
-        JEPAWorldModel or LeWAM (per `cfg["arch"]`) in train mode.
+        JEPAWorldModel, LeWAM, HJEPAWorldModel, or VJEPA2ACWorldModel (per `cfg["arch"]`) in
+        train mode.
     """
     img_size, patch_size = cfg.get("img_size", 224), cfg.get("patch_size", 14)
     arch = arch_of(cfg)
+    if arch == "vjepa2_ac":
+        model_config = cfg.get("model_config")
+        if not isinstance(model_config, Mapping):
+            raise ValueError("vjepa2_ac needs a 'model_config' mapping with encoder and predictor configs.")
+        encoder_cfg = model_config.get("encoder")
+        predictor_cfg = model_config.get("predictor")
+        if not isinstance(encoder_cfg, Mapping) or not isinstance(predictor_cfg, Mapping):
+            raise ValueError("vjepa2_ac model_config needs 'encoder' and 'predictor' mappings.")
+        return VJEPA2ACWorldModel(
+            build_encoder(dict(encoder_cfg)),
+            build_predictor(dict(predictor_cfg)),
+            history_size=int(model_config.get("history_size", int(cfg.get("num_frames", 2)) - 1)),
+            normalize_reps=bool(model_config.get("normalize_reps", not cfg.get("no_normalize_reps", False))),
+        ).to(device)
     if arch == "lewam":
         encoder = ViTEncoder(
             img_size=img_size, patch_size=patch_size, embed_dim=cfg["embed_dim"], depth=cfg["enc_depth"],
@@ -234,8 +340,8 @@ def resolve_config(payload: dict) -> dict:
 
 def load_world_model(
     path: str | Path, device: torch.device | str = "cpu"
-) -> tuple[JEPAWorldModel | LeWAM | HJEPAWorldModel, dict, dict[str, torch.Tensor] | None]:
-    """Rebuild a trained model from a `recipes/train_wm.py` or `recipes/train_lewam.py` checkpoint.
+) -> tuple[JEPAWorldModel | LeWAM | HJEPAWorldModel | VJEPA2ACWorldModel, dict, dict[str, torch.Tensor] | None]:
+    """Rebuild a trained model from a `train_wm.py`, `train_lewam.py`, or `train_vjepa2_ac.py` checkpoint.
 
     Args:
         path: Checkpoint file.
@@ -249,6 +355,17 @@ def load_world_model(
     payload = torch.load(path, map_location=device)
     check_format(payload)
     cfg = resolve_config(payload)
+    model_config = payload.get("model_config")
+    if isinstance(model_config, Mapping):
+        cfg["model_config"] = dict(model_config)
+        if model_config.get("arch") == "vjepa2_ac":
+            cfg["arch"] = "vjepa2_ac"
+    if payload.get("format") == VJEPA2AC_CHECKPOINT_FORMAT:
+        cfg["arch"] = "vjepa2_ac"
+        if not isinstance(cfg.get("model_config"), Mapping):
+            # Checkpoints saved before model_config was recorded still have the args and state shapes.
+            action_dim = int(payload["model"][_ACTION_KEY["vjepa2_ac"]].shape[1])
+            cfg["model_config"] = _infer_vjepa2ac_model_config(cfg, payload["model"], action_dim)
     # The action encoder's first layer maps (A,) actions, so its input width is the action dim.
     action_dim = int(payload["model"][_ACTION_KEY[arch_of(cfg)]].shape[1])
     model = build_world_model(cfg, action_dim, device)
@@ -331,7 +448,7 @@ def save_world_model(
 # state exist only to resume training.
 _INFERENCE_KEYS = (
     "format", "model", "args", "action_stats", "data_fingerprint", "provenance", "args_resolved",
-    "pixel_norm", "epoch", "global_step",
+    "pixel_norm", "epoch", "global_step", "model_config",
 )  # fmt: skip
 
 

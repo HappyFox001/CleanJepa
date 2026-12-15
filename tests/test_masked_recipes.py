@@ -8,7 +8,8 @@ import pytest
 import torch
 from helpers import _held_out_group, _load_recipe, _replay_toy_data, _toy_args
 
-from cleanjepa import ACPredictor, VideoViTEncoder, from_pretrained
+from cleanjepa import ACPredictor, VideoViTEncoder, VJEPA2ACWorldModel, from_pretrained
+from cleanjepa.checkpoint import load_world_model
 
 TINY_AC_ARGS = [
     "--img-size", "16", "--patch-size", "4", "--enc-dim", "16", "--enc-depth", "1", "--enc-heads", "2", "--pred-dim", "24",
@@ -54,6 +55,30 @@ def test_vjepa2_ac_recipe_trains_resumes_exactly_and_plans(tmp_path):
     full, resumed = (torch.load(tmp_path / d / "epoch_02.pt", map_location="cpu") for d in ("full", "resumed"))
     assert full["format"] == "cleanjepa.vjepa2_ac/v1" and full["global_step"] == 16
     assert all(torch.equal(full["model"][k], resumed["model"][k]) for k in full["model"])
+
+    epoch = tmp_path / "full" / "epoch_02.pt"
+    loaded, loaded_cfg, loaded_stats = load_world_model(epoch, device="cpu")
+    assert isinstance(loaded, VJEPA2ACWorldModel) and loaded_cfg["arch"] == "vjepa2_ac"
+    assert loaded_stats is not None and set(loaded_stats) == {"mean", "std"}
+    assert all(torch.equal(value, loaded.state_dict()[key]) for key, value in full["model"].items())
+    reloaded = from_pretrained(epoch)
+    assert isinstance(reloaded, VJEPA2ACWorldModel)
+    pixels = torch.randn(2, 4, 3, 16, 16)
+    actions = torch.randn(2, 4, 2)
+    with torch.no_grad():
+        torch.testing.assert_close(
+            loaded.predict(loaded.encode_pixels(pixels), actions),
+            reloaded.predict(reloaded.encode_pixels(pixels), actions),
+            atol=1e-6,
+            rtol=0,
+        )
+    health_out = tmp_path / "ac_health.json"
+    _load_recipe("eval_health").main(
+        ["--ckpt", str(epoch), "--synthetic-video", "--num-samples", "2", "--frames", "4",
+         "--img-size", "16", "--batch-size", "2", "--device", "cpu", "--out", str(health_out)]
+    )  # fmt: skip
+    health = json.loads(health_out.read_text())
+    assert health["kind"] == "health_world_model" and "rollout/mse_step_1" in health["metrics"]
 
     bundle = tmp_path / "full" / "pretrained"
     bundle_cfg = json.loads((bundle / "config.json").read_text(encoding="utf-8"))

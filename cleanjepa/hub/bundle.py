@@ -45,6 +45,7 @@ from cleanjepa.models import (
     TokenPredictor,
     VideoViTEncoder,
     ViTEncoder,
+    VJEPA2ACWorldModel,
     build_encoder,
     build_predictor,
 )
@@ -111,7 +112,7 @@ def _infer_kind(model: nn.Module, config: Any, kind: str | None) -> str:
         if kind not in VALID_KINDS:
             raise ValueError(f"Unknown model kind {kind!r}; expected one of {VALID_KINDS}.")
         return kind
-    if isinstance(model, (JEPAWorldModel, LeWAM, HJEPAWorldModel)):
+    if isinstance(model, (JEPAWorldModel, LeWAM, HJEPAWorldModel, VJEPA2ACWorldModel)):
         return "world_model"
     if isinstance(model, (ViTEncoder, VideoViTEncoder, FrozenDINOv2Encoder)):
         return "encoder"
@@ -667,7 +668,12 @@ def from_pretrained(
     state_dict = load_file(str(weights_path), device="cpu")
 
     if fmt == CHECKPOINT_FORMAT:
-        cfg = bundle["args"]
+        cfg = dict(bundle["args"])
+        model_config = bundle.get("model_config")
+        if isinstance(model_config, Mapping):
+            cfg["model_config"] = model_config
+            if model_config.get("arch") == "vjepa2_ac":
+                cfg["arch"] = "vjepa2_ac"
         action_dim = int(state_dict[_ACTION_KEY[arch_of(cfg)]].shape[1])
         model = build_world_model(cfg, action_dim, device="cpu")
     else:
