@@ -1051,6 +1051,28 @@ def test_config_yaml_parses_to_the_equivalent_legacy_flags(monkeypatch, name):
     assert {key: args[key] for key in expected} == expected
 
 
+@pytest.mark.parametrize(
+    ("preset", "name"),
+    [("lewm", "wm_lewm.yaml"), ("lpwm", "wm_lpwm.yaml"), ("vicreg", "wm_vicreg.yaml"), ("splitjepa", "wm_splitjepa.yaml"),
+     ("dino-wm", "wm_dinowm.yaml"), ("frozen-eyes", "wm_frozen_eyes.yaml")],
+)  # fmt: skip
+def test_method_presets_agree_with_their_yaml_configs(preset, name):
+    # A method is defined twice, as a `--preset` (its model choices) and as a full YAML config: every
+    # setting the preset makes must be the YAML's too, so the two cannot drift apart.
+    train_wm = _load_recipe("train_wm")
+    flat = train_wm.legacy_args(load_config(WorldModelConfig, WM_CONFIGS / name))
+    assert {key: flat[key] for key in train_wm.PRESETS[preset]} == train_wm.PRESETS[preset]
+
+
+def test_flat_flag_defaults_come_from_the_typed_config():
+    # The flags declare no defaults of their own: a bare command line is the dataclass, resolved.
+    train_wm = _load_recipe("train_wm")
+    args = vars(train_wm.parse_args(["--data", "x.h5"]))
+    expected = train_wm.legacy_args(WorldModelConfig())
+    expected.update(data="x.h5", split_invariant=0, state_dim=expected["embed_dim"], reg_weight=train_wm.DEFAULT_REG_WEIGHT["sigreg"])
+    assert {key: args[key] for key in expected} == expected
+
+
 def test_config_preset_and_explicit_flags_precedence(monkeypatch):
     train_wm = _load_recipe("train_wm")
     lewm = str(WM_CONFIGS / "wm_lewm.yaml")

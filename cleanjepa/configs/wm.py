@@ -306,128 +306,128 @@ def parse_wm_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--config", type=str, default=None,
                    help="YAML/JSON WorldModelConfig preset; dotted flags override it and --preset.")  # fmt: skip
     p.add_argument("--preset", type=str, default=None, help=f"Comma-separated flag presets: {', '.join(PRESETS)}.")
+    # Defaults of the flat flags come from `WorldModelConfig` (after presets, YAML, and dotted overrides)
+    # through `set_defaults` below, so the flags declare only their type, choices, and help text.
     # Data
     p.add_argument("--data", type=str,
                    help="HDF5 trajectory file: a local path or <owner>/<repo>/<file> of a Hugging Face dataset.")
-    p.add_argument("--img-size", type=int, default=224)
-    p.add_argument("--patch-size", type=int, default=14)
-    p.add_argument("--history-size", type=int, default=3)
-    p.add_argument("--frameskip", type=int, default=5)
-    p.add_argument("--val-fraction", type=float, default=0.1,
+    p.add_argument("--img-size", type=int)
+    p.add_argument("--patch-size", type=int)
+    p.add_argument("--history-size", type=int)
+    p.add_argument("--frameskip", type=int)
+    p.add_argument("--val-fraction", type=float,
                    help="Share of episodes (or of --val-group-key groups) held out for validation (0 = none).")  # fmt: skip
-    p.add_argument("--val-split-seed", type=int, default=0, help="Fixes which episodes are held out, independent of --seed.")
-    p.add_argument("--val-group-key", type=str, default="",
+    p.add_argument("--val-split-seed", type=int, help="Fixes which episodes are held out, independent of --seed.")
+    p.add_argument("--val-group-key", type=str,
                    help="Hold out whole groups of episodes that start alike in this column (e.g. state, for the "
                         "replays of one demonstration in LeWM's Push-T file); empty: every episode alone.")  # fmt: skip
-    p.add_argument("--val-batches", type=int, default=20, help="Validation batches evaluated after each epoch.")
+    p.add_argument("--val-batches", type=int, help="Validation batches evaluated after each epoch.")
     # Architecture / composition
     p.add_argument(
         "--encoder",
-        default="vit",
         help="Trainable ViT (vit), frozen DINOv2 (dinov2), or a registered name (see --encoder-module).",
     )
     p.add_argument(
-        "--encoder-module", action="append", default=[], metavar="MODULE",
+        "--encoder-module", action="append", metavar="MODULE",
         help="Import MODULE before building the model, for an encoder it registers with register_encoder (repeatable).",
     )  # fmt: skip
-    p.add_argument("--dinov2-model", type=str, default="dinov2_vits14")
-    p.add_argument("--rep", choices=WM_CHOICES["rep"], default="cls")
-    p.add_argument("--state-dim", type=int, default=None,
+    p.add_argument("--dinov2-model", type=str)
+    p.add_argument("--rep", choices=WM_CHOICES["rep"])
+    p.add_argument("--state-dim", type=int,
                    help="Compact world-model state width (default: --embed-dim; Frozen Eyes uses 192).")  # fmt: skip
-    p.add_argument("--pool", type=int, default=2, help="Spatial avg-pool factor when --rep patches.")
-    p.add_argument("--head", choices=WM_CHOICES["head"], default="direct")
-    p.add_argument("--embed-dim", type=int, default=192)
-    p.add_argument("--projector-act", choices=WM_CHOICES["projector_act"], default="gelu", help="Projector MLP activation (LeWM: gelu).")
+    p.add_argument("--pool", type=int, help="Spatial avg-pool factor when --rep patches.")
+    p.add_argument("--head", choices=WM_CHOICES["head"])
+    p.add_argument("--embed-dim", type=int)
+    p.add_argument("--projector-act", choices=WM_CHOICES["projector_act"], help="Projector MLP activation (LeWM: gelu).")
     p.add_argument("--no-projector", action="store_true", help="Predict raw encoder features (needs --embed-dim to match the encoder).")
-    p.add_argument("--enc-depth", type=int, default=12)
-    p.add_argument("--enc-heads", type=int, default=3)
-    p.add_argument("--pred-depth", type=int, default=6)
-    p.add_argument("--pred-heads", type=int, default=16)
+    p.add_argument("--enc-depth", type=int)
+    p.add_argument("--enc-heads", type=int)
+    p.add_argument("--pred-depth", type=int)
+    p.add_argument("--pred-heads", type=int)
     p.add_argument("--factorized", action="store_true", help="Use factorized space-time attention in TokenPredictor.")
     p.add_argument("--frozen-eyes", action="store_true",
                    help="Frozen Eyes compact adapter over a frozen encoder (arXiv:2612.06637).")  # fmt: skip
-    p.add_argument("--frozen-readout", choices=WM_CHOICES["frozen_readout"], default="grid",
+    p.add_argument("--frozen-readout", choices=WM_CHOICES["frozen_readout"],
                    help="Frozen-eyes readout: CLS, mean patch tokens, or a g x g grid.")  # fmt: skip
-    p.add_argument("--frozen-grid", type=int, default=2, help="g for the --frozen-readout grid (default 2).")
-    p.add_argument("--frozen-adapter", choices=WM_CHOICES["frozen_adapter"], default="mlp",
+    p.add_argument("--frozen-grid", type=int, help="g for the --frozen-readout grid (default 2).")
+    p.add_argument("--frozen-adapter", choices=WM_CHOICES["frozen_adapter"],
                    help="Frozen-eyes adapter: linear affine map or affine + residual MLP.")  # fmt: skip
-    p.add_argument("--frozen-adapter-hidden", type=int, default=2048, help="Residual MLP hidden width.")
-    p.add_argument("--frozen-cache-dir", type=str, default="",
+    p.add_argument("--frozen-adapter-hidden", type=int, help="Residual MLP hidden width.")
+    p.add_argument("--frozen-cache-dir", type=str,
                    help="Optional directory for cached frozen-encoder readouts (needs --frozen-eyes).")  # fmt: skip
-    p.add_argument("--predictor-head", choices=WM_CHOICES["predictor_head"], default="mlp",
+    p.add_argument("--predictor-head", choices=WM_CHOICES["predictor_head"],
                    help="Predictor output head: MLP (default) or linear (Frozen Eyes).")  # fmt: skip
-    p.add_argument("--rollout-steps", type=int, default=0,
+    p.add_argument("--rollout-steps", type=int,
                    help="Autoregressive rollout loss steps (0 disables; Frozen Eyes uses 5).")  # fmt: skip
-    p.add_argument("--rollout-weight", type=float, default=1.0, help="Weight of the rollout loss.")
+    p.add_argument("--rollout-weight", type=float, help="Weight of the rollout loss.")
     # Regularizers
-    p.add_argument("--reg", choices=WM_CHOICES["reg"], default="sigreg")
-    p.add_argument("--reg-weight", type=float, default=None, help=f"Default per regularizer: {DEFAULT_REG_WEIGHT}.")
-    p.add_argument("--sigreg-token-mode", choices=WM_CHOICES["sigreg_token_mode"], default="framemean")
-    p.add_argument("--sigreg-quadrature", choices=WM_CHOICES["sigreg_quadrature"], default="trapezoid")
-    p.add_argument("--rdm-p", type=float, default=1.0, help="RDMReg target shape: 1 = rectified Laplace (LpWM), 2 = Gaussian.")
-    p.add_argument("--rdm-mu", type=float, default=0.0, help="RDMReg target mean before rectification.")
-    p.add_argument("--vicreg-std-correction", type=int, choices=WM_CHOICES["vicreg_std_correction"], default=1, help="VICReg std: 1 = unbiased (official), 0 = biased.")
-    p.add_argument("--sadl-weight", type=float, default=0.0,
+    p.add_argument("--reg", choices=WM_CHOICES["reg"])
+    p.add_argument("--reg-weight", type=float, help=f"Default per regularizer: {DEFAULT_REG_WEIGHT}.")
+    p.add_argument("--sigreg-token-mode", choices=WM_CHOICES["sigreg_token_mode"])
+    p.add_argument("--sigreg-quadrature", choices=WM_CHOICES["sigreg_quadrature"])
+    p.add_argument("--rdm-p", type=float, help="RDMReg target shape: 1 = rectified Laplace (LpWM), 2 = Gaussian.")
+    p.add_argument("--rdm-mu", type=float, help="RDMReg target mean before rectification.")
+    p.add_argument("--vicreg-std-correction", type=int, choices=WM_CHOICES["vicreg_std_correction"], help="VICReg std: 1 = unbiased (official), 0 = biased.")
+    p.add_argument("--sadl-weight", type=float,
                    help="Weight of the SADL bridge on the encoder features (0 = off; official 0.01). Needs --reg sigreg, --rep cls, and a projector.")
     # INTACT actor
     p.add_argument("--intact", action="store_true", help="Train INTACT's intent-to-action actor with the world model.")
-    p.add_argument("--intact-local-weight", type=float, default=0.1, help="Weight of the local (observed) intent NLL.")
-    p.add_argument("--intact-goal-weight", type=float, default=0.05, help="Weight of the goal intent NLL.")
-    p.add_argument("--intact-mode", choices=WM_CHOICES["intact_mode"], default="goal_displacement")
-    p.add_argument("--intact-hidden", type=int, default=1024, help="Actor MLP width.")
-    p.add_argument("--intact-depth", type=int, default=3, help="Actor hidden layers.")
+    p.add_argument("--intact-local-weight", type=float, help="Weight of the local (observed) intent NLL.")
+    p.add_argument("--intact-goal-weight", type=float, help="Weight of the goal intent NLL.")
+    p.add_argument("--intact-mode", choices=WM_CHOICES["intact_mode"])
+    p.add_argument("--intact-hidden", type=int, help="Actor MLP width.")
+    p.add_argument("--intact-depth", type=int, help="Actor hidden layers.")
     # DSReg rotation head
     p.add_argument("--dsreg", action="store_true", help="Train the DSReg rotation head alongside the encoder (no encoder gradient).")
-    p.add_argument("--dsreg-lr", type=float, default=1e-2, help="Adam learning rate of the rotation head.")
-    p.add_argument("--dsreg-k", type=int, default=32, help="Nearest neighbours per local Jacobian.")
-    p.add_argument("--dsreg-ridge", type=float, default=1e-3, help="Ridge penalty of the local regressions.")
-    p.add_argument("--dsreg-anchors", type=int, default=256, help="Most anchors per batch (0 = every frame).")
-    p.add_argument("--dsreg-obs-size", type=int, default=16, help="Frames are average-pooled to this size as DSReg's observations.")
-    p.add_argument("--dsreg-momentum", type=float, default=0.99, help="Running-average momentum of the head's whitening.")
-    p.add_argument("--dsreg-refit", type=int, default=512, help="Training frames of the final post-hoc refit (0 = no refit).")
-    p.add_argument("--dsreg-refit-steps", type=int, default=1000, help="Adam steps per restart of the refit (post-hoc default: 3000).")
-    p.add_argument("--dsreg-refit-restarts", type=int, default=4,
+    p.add_argument("--dsreg-lr", type=float, help="Adam learning rate of the rotation head.")
+    p.add_argument("--dsreg-k", type=int, help="Nearest neighbours per local Jacobian.")
+    p.add_argument("--dsreg-ridge", type=float, help="Ridge penalty of the local regressions.")
+    p.add_argument("--dsreg-anchors", type=int, help="Most anchors per batch (0 = every frame).")
+    p.add_argument("--dsreg-obs-size", type=int, help="Frames are average-pooled to this size as DSReg's observations.")
+    p.add_argument("--dsreg-momentum", type=float, help="Running-average momentum of the head's whitening.")
+    p.add_argument("--dsreg-refit", type=int, help="Training frames of the final post-hoc refit (0 = no refit).")
+    p.add_argument("--dsreg-refit-steps", type=int, help="Adam steps per restart of the refit (post-hoc default: 3000).")
+    p.add_argument("--dsreg-refit-restarts", type=int,
                    help="Restarts of the refit, the trained rotation first (post-hoc default: 12).")
     # SplitJEPA heads
     p.add_argument("--splitjepa", action="store_true", help="Train SplitJEPA's invariant and variant heads on matched pairs.")
-    p.add_argument("--split-invariant", type=int, default=None, help="d_H, invariant block width (default: half of --embed-dim).")
-    p.add_argument("--split-inv-weight", type=float, default=1.0, help="Weight of MSE(z_H(a), z_H(b)) on matched pairs.")
-    p.add_argument("--split-pair-key", type=str, default="pos", help="Per-frame label in the data file that pairs share.")
-    p.add_argument("--split-pair-axis", type=int, default=0, help="Label column the pairs share (toy: 0 = column x, 1 = row y).")
-    p.add_argument("--split-pair-bins", type=int, default=0, help="Label bins over [0, 1] (0 = the toy file's size/square attributes, or integer labels by value).")
+    p.add_argument("--split-invariant", type=int, help="d_H, invariant block width (default: half of --embed-dim).")
+    p.add_argument("--split-inv-weight", type=float, help="Weight of MSE(z_H(a), z_H(b)) on matched pairs.")
+    p.add_argument("--split-pair-key", type=str, help="Per-frame label in the data file that pairs share.")
+    p.add_argument("--split-pair-axis", type=int, help="Label column the pairs share (toy: 0 = column x, 1 = row y).")
+    p.add_argument("--split-pair-bins", type=int, help="Label bins over [0, 1] (0 = the toy file's size/square attributes, or integer labels by value).")
     # PlayWM critic and proposer heads
     p.add_argument("--playwm", action="store_true", help="Train PlayWM's GCIVL steps-to-goal critic and AWR proposer on detached latents.")
-    p.add_argument("--playwm-gamma", type=float, default=0.99, help="GCIVL discount factor in (0, 1).")
-    p.add_argument("--playwm-tau", type=float, default=0.5, help="GCIVL expectile parameter in (0, 1).")
-    p.add_argument("--playwm-ema", type=float, default=0.005, help="EMA target update rate for the critic in (0, 1].")
-    p.add_argument("--playwm-beta", type=float, default=10.0, help="AWR inverse temperature for the action proposer.")
-    p.add_argument("--playwm-hidden", type=int, default=512, help="Critic and proposer MLP width.")
-    p.add_argument("--playwm-depth", type=int, default=3, help="Critic and proposer MLP hidden layers.")
-    p.add_argument("--playwm-lr", type=float, default=3e-4, help="Adam learning rate for the critic and proposer heads.")
+    p.add_argument("--playwm-gamma", type=float, help="GCIVL discount factor in (0, 1).")
+    p.add_argument("--playwm-tau", type=float, help="GCIVL expectile parameter in (0, 1).")
+    p.add_argument("--playwm-ema", type=float, help="EMA target update rate for the critic in (0, 1].")
+    p.add_argument("--playwm-beta", type=float, help="AWR inverse temperature for the action proposer.")
+    p.add_argument("--playwm-hidden", type=int, help="Critic and proposer MLP width.")
+    p.add_argument("--playwm-depth", type=int, help="Critic and proposer MLP hidden layers.")
+    p.add_argument("--playwm-lr", type=float, help="Adam learning rate for the critic and proposer heads.")
     # Optimization & runtime
-    p.add_argument("--epochs", type=int, default=10)
-    p.add_argument("--batch-size", type=int, default=128)
-    p.add_argument("--lr", type=float, default=5e-5)
-    p.add_argument("--weight-decay", type=float, default=1e-3)
-    p.add_argument("--grad-clip", type=float, default=1.0)
-    p.add_argument("--amp", choices=WM_CHOICES["amp"], default="none", help="Mixed-precision mode.")
-    p.add_argument("--compile", choices=WM_CHOICES["compile"], default="none", help="Optional torch.compile mode.")
-    p.add_argument("--seed", type=int, default=3072)
+    p.add_argument("--epochs", type=int)
+    p.add_argument("--batch-size", type=int)
+    p.add_argument("--lr", type=float)
+    p.add_argument("--weight-decay", type=float)
+    p.add_argument("--grad-clip", type=float)
+    p.add_argument("--amp", choices=WM_CHOICES["amp"], help="Mixed-precision mode.")
+    p.add_argument("--compile", choices=WM_CHOICES["compile"], help="Optional torch.compile mode.")
+    p.add_argument("--seed", type=int)
     p.add_argument("--deterministic", action="store_true", help="Bit-reproducible GPU runs where possible (slower).")
-    p.add_argument("--num-workers", type=int, default=4)
+    p.add_argument("--num-workers", type=int)
     # Checkpointing & logging
-    p.add_argument("--save-dir", type=str, default=None, help="Directory for checkpoints and metrics.jsonl.")
-    p.add_argument("--resume", type=str, default=None, help="Checkpoint path to resume training from.")
+    p.add_argument("--save-dir", type=str, help="Directory for checkpoints and metrics.jsonl.")
+    p.add_argument("--resume", type=str, help="Checkpoint path to resume training from.")
     p.add_argument(
         "--keep-last",
         type=int,
-        default=0,
         help="Keep only the newest N epoch_*.pt checkpoints (0 keeps every epoch).",
     )
-    p.add_argument("--log-every", type=int, default=50)
+    p.add_argument("--log-every", type=int)
     p.add_argument("--wandb", action="store_true", help="Log metrics to Weights & Biases (requires `wandb`).")
-    p.add_argument("--wandb-project", type=str, default="cleanjepa")
-    p.add_argument("--run-name", type=str, default=None)
+    p.add_argument("--wandb-project", type=str)
+    p.add_argument("--run-name", type=str)
     try:
         config_path, preset, overrides, tokens = _split_config_args(tokens)
         cfg = _typed_config(config_path, preset, overrides)
