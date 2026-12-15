@@ -282,6 +282,16 @@ def test_rep_relu_keeps_exact_zeros_and_gelu_gradient():
         JEPAWorldModel(_tiny_encoder(), action_dim=2, embed_dim=32, relu_out=True, head_mode="residual")
 
 
+def test_rep_relu_gradient_with_time_major_upstream_gradient():
+    # RDMReg groups embeddings by time, so its gradient has time-major strides.
+    torch.manual_seed(0)
+    x = torch.randn(32, 4, 32, requires_grad=True)
+    grad = torch.randn(4, 32, 32).transpose(0, 1)
+    expected = torch.autograd.grad(torch.nn.functional.gelu(x), x, grad.contiguous())[0]
+    actual = torch.autograd.grad(rep_relu(x), x, grad)[0]
+    torch.testing.assert_close(actual, expected)
+
+
 def _legacy_adaln_forward(blk, x, cond, attn_mask=None, is_causal=False, tokens_per_frame=1):
     """The original AdaLNBlock.forward, which repeated the per-frame modulation over the tokens."""
     import torch.nn.functional as F

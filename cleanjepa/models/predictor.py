@@ -13,7 +13,9 @@ def _modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torc
 
 def rep_relu(x: torch.Tensor) -> torch.Tensor:
     """RepReLU (LpWM): ReLU in the forward pass, GELU gradient in the backward pass."""
-    surrogate = F.gelu(x)
+    # Flatten so GELU backward receives a contiguous gradient when RDMReg groups
+    # samples by time (required by the PyTorch 2.1 CPU kernel).
+    surrogate = F.gelu(x.reshape(-1)).reshape_as(x)
     # `surrogate - surrogate.detach()` is exactly 0, so inactive units stay exactly 0.
     return F.relu(x).detach() + (surrogate - surrogate.detach())
 
