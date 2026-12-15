@@ -51,7 +51,10 @@ def _checkpointed_forward(self: nn.Module, *args: Any, **kwargs: Any) -> Any:
     if not self.training or not torch.is_grad_enabled():
         return orig_forward(*args, **kwargs)
     use_reentrant = bool(getattr(self, _CKPT_REENTRANT_ATTR, False))
-    if not use_reentrant:
+    # Reentrant checkpointing needs a differentiable input to compute parameter gradients.
+    if not use_reentrant or not any(
+        isinstance(arg, torch.Tensor) and arg.requires_grad for arg in (*args, *kwargs.values())
+    ):
         return checkpoint(orig_forward, *args, use_reentrant=False, **kwargs)
     if kwargs or not all(isinstance(arg, torch.Tensor) for arg in args):
         pos_tensor_indices = [i for i, arg in enumerate(args) if isinstance(arg, torch.Tensor)]
@@ -121,8 +124,8 @@ def apply_activation_checkpointing(
         module: Root `nn.Module` (encoder, predictor, or composite model).
         every_n: Checkpoint every `every_n`-th block (`1` checkpoints all blocks, `2` checkpoints
             even-indexed blocks `0, 2, 4, ...`). Must be `>= 1`.
-        use_reentrant: Forwarded to `torch.utils.checkpoint.checkpoint` (default `False`, the
-            recommended non-reentrant engine).
+        use_reentrant: Request reentrant checkpointing (default `False`). Blocks with no tensor
+            input requiring gradients use non-reentrant checkpointing to preserve parameter gradients.
 
     Returns:
         `module` (mutated in-place) for convenient chaining.

@@ -245,6 +245,35 @@ def test_activation_checkpointing_deepcopy_and_ema_use_cloned_weights(
     assert count_checkpointed_blocks(enc) == 2
 
 
+@pytest.mark.parametrize("video", [False, True], ids=["image", "video"])
+def test_activation_checkpointing_reentrant_frozen_embeddings(
+    video: bool, monkeypatch: pytest.MonkeyPatch
+):
+    torch.manual_seed(5)
+    config = dict(img_size=16, patch_size=8, embed_dim=24, depth=2, heads=3)
+    if video:
+        ref = VideoViTEncoder(num_frames=4, tubelet_size=2, pos_embed_type="rope", **config)
+        ref.tubelet_embed.requires_grad_(False)
+        x = torch.randn(2, 3, 4, 16, 16)
+    else:
+        ref = ViTEncoder(use_cls_token=False, pos_embed_type="sincos", **config)
+        ref.patch_embed.requires_grad_(False)
+        x = torch.randn(2, 3, 16, 16)
+    ckpt = apply_activation_checkpointing(copy.deepcopy(ref), use_reentrant=True)
+
+    modes: list[bool] = []
+    orig_checkpoint = scaling_mod.checkpoint
+
+    def record_checkpoint(*args, use_reentrant, **kwargs):
+        modes.append(use_reentrant)
+        return orig_checkpoint(*args, use_reentrant=use_reentrant, **kwargs)
+
+    monkeypatch.setattr(scaling_mod, "checkpoint", record_checkpoint)
+    kwargs = {} if video else {"return_tokens": "patches"}
+    _assert_forward_and_grad_parity(ref, ckpt, lambda m: m(x, **kwargs)[..., 0])
+    assert modes == [False, True]
+
+
 def test_activation_checkpointing_reentrant_tracks_kwarg_tensors():
     class _KwargBlock(nn.Module):
         def __init__(self, dim: int) -> None:
