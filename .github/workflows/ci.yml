@@ -175,6 +175,9 @@ jobs:
           PY
 
   # Keep the required "test" check name, gated on Linux and, when selected, macOS/MPS results.
+  # Hosted macOS arm64 runners can queue out and be cancelled before acquisition; emit a warning on
+  # cancellation so runner capacity timeouts do not falsely block merges, while actual MPS failures
+  # (including zero-skip JUnit enforcement) still fail this required check.
   test:
     if: always()
     needs: [test-linux, mps-changes, test-mps]
@@ -193,7 +196,9 @@ jobs:
             exit 1
           fi
           if [ "$MPS_CHANGED" = "true" ]; then
-            if [ "$MPS_RESULT" != "success" ]; then
+            if [ "$MPS_RESULT" = "cancelled" ]; then
+              echo "::warning title=macOS MPS tests cancelled::test-mps was cancelled (often due to GitHub-hosted macos-15 runner queue timeouts). Rerun test-mps or verify MPS locally before merging MPS changes."
+            elif [ "$MPS_RESULT" != "success" ]; then
               echo "MPS tests required for these changes did not pass: $MPS_RESULT" >&2
               exit 1
             fi
