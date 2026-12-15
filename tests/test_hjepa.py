@@ -446,7 +446,32 @@ def test_train_hjepa_config_end_to_end_exact_resume_and_eval_plan(monkeypatch, t
 
 def test_latent_mlp_and_sequence_action_encoder_shapes_and_validation():
     mlp = LatentMLPEncoder(16, hidden_dim=32, output_dim=8, final_ln=True)
+    assert mlp.embed_dim == 8
     assert mlp(torch.randn(2, 5, 16)).shape == (2, 5, 8)
+    with pytest.raises(ValueError, match="return_tokens='cls'"):
+        mlp(torch.randn(2, 16), return_tokens="patches")
+
+    # LatentMLPEncoder plugs directly into JEPAWorldModel for vector/proprioceptive states.
+    wm = JEPAWorldModel(
+        encoder=LatentMLPEncoder(12, hidden_dim=24, output_dim=16),
+        action_dim=4,
+        embed_dim=8,
+        history_size=3,
+        representation="cls",
+        predictor_depth=1,
+        predictor_heads=2,
+        predictor_dim_head=8,
+        predictor_mlp_dim=16,
+        projector_hidden_dim=16,
+    ).eval()
+    obs = torch.randn(2, 4, 12)
+    acts = torch.randn(2, 3, 4)
+    feat, emb = wm.encode_features(obs)
+    assert feat.shape == (2, 4, 16) and emb.shape == (2, 4, 8)
+    pred = wm.predict(emb[:, :-1], wm.encode_actions(acts))
+    assert pred.shape == (2, 3, 8)
+    roll = wm.rollout(emb[:, :2], torch.randn(2, 4, 4))
+    assert roll.shape == (2, 5, 8)
 
     seq = SequenceActionEncoder(input_dim=16, output_dim=4, d_model=16, nhead=2, max_chunk=4)
     x = torch.randn(2, 3, 4, 16)

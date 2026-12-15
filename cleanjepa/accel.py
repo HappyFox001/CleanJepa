@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 from collections.abc import Iterable
 from contextlib import AbstractContextManager, nullcontext
+from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -96,19 +97,36 @@ def disable_autocast(device: torch.device) -> AbstractContextManager:
         return nullcontext()
 
 
+def _infer_param_device(params: list[Any]) -> torch.device:
+    for item in params:
+        if isinstance(item, torch.Tensor):
+            return item.device
+        if isinstance(item, dict):
+            for p in item.get("params", ()):
+                if isinstance(p, torch.Tensor):
+                    return p.device
+    return torch.device("cpu")
+
+
 def make_adamw(
-    params: Iterable[torch.nn.Parameter],
+    params: Iterable[Any],
     lr: float,
-    weight_decay: float,
-    device: torch.device,
+    weight_decay: float = 0.0,
+    device: torch.device | str | None = None,
 ) -> torch.optim.AdamW:
-    """Create AdamW with fused CUDA kernels when supported (eliminates per-tensor launch overhead)."""
-    if device.type == "cuda":
+    """Create AdamW with fused CUDA kernels when supported (eliminates per-tensor launch overhead).
+
+    Materializes `params` up front so a fused-kernel fallback never exhausts a generator such as
+    `model.parameters()`, and infers `device` from the parameters when omitted.
+    """
+    param_list = list(params)
+    dev = _infer_param_device(param_list) if device is None else torch.device(device)
+    if dev.type == "cuda":
         try:
-            return torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay, fused=True)
+            return torch.optim.AdamW(param_list, lr=lr, weight_decay=weight_decay, fused=True)
         except (TypeError, RuntimeError):
             pass
-    return torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay)
+    return torch.optim.AdamW(param_list, lr=lr, weight_decay=weight_decay)
 
 
 def maybe_compile(module: nn.Module, mode: str = "none") -> nn.Module:

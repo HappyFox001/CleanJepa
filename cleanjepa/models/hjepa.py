@@ -64,14 +64,25 @@ class LatentMLPEncoder(nn.Module):
         out_dim = input_dim if output_dim is None else int(output_dim)
         self.input_dim = int(input_dim)
         self.output_dim = out_dim
+        self.embed_dim = out_dim  # matches JEPAWorldModel's encoder contract
         self.input_norm = nn.LayerNorm(self.input_dim)
         self.fc1 = nn.Linear(self.input_dim, int(hidden_dim))
         self.act = nn.GELU()
         self.fc2 = nn.Linear(int(hidden_dim), out_dim)
         self.final_norm: nn.Module = nn.LayerNorm(out_dim) if final_ln else nn.Identity()
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """(..., input_dim) -> (..., output_dim)."""
+    def forward(
+        self, x: torch.Tensor, return_tokens: str = "cls", pool: int = 1
+    ) -> torch.Tensor:
+        """(..., input_dim) -> (..., output_dim).
+
+        Accepts `return_tokens="cls"` and `pool` so `LatentMLPEncoder` plugs directly into
+        `JEPAWorldModel(..., representation="cls")` for proprioceptive or vector-state models.
+        """
+        if return_tokens != "cls":
+            raise ValueError(
+                f"LatentMLPEncoder produces one vector per sample and only supports return_tokens='cls', got {return_tokens!r}"
+            )
         h = self.act(self.fc1(self.input_norm(x)))
         return self.final_norm(self.fc2(h))
 

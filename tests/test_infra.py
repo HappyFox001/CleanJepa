@@ -33,6 +33,33 @@ def test_accel_primitives_and_cem_clip():
     opt = make_adamw(mod.parameters(), lr=1e-3, weight_decay=1e-2, device=torch.device("cpu"))
     assert isinstance(opt, torch.optim.AdamW)
 
+    # Device and weight_decay default cleanly when omitted.
+    opt_auto = make_adamw(mod.parameters(), lr=1e-3)
+    assert isinstance(opt_auto, torch.optim.AdamW)
+    assert opt_auto.param_groups[0]["weight_decay"] == 0.0
+    assert len(opt_auto.param_groups[0]["params"]) == 2
+
+
+def test_make_adamw_preserves_generator_params_on_fused_fallback(monkeypatch):
+    """A generator passed to make_adamw must not be exhausted if fused=True raises."""
+    mod = torch.nn.Linear(4, 4)
+    real_adamw = torch.optim.AdamW
+    calls: list[dict] = []
+
+    def fake_adamw(params, **kwargs):
+        # Consume the iterable the way torch.optim.AdamW does before rejecting fused=True.
+        materialized = list(params)
+        calls.append({"n_params": len(materialized), "fused": kwargs.get("fused", False)})
+        if kwargs.get("fused"):
+            raise RuntimeError("fused unsupported on test device")
+        return real_adamw(materialized, **kwargs)
+
+    monkeypatch.setattr(torch.optim, "AdamW", fake_adamw)
+    opt = make_adamw(mod.parameters(), lr=1e-3, weight_decay=1e-4, device="cuda")
+    assert isinstance(opt, real_adamw)
+    assert calls == [{"n_params": 2, "fused": True}, {"n_params": 2, "fused": False}]
+    assert len(opt.param_groups[0]["params"]) == 2
+
     raw_u8 = torch.randint(0, 256, (2, 4, 3, 32, 32), dtype=torch.uint8)
     normed = gpu_normalize_pixels(raw_u8, img_size=28)
     assert normed.shape == (2, 4, 3, 28, 28)

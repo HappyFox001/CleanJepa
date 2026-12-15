@@ -64,29 +64,6 @@ LEFT_FOOT_GEOM = 50
 RIGHT_FOOT_GEOM = 117
 
 
-class ProprioEncoder(nn.Module):
-    """Proprioceptive state encoder wrapping `cleanjepa.LatentMLPEncoder` for `JEPAWorldModel`.
-
-    Maps `(M, obs_dim) -> (M, enc_dim)` while exposing `embed_dim` and `grid_size` so it plugs
-    directly into `cleanjepa.JEPAWorldModel(..., representation="cls")`.
-
-    Args:
-        obs_dim: Proprioceptive observation dimensionality (65 for Microduck mouth-v1 layout).
-        enc_dim: Pre-projector encoder feature width `De`.
-        hidden_dim: Hidden width of `LatentMLPEncoder`.
-    """
-
-    def __init__(self, obs_dim: int, enc_dim: int = 128, hidden_dim: int = 256):
-        super().__init__()
-        self.embed_dim = enc_dim
-        self.grid_size = 1
-        self.net = LatentMLPEncoder(obs_dim, hidden_dim=hidden_dim, output_dim=enc_dim, final_ln=False)
-
-    def forward(self, x: torch.Tensor, return_tokens: str = "cls", pool: int = 1) -> torch.Tensor:
-        """Encode proprioceptive observations: `(M, obs_dim) -> (M, enc_dim)`."""
-        return self.net(x)
-
-
 def build_proprio_world_model(
     obs_dim: int = 65,
     action_dim: int = 15,
@@ -100,13 +77,13 @@ def build_proprio_world_model(
     predictor_mlp_dim: int = 128,
     projector_hidden_dim: int = 128,
 ) -> JEPAWorldModel:
-    """Construct a compact proprioceptive `cleanjepa.JEPAWorldModel`.
+    """Construct a compact proprioceptive `cleanjepa.JEPAWorldModel` using `LatentMLPEncoder`.
 
     Args:
         obs_dim: Per-step proprioceptive observation vector width.
         action_dim: Action vector width `A`.
         enc_dim: Pre-projector encoder width `De`.
-        enc_hidden: Hidden width of `ProprioEncoder`.
+        enc_hidden: Hidden width of `LatentMLPEncoder`.
         embed_dim: Projected latent width `D`.
         history_size: Causal context window `H` of `ARPredictor`.
         predictor_depth: Number of AdaLN Transformer blocks in `ARPredictor`.
@@ -118,7 +95,7 @@ def build_proprio_world_model(
     Returns:
         Configured `cleanjepa.JEPAWorldModel`.
     """
-    encoder = ProprioEncoder(obs_dim=obs_dim, enc_dim=enc_dim, hidden_dim=enc_hidden)
+    encoder = LatentMLPEncoder(obs_dim, hidden_dim=enc_hidden, output_dim=enc_dim, final_ln=False)
     return JEPAWorldModel(
         encoder=encoder,
         action_dim=action_dim,
