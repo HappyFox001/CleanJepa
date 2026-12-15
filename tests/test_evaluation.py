@@ -99,6 +99,37 @@ def test_results_format_and_summary(tmp_path, monkeypatch, capsys):
     assert "| sigreg | 0.600 ±" in table and "(n=2)" in table
 
 
+def test_summarize_task_uncertainty(tmp_path, monkeypatch, capsys):
+    from cleanjepa.results import make_result, write_result
+
+    for i, (kind, rate) in enumerate([("single", 0.8), ("multi", 0.5), ("multi", 0.7), ("legacy", 0.4)]):
+        result = make_result(kind, {"success_rate": rate}, {"model": "a"})
+        if kind != "legacy":
+            result["uncertainty"] = {
+                "ci95": {"success_rate": [0.49, 0.94]},
+                "paired_p": {"random/success_rate": 0.03125},
+            }
+        write_result(tmp_path / f"{i}.json", result)
+
+    recipe = _load_recipe("summarize_results")
+
+    def table(*flags):
+        monkeypatch.setattr(sys, "argv", ["summarize_results.py", str(tmp_path / "*.json"), *flags])
+        recipe.main()
+        return capsys.readouterr().out
+
+    assert "| single | 0.800 (n=1) |" in table()
+    output = table("--show-task-ci")
+    assert "| kind | success_rate | p vs random/success_rate |" in output
+    assert "| single | 0.800 [0.490, 0.940] (n=1) | 0.031 |" in output
+    assert "| multi | 0.600 ± 1.271 (n=2) | – |" in output
+    assert "| legacy | 0.400 (n=1) | – |" in output
+
+    pivot = ["--pivot-row", "kind", "--pivot-col", "config.model", "--pivot-metric", "success_rate"]
+    assert "| single | 0.80 |" in table(*pivot)
+    assert "| single | 0.80 [0.49, 0.94] |" in table(*pivot, "--show-task-ci")
+
+
 def test_summarize_results_planning_table(tmp_path, monkeypatch, capsys):
     from cleanjepa.results import make_result, write_result
 
