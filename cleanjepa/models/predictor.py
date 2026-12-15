@@ -18,15 +18,50 @@ def rep_relu(x: torch.Tensor) -> torch.Tensor:
     return F.relu(x).detach() + (surrogate - surrogate.detach())
 
 
+def _temporal_batch_norm(x: torch.Tensor, norm: nn.BatchNorm1d | nn.SyncBatchNorm) -> torch.Tensor:
+    """Normalize (B, T, ..., H) over examples and patches at each time step."""
+    flat = x.flatten(0, -2)
+    steps = x.size(1)
+    if flat.size(0) == steps and isinstance(norm, nn.BatchNorm1d):
+        # A single sample per step has no within-step variance.
+        return F.batch_norm(
+            flat, norm.running_mean, norm.running_var, norm.weight, norm.bias, eps=norm.eps
+        ).reshape_as(x)
+
+    # Keep one pooled update of the inference buffers per window.
+    with torch.no_grad():
+        norm(flat)
+    # Treat (time, feature) as channels. Reuse the module so SyncBatchNorm still
+    # synchronizes each time step across ranks, with shared affine parameters.
+    grouped = x.movedim(1, -2)
+    state = {
+        "weight": norm.weight.repeat(steps),
+        "bias": norm.bias.repeat(steps),
+        "running_mean": None,
+        "running_var": None,
+        "num_batches_tracked": norm.num_batches_tracked.clone(),
+    }
+    y = torch.func.functional_call(norm, state, (grouped.reshape(-1, steps * x.size(-1)),))
+    return y.reshape_as(grouped).movedim(-2, 1)
+
+
 class MLPProjector(nn.Module):
     """Two-layer MLP projector with BatchNorm1d (prevents LayerNorm from blocking SIGReg).
 
     Args:
         act: Hidden activation, "gelu" (as in LeWM) or "silu" (the CleanJepa default before v0.2).
+        per_timestep: Normalize each time step of (B, T, ..., D) separately during training.
     """
 
     def __init__(
-        self, input_dim: int, output_dim: int, hidden_dim: int = 2048, relu_out: bool = False, act: str = "gelu"
+        self,
+        input_dim: int,
+        output_dim: int,
+        hidden_dim: int = 2048,
+        relu_out: bool = False,
+        act: str = "gelu",
+        *,
+        per_timestep: bool = False,
     ):
         super().__init__()
         if act not in ("gelu", "silu"):
@@ -38,10 +73,14 @@ class MLPProjector(nn.Module):
             nn.Linear(hidden_dim, output_dim),
         )
         self.relu_out = relu_out
+        self.per_timestep = per_timestep
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        orig_shape = x.shape[:-1]
-        y = self.net(x.reshape(-1, x.size(-1))).reshape(*orig_shape, -1)
+        if self.per_timestep and x.ndim >= 3 and self.net[1].training:
+            linear, norm, act, out = self.net
+            y = out(act(_temporal_batch_norm(linear(x), norm)))
+        else:
+            y = self.net(x.reshape(-1, x.size(-1))).reshape(*x.shape[:-1], -1)
         return rep_relu(y) if self.relu_out else y
 
 

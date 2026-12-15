@@ -96,8 +96,9 @@ LeWM (`lucas-maes/le-wm` at 8edfeb3, `config/train/lewm.yaml`, `jepa.py`, `train
   - Checkpointing: the official code uses Lightning object dumps every epoch. CleanJepa writes
     `epoch_*.pt` files with the resolved args, provenance, validation metrics, and exact resume.
   - Projector/predictor: the LeWM preset matches the official MLP widths, BatchNorm, predictor
-    depth/heads/dim-head, MLP width, and dropout. CleanJepa additionally exposes residual heads and
-    token predictors, which the `lewm` preset does not use.
+    depth/heads/dim-head, MLP width, and dropout. Both MLPs compute training statistics separately
+    at each time step to keep future frames and actions out of earlier predictions. CleanJepa also
+    exposes residual heads and token predictors, which the `lewm` preset does not use.
 
 DINO-WM (`gaoyuezhou/dino_wm` at 0a9492f, `conf/train.yaml`, `conf/predictor/vit.yaml`,
 `models/visual_world_model.py`):

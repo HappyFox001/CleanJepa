@@ -80,7 +80,8 @@ def test_cls_world_model_sigreg():
     # encode_features returns the encoder output that the projector maps to these embeddings.
     feat, emb_again = model.encode_features(pixels)
     assert torch.equal(emb_again, emb)
-    assert torch.equal(model.projector(feat.reshape(32, -1)).reshape(8, 4, 32), emb)
+    expected = torch.stack([model.projector(frame) for frame in feat.unbind(1)], dim=1)
+    torch.testing.assert_close(emb, expected)
     act = model.encode_actions(actions)
     pred = model.predict(emb[:, :3], act[:, :3])
     assert pred.shape == (8, 3, 32)
@@ -92,6 +93,36 @@ def test_cls_world_model_sigreg():
     total = loss_pred + 0.09 * loss_sig
     total.backward()
     assert enc.patch_embed.weight.grad is not None
+
+
+@pytest.mark.parametrize("representation", ["cls", "patches"])
+def test_world_model_projectors_are_causal_in_training(representation):
+    torch.manual_seed(0)
+    model = JEPAWorldModel(
+        _tiny_encoder(), action_dim=2, embed_dim=32, representation=representation, dropout=0.0, **TINY_MODEL
+    ).train()
+    pixels = torch.randn(6, 4, 3, 28, 28, requires_grad=True)
+    emb = model.encode_pixels(pixels)
+    act = model.encode_actions(torch.randn(6, 3, 2))
+    pred = model.predict(emb[:, :3], act)
+    for head in (model.projector, model.pred_head):
+        assert head.net[1].num_batches_tracked.item() == 1
+
+    # Check the prediction head at its input and both heads together at the pixels.
+    d_emb, d_pixels = torch.autograd.grad(pred[:, 0].square().sum(), (emb, pixels))
+    for grad in (d_emb, d_pixels):
+        assert grad[:, 0].count_nonzero() > 0
+        assert grad[:, 1:].count_nonzero() == 0
+
+
+def test_world_model_single_sequence_uses_running_stats():
+    model = JEPAWorldModel(_tiny_encoder(), action_dim=2, embed_dim=32, dropout=0.0, **TINY_MODEL)
+    pixels, actions = torch.randn(1, 4, 3, 28, 28), torch.randn(1, 3, 2)
+    emb = model.encode_pixels(pixels)
+    pred = model.predict(emb[:, :3], model.encode_actions(actions))
+    model.eval()
+    torch.testing.assert_close(emb, model.encode_pixels(pixels))
+    torch.testing.assert_close(pred, model.predict(emb[:, :3], model.encode_actions(actions)))
 
 
 def test_patch_world_model_residual_and_framemean_sigreg():

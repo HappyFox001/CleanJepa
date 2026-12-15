@@ -158,7 +158,9 @@ class JEPAWorldModel(nn.Module):
                 encoder.embed_dim, split_invariant, embed_dim - split_invariant, projector_hidden_dim, act=projector_act
             )
         elif use_projector:
-            self.projector = MLPProjector(encoder.embed_dim, embed_dim, projector_hidden_dim, relu_out=relu_out, act=projector_act)
+            self.projector = MLPProjector(
+                encoder.embed_dim, embed_dim, projector_hidden_dim, relu_out=relu_out, act=projector_act, per_timestep=True
+            )
         else:
             self.projector = nn.Identity()
         self.action_encoder = ActionEmbedder(action_dim, embed_dim)
@@ -194,7 +196,7 @@ class JEPAWorldModel(nn.Module):
         if head_mode == "direct":
             if predictor_head == "mlp":
                 self.pred_head: nn.Module = MLPProjector(
-                    embed_dim, embed_dim, projector_hidden_dim, relu_out=relu_out, act=projector_act
+                    embed_dim, embed_dim, projector_hidden_dim, relu_out=relu_out, act=projector_act, per_timestep=True
                 )
             else:
                 self.pred_head = nn.Linear(embed_dim, embed_dim)
@@ -256,10 +258,8 @@ class JEPAWorldModel(nn.Module):
             feat = feat.reshape(B, T, *feat.shape[1:]) if feat.ndim > 1 else feat.reshape(B, T, feat.size(-1))
             return feat, emb.reshape(B, T, self.embed_dim)
         feat = self.encoder(flat, return_tokens=self.representation, pool=self.pool)
-        emb = self.projector(feat)
-        if self.representation == "cls":
-            return feat.reshape(B, T, feat.size(-1)), emb.reshape(B, T, self.embed_dim)
-        return feat.reshape(B, T, *feat.shape[1:]), emb.reshape(B, T, feat.size(1), self.embed_dim)
+        feat = feat.reshape(B, T, *feat.shape[1:])
+        return feat, self.projector(feat)
 
     def encode_actions(self, actions: torch.Tensor) -> torch.Tensor:
         """actions: (..., action_dim) -> (..., embed_dim)."""
