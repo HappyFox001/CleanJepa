@@ -802,7 +802,12 @@ def hjepa_level_losses(
             if reg_fn is not None and reg_w > 0.0:
                 emb_reg = gather_fn(emb) if gather_fn is not None else emb
                 reg_out = reg_fn(emb_reg)
-                reg_loss = reg_out[0] if isinstance(reg_out, tuple) else reg_out
+                if isinstance(reg_out, tuple):
+                    reg_loss, reg_stats = reg_out
+                    for key, value in reg_stats.items():
+                        stats[f"{key}_l{level}"] = value.detach()
+                else:
+                    reg_loss = reg_out
                 level_loss = level_loss + reg_w * reg_loss.float()
                 stats[f"reg_loss_l{level}"] = reg_loss.detach()
 

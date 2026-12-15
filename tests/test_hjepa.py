@@ -18,6 +18,8 @@ from cleanjepa import (
     LatentMLPEncoder,
     SequenceActionEncoder,
     SIGReg,
+    SVReg,
+    VISReg,
     ViTEncoder,
     build_planner,
     decreasing_horizon_schedule,
@@ -213,7 +215,8 @@ def test_end_to_end_gradients_hwm_and_action_queue():
     assert "reg_loss_l2" not in stats_hwm and math.isfinite(loss_hwm.item())
 
 
-def test_hjepa_bf16_autocast_forward_backward_finite():
+@pytest.mark.parametrize("mixed_regs", [False, True])
+def test_hjepa_bf16_autocast_forward_backward_finite(mixed_regs):
     model = _tiny_hjepa(num_levels=2, strides=(2,), windows=(1,), queue_size=8).train()
     pixels = torch.randn(2, model.required_level1_steps(1), 3, 16, 16)
     actions = torch.randn(2, pixels.size(1), 2)
@@ -223,7 +226,7 @@ def test_hjepa_bf16_autocast_forward_backward_finite():
             model,
             encoded,
             rollout_steps=1,
-            reg_fns={1: SIGReg(num_proj=16), 2: SIGReg(num_proj=16)},
+            reg_fns={1: VISReg(), 2: SVReg()} if mixed_regs else {1: SIGReg(num_proj=16), 2: SIGReg(num_proj=16)},
             reg_weights={1: 0.09, 2: 0.09},
         )
     assert torch.isfinite(loss).all()
@@ -231,6 +234,7 @@ def test_hjepa_bf16_autocast_forward_backward_finite():
     loss.backward()
     grads = [p.grad for p in model.parameters() if p.grad is not None]
     assert grads and all(torch.isfinite(grad).all() for grad in grads)
+    assert any(p.grad is not None for p in model.upper_levels[0].encoder.parameters())
     assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.level1.encoder.parameters())
 
 
@@ -352,7 +356,8 @@ def test_hjepa_costs_sum_like_official_criterion():
         assert torch.allclose(level.goal_cost(pred, goal, cost_last_n=n, intermediate_weight=0.5), official(n, 0.5))
 
 
-def test_train_hjepa_config_end_to_end_exact_resume_and_eval_plan(monkeypatch, tmp_path):
+@pytest.mark.parametrize("mixed_regs", [False, True])
+def test_train_hjepa_config_end_to_end_exact_resume_and_eval_plan(monkeypatch, tmp_path, mixed_regs):
     train_hjepa = _load_recipe("train_hjepa")
     eval_plan = _load_recipe("eval_plan")
     monkeypatch.setattr(train_hjepa, "HDF5TrajectoryDataset", _NormalizedDataset)
@@ -371,10 +376,19 @@ def test_train_hjepa_config_end_to_end_exact_resume_and_eval_plan(monkeypatch, t
         "--batch-size", "4", "--num-workers", "0", "--epochs", "2", "--seed", "0", "--grad-clip-per-level",
     ]  # fmt: skip
 
+    if mixed_regs:
+        common.extend(["--reg", "visreg", "--upper-reg", "svreg"])
+        args = train_hjepa.parse_args(common)
+        assert args.reg_weight == args.upper_reg_weight == 0.5
+
     full_dir = tmp_path / "full"
     train_hjepa.main([*common, "--save-dir", str(full_dir)])
     rows = [json.loads(line) for line in (full_dir / "metrics.jsonl").read_text().splitlines()]
     assert len(rows) == 2 and all(math.isfinite(r["loss"]) and "val_pred_loss_l2" in r for r in rows)
+
+    if mixed_regs:
+        for key in ("visreg_scale_l1", "visreg_shape_l1", "visreg_center_l1", "svreg_floor_l2", "svreg_proj_std_l2"):
+            assert all(math.isfinite(row[key]) for row in rows)
 
     # Exact resume from epoch 1 must reproduce epoch 2 weights bit-for-bit.
     resumed_dir = tmp_path / "resumed"

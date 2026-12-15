@@ -27,8 +27,8 @@ Remaining differences from the official code:
   - Level 1 uses CleanJepa's `ViTEncoder` (CLS token) and `JEPAWorldModel`; upper levels reuse
     CleanJepa's `ARPredictor`, `MLPProjector`, and `ActionEmbedder` (no `einops` or Hydra/Lightning).
   - Single visual stream only (no proprioception fusion encoder or DROID inverse-dynamics loss).
-  - Supports CleanJepa's `SIGReg`, `RDMReg`, and `VICReg` anti-collapse regularizers in FP32 under
-    AMP, and saves standard `cleanjepa.wm/v1` (`.pt`) plus `cleanjepa/v2` (`pretrained/`) bundles.
+  - Supports CleanJepa's `SIGReg`, `RDMReg`, `VICReg`, `VISReg`, and `SVReg` in FP32 under AMP,
+    and saves standard `cleanjepa.wm/v1` (`.pt`) plus `cleanjepa/v2` (`pretrained/`) bundles.
   - Validation holds out whole episodes (or `--val-group-key` demonstration groups) from the same
     HDF5 file via `split_episodes` and evaluates deterministic center crops on every level.
 """
@@ -51,7 +51,9 @@ from cleanjepa import (
     HJEPAWorldModel,
     RDMReg,
     SIGReg,
+    SVReg,
     VICReg,
+    VISReg,
     all_gather_with_grad,
     cleanup_distributed,
     enable_determinism,
@@ -82,7 +84,7 @@ from cleanjepa.training import (
     warmup_cosine,
 )
 
-DEFAULT_REG_WEIGHT = {"sigreg": 0.09, "rdmreg": 0.5, "vicreg": 0.09, "none": 0.0}
+DEFAULT_REG_WEIGHT = {"sigreg": 0.09, "rdmreg": 0.5, "vicreg": 0.09, "visreg": 0.5, "svreg": 0.5, "none": 0.0}
 RESUME_FREE_ARGS = {
     "config", "preset", "data", "num_workers", "compile", "save_dir", "resume", "log_every",
     "keep_last", "deterministic", "val_batches", "encoder_module",
@@ -254,6 +256,10 @@ def _build_reg(name: str, quadrature: str, device: torch.device) -> nn.Module | 
         return RDMReg().to(device)
     if name == "vicreg":
         return VICReg().to(device)
+    if name == "visreg":
+        return VISReg().to(device)
+    if name == "svreg":
+        return SVReg().to(device)
     return None
 
 
