@@ -12,7 +12,16 @@ import torch
 from helpers import _exact_epps_pulley, _tiny_encoder
 from torch import nn
 
-from cleanjepa import DSReg, EMAEncoder, RDMReg, SIGReg, SVReg, VICReg, VISReg
+from cleanjepa import (
+    DSReg,
+    EMAEncoder,
+    RDMReg,
+    SIGReg,
+    SVReg,
+    VICReg,
+    VISReg,
+    all_gather_with_grad,
+)
 
 
 def test_rdmreg_vicreg_and_ema():
@@ -207,8 +216,74 @@ ddp = DistributedDataParallel(model)
 torch.manual_seed(rank)
 reg(all_gather_with_grad(ddp(x.chunk(world_size)[rank]))).backward()
 assert torch.allclose(model.weight.grad, full.weight.grad, rtol=1e-4, atol=1e-6)
+# Also verify transposed (B, V, D) multi-view tensors (as in pretrain_image.py).
+torch.manual_seed(1)
+model_mv = torch.nn.Linear(8, 8)
+full_mv = copy.deepcopy(model_mv)
+x_mv = torch.randn(3, 16, 8)  # (V, B_total, D)
+for r in range(world_size):
+    torch.manual_seed(10 + r)
+    z_full = full_mv(x_mv).transpose(0, 1)  # (B_total, V, D), non-contiguous
+    (reg(z_full) / world_size).backward()
+ddp_mv = DistributedDataParallel(model_mv)
+torch.manual_seed(10 + rank)
+z_local = ddp_mv(x_mv.chunk(world_size, dim=1)[rank]).transpose(0, 1)  # (B_local, V, D)
+assert not z_local.is_contiguous()
+reg(all_gather_with_grad(z_local)).backward()
+assert torch.allclose(model_mv.weight.grad, full_mv.weight.grad, rtol=1e-4, atol=1e-6)
 cleanup_distributed()
 """
+
+
+def test_all_gather_with_grad_uses_contiguous_buffers_for_transposed_tensor(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import torch.distributed as dist
+
+    # Matches `z.reshape(V, B, D).transpose(0, 1)` in recipes/pretrain_image.py: non-contiguous
+    # dense tensor whose transposed strides `torch.empty_like(x)` preserves unless x is contiguous.
+    V, B, D = 3, 2, 4
+    rank0 = torch.arange(V * B * D, dtype=torch.float32).reshape(V, B, D).transpose(0, 1)
+    rank1 = (torch.arange(V * B * D, dtype=torch.float32).reshape(V, B, D) + 100.0).transpose(0, 1)
+    assert not rank0.is_contiguous()
+    assert not torch.empty_like(rank0).is_contiguous()
+
+    z_local = rank0.clone().detach().requires_grad_(True)
+    assert not z_local.is_contiguous()
+    peer_flat = rank1.contiguous().reshape(-1)
+    observed_buf_contiguous: list[bool] = []
+    observed_stride_match: list[bool] = []
+
+    def _fake_all_gather(tensor_list, tensor):
+        assert tensor.is_contiguous()
+        local_flat = tensor.reshape(-1)
+        for buf, src_flat in zip(tensor_list, (local_flat, peer_flat), strict=True):
+            observed_buf_contiguous.append(buf.is_contiguous())
+            observed_stride_match.append(buf.stride() == tensor.stride())
+            # Raw flat storage copy mirroring NCCL `newLikeFlat` + `ncclAllGather`.
+            buf.as_strided((buf.numel(),), (1,)).copy_(src_flat)
+
+    def _fake_all_reduce(tensor):
+        assert tensor.is_contiguous()
+        tensor.mul_(2.0)
+
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 2)
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(dist, "all_gather", _fake_all_gather)
+    monkeypatch.setattr(dist, "all_reduce", _fake_all_reduce)
+
+    gathered = all_gather_with_grad(z_local)
+    expected = torch.cat([rank0, rank1], dim=0)
+    assert observed_buf_contiguous == [True, True]
+    assert observed_stride_match == [True, True]
+    assert torch.equal(gathered, expected)
+
+    weights = torch.arange(gathered.numel(), dtype=torch.float32).reshape_as(gathered)
+    (gathered * weights).sum().backward()
+    assert z_local.grad is not None
+    assert torch.equal(z_local.grad, 2.0 * weights[:B])
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="gloo file rendezvous is POSIX-only")

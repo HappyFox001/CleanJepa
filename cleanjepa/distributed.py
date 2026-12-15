@@ -46,8 +46,12 @@ class _AllGather(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor) -> torch.Tensor:
+        # Materialize contiguous layout before allocating receive buffers: `empty_like` preserves
+        # non-contiguous transposed strides (e.g. `(B, V, D)` multi-view tensors), which breaks
+        # NCCL `newLikeFlat` staging when paired with a contiguous send buffer.
+        x = x.contiguous()
         gathered = [torch.empty_like(x) for _ in range(dist.get_world_size())]
-        dist.all_gather(gathered, x.contiguous())
+        dist.all_gather(gathered, x)
         return torch.cat(gathered, dim=0)
 
     @staticmethod
