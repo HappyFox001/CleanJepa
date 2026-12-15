@@ -5,6 +5,9 @@ below, feed fixed random tensors (no data loading, so this measures the model an
 run `--warmup` untimed steps (which also absorbs `torch.compile`), then time `--steps` steps, each
 bracketed by CUDA synchronization.
 
+Hierarchical training (`--mode hjepa`) measures the same step with two levels, stride 2,
+CLS features, and SIGReg at each level. The model determines the required trajectory length.
+
 Planning mode (`--mode plan`): build `JEPAWorldModel` and one planner (`cem`, `mppi`, or `grad`)
 with the same flags, give it fixed random frames and a goal, warm up, then time `--steps`
 synchronized `plan()` calls. `--amp bf16` measures the planner's bf16 rollout, and the result
@@ -14,8 +17,8 @@ which captures CUDA graphs for the fixed benchmark shapes.
 Image JEPA pretraining mode (`--mode image_pretrain`, or the `--mode pretrain` alias): benchmark
 one full pretraining step for `--method ijepa` (multi-block masking + `MaskedPredictor` + EMA
 update), `--method lejepa` (multi-view GPU crops + `MLPProjector` + `SIGReg`), `--method rdmreg`
-(multi-view GPU crops + non-negative `MLPProjector` + `RDMReg`), or `--method visreg` (multi-view
-crops + `MLPProjector` + `VISReg`), reporting step ms, `images_per_s`, and peak GPU memory.
+(multi-view GPU crops + non-negative `MLPProjector` + `RDMReg`), or `--method visreg` / `--method svreg`
+(multi-view crops + `MLPProjector` + `VISReg` / `SVReg`), reporting step ms, `images_per_s`, and peak GPU memory.
 
 FP8 (`--amp fp8`, with `--fp8-recipe`) converts eligible linear layers through
 `cleanjepa.apply_fp8` before compilation. It needs the optional `torchao` dependency; without it
@@ -61,10 +64,13 @@ import torch.nn.functional as F
 from cleanjepa import (
     FP8_RECIPES,
     EMAEncoder,
+    HierarchicalLevel,
+    HJEPAWorldModel,
     JEPAWorldModel,
     MLPProjector,
     RDMReg,
     SIGReg,
+    SVReg,
     VideoViTEncoder,
     VISReg,
     ViTEncoder,
@@ -72,6 +78,7 @@ from cleanjepa import (
     build_planner,
     enable_fast_math,
     gpu_normalize_pixels,
+    hjepa_level_losses,
     make_adamw,
     maybe_compile,
     run_metadata,
@@ -86,7 +93,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument(
         "--mode",
-        choices=["train", "plan", "pretrain", "image_pretrain", "video_pretrain"],
+        choices=["train", "hjepa", "plan", "pretrain", "image_pretrain", "video_pretrain"],
         default="train",
         help="What to time (default: train). `pretrain` aliases image_pretrain.",
     )
@@ -133,7 +140,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="plan mode: compile the CEM/MPPI rollout (CUDA; eager on CPU).")  # fmt: skip
     p.add_argument(
         "--method",
-        choices=["ijepa", "lejepa", "rdmreg", "visreg"],
+        choices=["ijepa", "lejepa", "rdmreg", "visreg", "svreg"],
         default="ijepa",
         help="image_pretrain mode: pretraining method (default: ijepa).",
     )
@@ -171,7 +178,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--num-proj",
         type=int,
         default=1024,
-        help="image_pretrain lejepa/rdmreg: random projections for SIGReg/RDMReg.",
+        help="Number of random projections for image pretraining and H-JEPA regularizers.",
     )
     p.add_argument(
         "--use-triton",
@@ -330,9 +337,11 @@ def _benchmark_image_pretrain(
             reg = SIGReg(num_proj=args.num_proj, use_triton=args.use_triton).to(device)
         elif args.method == "rdmreg":
             reg = RDMReg(num_proj=args.num_proj).to(device)
+        elif args.method == "svreg":
+            reg = SVReg(num_proj=args.num_proj).to(device)
         else:
             reg = VISReg(num_proj=args.num_proj).to(device)
-        reg_weight = {"lejepa": 0.05, "rdmreg": 0.5, "visreg": 0.5}[args.method]
+        reg_weight = {"lejepa": 0.05, "rdmreg": 0.5, "visreg": 0.5, "svreg": 0.5}[args.method]
         enc_run = maybe_compile(encoder, args.compile)
         proj_run = maybe_compile(projector, args.compile)
         params = list(encoder.parameters()) + list(projector.parameters())
@@ -504,6 +513,8 @@ def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     if args.steps < 1:
         raise SystemExit("--steps must be at least 1.")
+    if args.mode == "hjepa" and args.rep != "cls":
+        raise SystemExit("--mode hjepa requires --rep cls.")
     if args.mode == "plan" and args.amp in ("fp16", "fp8"):
         raise SystemExit("--mode plan supports --amp none or bf16; fp16/fp8 are training-only options here.")
     torch.manual_seed(0)
@@ -555,24 +566,42 @@ def main(argv: list[str] | None = None) -> None:
         predictor_dim_head=args.pred_dim_head, predictor_mlp_dim=args.pred_mlp_dim,
         projector_hidden_dim=args.projector_hidden_dim,
     ).to(device)  # fmt: skip
+    if args.mode == "hjepa":
+        upper = HierarchicalLevel(
+            input_dim=args.embed_dim, embed_dim=args.embed_dim, history_size=args.history_size,
+            predictor_depth=args.pred_depth, predictor_heads=args.pred_heads,
+            predictor_dim_head=args.pred_dim_head, predictor_mlp_dim=args.pred_mlp_dim,
+            projector_hidden_dim=args.projector_hidden_dim,
+        )
+        model = HJEPAWorldModel(model, [upper]).to(device)
     model = _maybe_apply_fp8(model, args)
-    model.encoder = maybe_compile(model.encoder, args.compile)
-    model.predictor = maybe_compile(model.predictor, args.compile)
+    level1 = model.level1 if args.mode == "hjepa" else model
+    level1.encoder = maybe_compile(level1.encoder, args.compile)
+    level1.predictor = maybe_compile(level1.predictor, args.compile)
 
-    if args.mode == "train":
-        sigreg = SIGReg().to(device)
+    if args.mode in ("train", "hjepa"):
+        if args.mode == "hjepa":
+            T = model.required_level1_steps(rollout_steps=1)
+            regs = {level: SIGReg(num_proj=args.num_proj).to(device) for level in (1, 2)}
+        else:
+            T = args.history_size + 1
+            sigreg = SIGReg().to(device)
         optimizer = make_adamw(model.parameters(), lr=5e-5, weight_decay=1e-3, device=device)
         scaler = torch.amp.GradScaler("cuda", enabled=args.amp == "fp16") if cuda else None
 
-        T = args.history_size + 1
         pixels = torch.randn(args.batch_size, T, 3, args.img_size, args.img_size, device=device)
         actions = torch.randn(args.batch_size, T, args.action_dim, device=device)
 
         def train_step() -> None:
             with _autocast_ctx(device, dtype, args.amp != "none"):
-                emb = model.encode_pixels(pixels)
-                pred = model.predict(emb[:, : args.history_size], model.encode_actions(actions)[:, : args.history_size])
-                loss = (pred.float() - emb[:, 1:].float()).pow(2).mean() + 0.09 * sigreg(emb)
+                if args.mode == "hjepa":
+                    encoded = model.encode_hierarchical(pixels, actions, rollout_steps=1)
+                    loss, _ = hjepa_level_losses(model, encoded, reg_fns=regs, reg_weights={1: 0.09, 2: 0.09})
+                else:
+                    emb = model.encode_pixels(pixels)
+                    history = slice(None, args.history_size)
+                    pred = model.predict(emb[:, history], model.encode_actions(actions)[:, history])
+                    loss = (pred.float() - emb[:, 1:].float()).pow(2).mean() + 0.09 * sigreg(emb)
             optimizer.zero_grad(set_to_none=True)
             if scaler is not None and scaler.is_enabled():
                 scaler.scale(loss).backward()
@@ -584,13 +613,14 @@ def main(argv: list[str] | None = None) -> None:
 
         times = measure(train_step)
         times_t = torch.tensor(times)
+        median_ms = times_t.quantile(0.5).item()
         result = {
-            "mode": "train",
+            "mode": args.mode,
             "config": vars(args),
-            "median_ms": round(times_t.median().item(), 2),
+            "median_ms": round(median_ms, 2),
             "p10_ms": round(times_t.quantile(0.1).item(), 2),
             "p90_ms": round(times_t.quantile(0.9).item(), 2),
-            "trajectories_per_s": round(args.batch_size / (times_t.median().item() / 1000), 1),
+            "trajectories_per_s": round(args.batch_size / (median_ms / 1000), 1),
             "peak_memory_mb": round(torch.cuda.max_memory_allocated() / 2**20, 1) if cuda else None,
             "params_m": round(sum(p.numel() for p in model.parameters()) / 1e6, 2),
             "provenance": run_metadata(device),

@@ -169,10 +169,11 @@ def test_bench_speed_plan_mode_rejects_training_only_amp(monkeypatch, amp):
         _load_recipe("bench_speed").main()
 
 
-def test_bench_speed_pretrain_visreg_protocol(monkeypatch, tmp_path):
+@pytest.mark.parametrize("method", ["visreg", "svreg"])
+def test_bench_speed_pretrain_reg_protocol(monkeypatch, tmp_path, method):
     out = tmp_path / "bench_pretrain.json"
     argv = [
-        "bench_speed.py", "--mode", "pretrain", "--method", "visreg",
+        "bench_speed.py", "--mode", "pretrain", "--method", method, "--device", "cpu",
         "--img-size", "16", "--patch-size", "8", "--embed-dim", "16", "--enc-depth", "1",
         "--enc-heads", "2", "--pred-dim", "16", "--pred-depth", "1", "--pred-heads", "2",
         "--num-global-views", "2", "--num-local-views", "2", "--num-proj", "8",
@@ -181,9 +182,32 @@ def test_bench_speed_pretrain_visreg_protocol(monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "argv", argv)
     _load_recipe("bench_speed").main()
     result = json.loads(out.read_text())
-    assert result["mode"] == "pretrain" and result["method"] == "visreg"
+    assert result["mode"] == "pretrain" and result["method"] == method
     assert result["p10_ms"] <= result["median_ms"] <= result["p90_ms"]
     assert "images_per_s" in result and "provenance" in result
+
+
+@pytest.mark.parametrize("amp", ["none", "bf16"])
+def test_bench_speed_hjepa_protocol(tmp_path, amp):
+    out = tmp_path / "hjepa.json"
+    args = [
+        "--mode", "hjepa", "--device", "cpu", "--amp", amp,
+        "--img-size", "16", "--patch-size", "8", "--embed-dim", "16", "--enc-depth", "1",
+        "--enc-heads", "2", "--pred-depth", "1", "--pred-heads", "2", "--pred-dim-head", "8",
+        "--pred-mlp-dim", "32", "--projector-hidden-dim", "32", "--num-proj", "8",
+        "--batch-size", "2", "--warmup", "0", "--steps", "2", "--out", str(out),
+    ]  # fmt: skip
+    _load_recipe("bench_speed").main(args)
+    result = json.loads(out.read_text())
+    assert result["mode"] == "hjepa" and result["config"]["amp"] == amp
+    assert 0 < result["p10_ms"] <= result["median_ms"] <= result["p90_ms"]
+    assert result["trajectories_per_s"] > 0 and result["params_m"] > 0
+    assert result["peak_memory_mb"] is None and "provenance" in result
+
+
+def test_bench_speed_hjepa_requires_cls():
+    with pytest.raises(SystemExit, match="--rep cls"):
+        _load_recipe("bench_speed").main(["--mode", "hjepa", "--rep", "patches"])
 
 
 def test_bench_speed_fp8_missing_torchao(monkeypatch):
