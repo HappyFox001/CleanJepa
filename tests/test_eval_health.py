@@ -11,7 +11,9 @@ import torch
 from helpers import _load_recipe, _tiny_encoder
 
 from cleanjepa import (
+    HJEPAWorldModel,
     JEPAWorldModel,
+    LeWAM,
     VideoViTEncoder,
     ViTEncoder,
     file_fingerprint,
@@ -19,7 +21,7 @@ from cleanjepa import (
     noise_invariance,
     rollout_drift,
 )
-from cleanjepa.checkpoint import save_world_model
+from cleanjepa.checkpoint import build_world_model, save_world_model
 from cleanjepa.hub import save_pretrained
 from cleanjepa.training import export_pretrained_bundle
 
@@ -343,3 +345,65 @@ def test_eval_health_real_data_validation_errors(tmp_path: Path) -> None:
     bundle = save_pretrained(encoder, tmp_path / "enc", enc_cfg, kind="encoder")
     with pytest.raises(SystemExit, match="--held-out"):
         _recipe_run(tmp_path, bundle, "--data", str(h5_path), "--held-out", "--device", "cpu")
+
+
+def _health_pt_and_v2_round_trip(tmp_path, model, args, stats, *, img_size, frames, action_dim):
+    eval_health = _load_recipe("eval_health")
+    assert eval_health._history_size(model) == model.history_size
+    assert eval_health._action_dim(model) == action_dim
+    pt = tmp_path / "model.pt"
+    save_world_model(pt, model, args, stats)
+    v2 = export_pretrained_bundle(
+        model, tmp_path / "v2", args, kind="world_model", metadata={"action_stats": stats}
+    )
+    results = []
+    for name, ckpt in (("pt", pt), ("v2", v2)):
+        out = tmp_path / f"{name}.json"
+        eval_health.main(
+            ["--ckpt", str(ckpt), "--synthetic-video", "--num-samples", "4", "--frames", str(frames),
+             "--img-size", str(img_size), "--batch-size", "2", "--device", "cpu", "--out", str(out)]
+        )  # fmt: skip
+        results.append(json.loads(out.read_text()))
+    pt_result, v2_result = results
+    assert pt_result["kind"] == v2_result["kind"] == "health_world_model"
+    assert "rollout/identity_mse_step_1" in pt_result["metrics"]
+    assert "random/geometry/effective_rank" in pt_result["metrics"]
+    assert all(math.isfinite(value) for value in pt_result["metrics"].values())
+    assert set(pt_result["metrics"]) == set(v2_result["metrics"])
+    for key, value in pt_result["metrics"].items():
+        assert v2_result["metrics"][key] == pytest.approx(value, abs=1e-6), key
+
+
+def test_eval_health_hjepa_pt_and_v2_paths(tmp_path):
+    args = {
+        "arch": "hjepa", "encoder": "vit", "img_size": 16, "patch_size": 4, "embed_dim": 16,
+        "enc_depth": 1, "enc_heads": 4, "history_size": 3, "head": "direct", "pred_depth": 1,
+        "pred_heads": 4, "pred_dim_head": 8, "pred_mlp_dim": 32, "projector_hidden": 32,
+        "num_levels": 2, "strides": [2], "windows": [1], "upper_embed_dim": 16,
+        "upper_action_dim": 4, "upper_history_size": 3, "upper_encoder": "latent_mlp",
+        "upper_encoder_hidden": 32, "upper_pred_depth": 1, "upper_pred_heads": 4,
+        "upper_pred_mlp_dim": 32, "action_encoder_dim": 16, "action_encoder_heads": 2,
+        "action_encoder_layers": 1, "action_queue_size": 16, "reg": "sigreg", "frameskip": 1,
+    }  # fmt: skip
+    model = build_world_model(args, action_dim=2).eval()
+    assert isinstance(model, HJEPAWorldModel)
+    stats = {"mean": torch.zeros(2), "std": torch.ones(2)}
+    _health_pt_and_v2_round_trip(
+        tmp_path, model, args, stats, img_size=16, frames=4, action_dim=2
+    )
+
+
+def test_eval_health_lewam_pt_and_v2_paths(tmp_path):
+    args = {
+        "arch": "lewam", "embed_dim": 32, "enc_depth": 1, "enc_heads": 4, "img_size": 28,
+        "patch_size": 7, "frameskip": 2, "z_dim": 16, "proj_hidden": 32, "d_model": 16,
+        "n_heads": 2, "depth": 1, "dropout": 0.0, "n_flow_steps": 2, "num_actions_pred": 4,
+        "num_states_pred": 1, "history_size": 2, "goal_type": "sampled", "action_head": "flow",
+        "state_head": "mse", "flow_alpha_act": 1.0, "flow_alpha_state": 1.0, "h_max": 10,
+    }  # fmt: skip
+    model = build_world_model(args, action_dim=3).eval()
+    assert isinstance(model, LeWAM)
+    stats = {"mean": torch.zeros(3), "std": torch.ones(3)}
+    _health_pt_and_v2_round_trip(
+        tmp_path, model, args, stats, img_size=28, frames=4, action_dim=6
+    )
