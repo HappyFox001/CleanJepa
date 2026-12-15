@@ -13,6 +13,7 @@ from torch import nn
 from cleanjepa import (
     ACPredictor,
     ARPredictor,
+    EMAEncoder,
     JEPAWorldModel,
     SIGReg,
     TokenPredictor,
@@ -188,6 +189,104 @@ def test_activation_checkpointing_skips_checkpoint_in_eval_mode(monkeypatch: pyt
     model.eval()
     _ = model(torch.randn(1, 3, 16, 16))
     assert calls == []
+
+
+@pytest.mark.parametrize("use_reentrant", [False, True])
+def test_activation_checkpointing_deepcopy_and_ema_use_cloned_weights(
+    use_reentrant: bool, monkeypatch: pytest.MonkeyPatch
+):
+    torch.manual_seed(3)
+    enc = ViTEncoder(img_size=16, patch_size=8, embed_dim=16, depth=2, heads=2, dropout=0.0)
+    ref_init = copy.deepcopy(enc).eval()
+    apply_activation_checkpointing(enc, every_n=1, use_reentrant=use_reentrant)
+
+    # README workflow: EMAEncoder(enc) deep-copies an already-checkpointed encoder.
+    ema = EMAEncoder(enc)
+    cloned = copy.deepcopy(enc)
+    x = torch.randn(2, 3, 16, 16)
+
+    with torch.no_grad():
+        expected_init = ref_init(x, return_tokens="patches")
+        # Mutate the online encoder after copying; EMA and deepcopy must stay untouched.
+        for param in enc.parameters():
+            param.add_(1.5)
+        ema_out = ema(x, return_tokens="patches")
+        assert torch.allclose(ema_out, expected_init, atol=1e-6, rtol=1e-6)
+        assert not torch.allclose(enc.eval()(x, return_tokens="patches"), ema_out, atol=1e-3)
+
+    # EMA target stays in eval mode and skips checkpointing even while `enc` is in train mode.
+    enc.train()
+    orig_checkpoint = scaling_mod.checkpoint
+    calls: list[int] = []
+
+    def _spy_checkpoint(*args, **kwargs):
+        calls.append(1)
+        return orig_checkpoint(*args, **kwargs)
+
+    monkeypatch.setattr(scaling_mod, "checkpoint", _spy_checkpoint)
+    with torch.enable_grad():
+        _ = ema.target(x, return_tokens="patches")
+    assert calls == []
+
+    # Independent training of the deep-copied model populates only its own gradients.
+    enc.zero_grad(set_to_none=True)
+    cloned.train()
+    cloned.zero_grad(set_to_none=True)
+    x_train = x.clone().requires_grad_(True)
+    cloned(x_train, return_tokens="patches").square().mean().backward()
+    assert len(calls) == 2
+    assert all(p.grad is not None for p in cloned.blocks.parameters())
+    assert all(p.grad is None for p in enc.parameters())
+
+    # Removing checkpointing on the clone leaves the original wrapped.
+    remove_activation_checkpointing(cloned)
+    assert count_checkpointed_blocks(cloned) == 0
+    assert count_checkpointed_blocks(enc) == 2
+
+
+def test_activation_checkpointing_reentrant_tracks_kwarg_tensors():
+    class _KwargBlock(nn.Module):
+        def __init__(self, dim: int) -> None:
+            super().__init__()
+            self.proj = nn.Linear(dim, dim)
+
+        def forward(self, x: torch.Tensor, *, cond: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
+            return self.proj(x) + scale * cond
+
+    class _KwargNet(nn.Module):
+        def __init__(self, dim: int) -> None:
+            super().__init__()
+            self.cond_proj = nn.Linear(dim, dim)
+            self.blocks = nn.ModuleList([_KwargBlock(dim), _KwargBlock(dim)])
+
+        def forward(self, x: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+            cond = self.cond_proj(c)
+            for block in self.blocks:
+                x = block(x, cond=cond, scale=0.5)
+            return x
+
+    torch.manual_seed(4)
+    ref = _KwargNet(8)
+    ckpt = copy.deepcopy(ref)
+    apply_activation_checkpointing(ckpt, every_n=1, use_reentrant=True)
+
+    # Non-grad positional input + shared non-leaf grad-requiring kwarg tensor across 2 blocks.
+    x = torch.randn(3, 8)
+    c_ref = torch.randn(3, 8, requires_grad=True)
+    c_ckpt = c_ref.detach().clone().requires_grad_(True)
+
+    ref_out = ref(x, c_ref)
+    ckpt_out = ckpt(x, c_ckpt)
+    assert ckpt_out.requires_grad
+    assert torch.allclose(ref_out, ckpt_out, atol=1e-6, rtol=1e-6)
+
+    ref_out.square().mean().backward()
+    ckpt_out.square().mean().backward()
+    assert c_ckpt.grad is not None
+    assert torch.allclose(c_ref.grad, c_ckpt.grad, atol=1e-6, rtol=1e-6)
+    for (name, p_r), (_, p_c) in zip(ref.named_parameters(), ckpt.named_parameters(), strict=True):
+        assert p_c.grad is not None, f"Missing grad for {name}"
+        assert torch.allclose(p_r.grad, p_c.grad, atol=1e-6, rtol=1e-6)
 
 
 def test_apply_fsdp2_version_guard_and_bottom_up_sharding(monkeypatch: pytest.MonkeyPatch):

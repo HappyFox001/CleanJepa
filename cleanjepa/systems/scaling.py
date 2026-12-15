@@ -7,6 +7,7 @@ models (`ViTEncoder`, `VideoViTEncoder`, `MaskedPredictor`, `ARPredictor`, `Toke
 
 from __future__ import annotations
 
+import types
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -17,6 +18,7 @@ from torch.utils.checkpoint import checkpoint
 _BLOCK_LIST_ATTRS = ("blocks", "layers")
 _ORIG_FWD_ATTR = "_cleanjepa_ckpt_orig_forward"
 _CKPT_FLAG_ATTR = "_cleanjepa_checkpointed"
+_CKPT_REENTRANT_ATTR = "_cleanjepa_ckpt_use_reentrant"
 
 
 def _iter_transformer_block_lists(module: nn.Module) -> Iterator[nn.ModuleList]:
@@ -32,43 +34,70 @@ def _iter_transformer_block_lists(module: nn.Module) -> Iterator[nn.ModuleList]:
                     yield candidate
 
 
-def _unwrap_block(block: nn.Module) -> None:
-    """Restore a checkpoint-wrapped block's original `forward` method if wrapped."""
+def _resolve_orig_forward(block: nn.Module) -> Callable[..., Any]:
+    """Return `block`'s unwrapped forward callable bound to `block`."""
     orig = getattr(block, _ORIG_FWD_ATTR, None)
     if orig is not None:
-        block.forward = orig  # type: ignore[method-assign]
-        delattr(block, _ORIG_FWD_ATTR)
-    if hasattr(block, _CKPT_FLAG_ATTR):
-        delattr(block, _CKPT_FLAG_ATTR)
+        return orig
+    cls_forward = type(block).forward
+    get = getattr(cls_forward, "__get__", None)
+    return get(block, type(block)) if callable(get) else cls_forward
+
+
+def _checkpointed_forward(self: nn.Module, *args: Any, **kwargs: Any) -> Any:
+    """Bound-method forward wrapper that stays bound to `self` across `copy.deepcopy`."""
+    orig_forward = _resolve_orig_forward(self)
+    # Skip checkpoint overhead during eval or no_grad inference (probing, rollouts, planning).
+    if not self.training or not torch.is_grad_enabled():
+        return orig_forward(*args, **kwargs)
+    use_reentrant = bool(getattr(self, _CKPT_REENTRANT_ATTR, False))
+    if not use_reentrant:
+        return checkpoint(orig_forward, *args, use_reentrant=False, **kwargs)
+    if kwargs or not all(isinstance(arg, torch.Tensor) for arg in args):
+        pos_tensor_indices = [i for i, arg in enumerate(args) if isinstance(arg, torch.Tensor)]
+        kw_tensor_keys = [k for k, val in kwargs.items() if isinstance(val, torch.Tensor)]
+        tensor_args = (
+            *(args[i] for i in pos_tensor_indices),
+            *(kwargs[k] for k in kw_tensor_keys),
+        )
+        n_pos = len(pos_tensor_indices)
+
+        def _reentrant_call(*t_args: torch.Tensor) -> Any:
+            rebuilt_args = list(args)
+            for idx, val in zip(pos_tensor_indices, t_args[:n_pos], strict=True):
+                rebuilt_args[idx] = val
+            rebuilt_kwargs = dict(kwargs)
+            for key, val in zip(kw_tensor_keys, t_args[n_pos:], strict=True):
+                rebuilt_kwargs[key] = val
+            return orig_forward(*rebuilt_args, **rebuilt_kwargs)
+
+        return checkpoint(_reentrant_call, *tensor_args, use_reentrant=True)
+    return checkpoint(orig_forward, *args, use_reentrant=True)
+
+
+def _unwrap_block(block: nn.Module) -> None:
+    """Restore a checkpoint-wrapped block's original `forward` method if wrapped."""
+    if getattr(block, _CKPT_FLAG_ATTR, False):
+        orig = getattr(block, _ORIG_FWD_ATTR, None)
+        if orig is not None:
+            block.forward = orig  # type: ignore[method-assign]
+        else:
+            block.__dict__.pop("forward", None)
+    for attr in (_ORIG_FWD_ATTR, _CKPT_FLAG_ATTR, _CKPT_REENTRANT_ATTR):
+        if attr in block.__dict__:
+            delattr(block, attr)
 
 
 def _wrap_block(block: nn.Module, *, use_reentrant: bool) -> None:
     """Wrap `block.forward` with `checkpoint` while preserving `state_dict` keys."""
-    orig_forward = getattr(block, _ORIG_FWD_ATTR, None)
-    if orig_forward is None:
-        orig_forward = block.forward
-        setattr(block, _ORIG_FWD_ATTR, orig_forward)
-
-    def _checkpointed_forward(*args: Any, **kwargs: Any) -> Any:
-        # Skip checkpoint overhead during eval or no_grad inference (probing, rollouts, planning).
-        if not block.training or not torch.is_grad_enabled():
-            return orig_forward(*args, **kwargs)
-        if not use_reentrant:
-            return checkpoint(orig_forward, *args, use_reentrant=False, **kwargs)
-        if kwargs or not all(isinstance(arg, torch.Tensor) for arg in args):
-            tensor_indices = [i for i, arg in enumerate(args) if isinstance(arg, torch.Tensor)]
-            tensor_args = tuple(args[i] for i in tensor_indices)
-
-            def _reentrant_call(*t_args: torch.Tensor) -> Any:
-                rebuilt = list(args)
-                for idx, val in zip(tensor_indices, t_args, strict=True):
-                    rebuilt[idx] = val
-                return orig_forward(*rebuilt, **kwargs)
-
-            return checkpoint(_reentrant_call, *tensor_args, use_reentrant=True)
-        return checkpoint(orig_forward, *args, use_reentrant=True)
-
-    block.forward = _checkpointed_forward  # type: ignore[method-assign]
+    if not getattr(block, _CKPT_FLAG_ATTR, False):
+        # Preserve any pre-existing instance-level `forward` override; for standard class methods
+        # store None so `_resolve_orig_forward` binds `type(self).forward` dynamically.
+        setattr(block, _ORIG_FWD_ATTR, block.__dict__.get("forward"))
+    setattr(block, _CKPT_REENTRANT_ATTR, bool(use_reentrant))
+    # Bind a module-level function via MethodType (not a closure) so `copy.deepcopy` (e.g.
+    # `EMAEncoder(enc)`) rebinds `self` to the cloned block instead of executing the original.
+    block.forward = types.MethodType(_checkpointed_forward, block)  # type: ignore[method-assign]
     setattr(block, _CKPT_FLAG_ATTR, True)
 
 
