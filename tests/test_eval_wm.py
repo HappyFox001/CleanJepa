@@ -292,7 +292,7 @@ def test_eval_plan_swm_dry_run_and_closed_loop(monkeypatch, tmp_path, capsys):
         run("real", "3", "--dry-run")
     with pytest.raises(SystemExit, match="synthetic"):
         run("synthetic", "2", "--dry-run")
-    model = types.SimpleNamespace(action_encoder=types.SimpleNamespace(net=[types.SimpleNamespace(in_features=10)]))
+    model = types.SimpleNamespace(action_dim=10)
     world = types.SimpleNamespace(action_dim=2, action_block=5)
     eval_plan.check_compatible({"frameskip": 5}, model, world)
     with pytest.raises(SystemExit, match="frameskip"):
