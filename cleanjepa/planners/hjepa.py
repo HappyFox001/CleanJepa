@@ -375,8 +375,10 @@ class HierarchicalPlanner:
             goal_target: `(B, 1, T_g, D)` target embedding(s).
         """
         window = min(max(1, int(cost_last_n)), pred_states.size(2))
+        if goal_target.size(2) > 1:  # A multi-step target is scored step by step over its own length at most.
+            window = min(window, goal_target.size(2))
         pred_tail = pred_states[:, :, -window:, :]
-        goal_tail = goal_target if goal_target.size(2) == 1 else goal_target[:, :, -window:, :]
+        goal_tail = goal_target[:, :, -window:, :]
         cost = (pred_tail - goal_tail.expand_as(pred_tail)).square()
         if self.intermediate_cost_weight != 1.0 and window > 1:
             weights = cost.new_ones(window)

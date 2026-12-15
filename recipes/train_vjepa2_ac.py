@@ -15,8 +15,8 @@ facebookresearch/vjepa2, `app/vjepa_droid/train.py` with `configs/train/vitg16/d
     the goal frame's tokens (`VJEPA2ACWorldModel.goal_cost`), through `build_planner`.
 
 Frozen encoders (--encoder):
-  - vjepa: a `VideoViTEncoder`, from the EMA target of a `recipes/train_vjepa.py` checkpoint with
-    --encoder-ckpt. Each frame is repeated over one tubelet, as the official code does with the
+  - vjepa: a `VideoViTEncoder`, from the EMA target (or the online encoder, for objectives without
+    one) of a `recipes/pretrain_video.py` checkpoint with --encoder-ckpt. Each frame is repeated over one tubelet, as the official code does with the
     V-JEPA 2 encoder; the positional embedding of the first tubelet slot is kept.
   - vit: the `ViTEncoder` of a `recipes/train_wm.py` checkpoint, its patch tokens before the projector.
   - dinov2: a frozen DINOv2 backbone from torch.hub (`FrozenDINOv2Encoder`).
@@ -74,6 +74,7 @@ from cleanjepa import (
     maybe_compile,
     run_metadata,
 )
+from cleanjepa import build_encoder as build_registered_encoder
 from cleanjepa.data import HDF5TrajectoryDataset, episode_groups, resolve_data, split_episodes
 from cleanjepa.training import (
     append_jsonl,
@@ -111,7 +112,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--val-batches", type=int, default=20)
     # Frozen encoder
     p.add_argument("--encoder", choices=["vjepa", "vit", "dinov2"], default="vjepa")
-    p.add_argument("--encoder-ckpt", type=str, default=None, help="train_vjepa.py (vjepa) or train_wm.py (vit) checkpoint.")
+    p.add_argument("--encoder-ckpt", type=str, default=None, help="pretrain_video.py (vjepa) or train_wm.py (vit) checkpoint.")
     p.add_argument("--dinov2-model", type=str, default="dinov2_vits14")
     p.add_argument("--img-size", type=int, default=224, help="Random or DINOv2 encoders.")
     p.add_argument("--patch-size", type=int, default=14, help="Random encoders.")
@@ -172,13 +173,13 @@ def build_encoder(args: argparse.Namespace) -> nn.Module:
         return ViTEncoder(args.img_size, args.patch_size, embed_dim=args.enc_dim, depth=args.enc_depth, heads=args.enc_heads)
     if args.encoder_ckpt:
         ckpt = torch.load(args.encoder_ckpt, map_location="cpu")
-        cfg = ckpt["args"]
+        cfg = dict(ckpt["config"]["encoder"])
         args.img_size = cfg["img_size"]
-        enc = VideoViTEncoder(cfg["tubelet_size"], cfg["img_size"], cfg["patch_size"], cfg["tubelet_size"],
-                              embed_dim=cfg["embed_dim"], depth=cfg["depth"], heads=cfg["heads"])  # fmt: skip
-        state = dict(ckpt["target"])
-        # Single frames fill one tubelet slot: keep the positional embedding of the first slot.
-        state["pos_embed"] = state["pos_embed"][:, : enc.num_tokens]
+        # Single frames fill one tubelet slot, so the encoder is rebuilt with one temporal position.
+        enc = build_registered_encoder({**cfg, "encoder": "video_vit", "num_frames": cfg["tubelet_size"]})
+        state = dict(ckpt.get("target") or ckpt["encoder"])
+        if "pos_embed" in state:  # Learned or sincos: keep the positional embedding of the first slot.
+            state["pos_embed"] = state["pos_embed"][:, : enc.num_tokens]
         enc.load_state_dict(state)
         return enc
     return VideoViTEncoder(args.tubelet_size, args.img_size, args.patch_size, args.tubelet_size,

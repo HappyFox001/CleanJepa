@@ -10,6 +10,7 @@ from helpers import _held_out_group, _load_recipe, _replay_toy_data, _toy_args
 
 from cleanjepa import ACPredictor, VideoViTEncoder, VJEPA2ACWorldModel, from_pretrained
 from cleanjepa.checkpoint import load_world_model
+from cleanjepa.configs import EncoderConfig, TrainConfig, to_dict
 
 TINY_AC_ARGS = [
     "--img-size", "16", "--patch-size", "4", "--enc-dim", "16", "--enc-depth", "1", "--enc-heads", "2", "--pred-dim", "24",
@@ -63,6 +64,7 @@ def test_vjepa2_ac_recipe_trains_resumes_exactly_and_plans(tmp_path):
     assert all(torch.equal(value, loaded.state_dict()[key]) for key, value in full["model"].items())
     reloaded = from_pretrained(epoch)
     assert isinstance(reloaded, VJEPA2ACWorldModel)
+    assert _load_recipe("eval_plan").model_action_dim(reloaded) == 2  # frameskip 1 x 2-D toy actions
     pixels = torch.randn(2, 4, 3, 16, 16)
     actions = torch.randn(2, 4, 2)
     with torch.no_grad():
@@ -148,16 +150,18 @@ def test_vjepa2_ac_recipe_loads_a_vjepa_encoder_checkpoint(tmp_path):
     enc_ckpt = tmp_path / "vjepa_epoch_01.pt"
     torch.save(
         {
+            # The checkpoint layout of recipes/pretrain_video.py: the resolved TrainConfig and both encoders.
+            "format": "cleanjepa.pretrain_video/v1",
+            "config": to_dict(
+                TrainConfig(
+                    encoder=EncoderConfig(
+                        name="video_vit", num_frames=4, tubelet_size=2, img_size=16, patch_size=4,
+                        embed_dim=16, depth=1, heads=2,
+                    )
+                )
+            ),
+            "encoder": {k: torch.zeros_like(v) for k, v in vjepa_enc.state_dict().items()},
             "target": vjepa_enc.state_dict(),
-            "args": {
-                "num_frames": 4,
-                "tubelet_size": 2,
-                "img_size": 16,
-                "patch_size": 4,
-                "embed_dim": 16,
-                "depth": 1,
-                "heads": 2,
-            },
         },
         enc_ckpt,
     )

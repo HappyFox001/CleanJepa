@@ -355,6 +355,11 @@ def test_hjepa_costs_sum_like_official_criterion():
         level = model.upper_levels[0]
         assert torch.allclose(level.goal_cost(pred, goal, cost_last_n=n, intermediate_weight=0.5), official(n, 0.5))
 
+    # A two-step target with cost_last_n = 3 scores the last two predicted steps against it.
+    goal2 = torch.randn(2, 1, 2, 16)
+    expected = ((pred[:, :, -2:] - goal2).square() * torch.tensor([0.5, 1.0]).reshape(1, 1, 2, 1)).sum(dim=(-2, -1))
+    assert torch.allclose(planner._score_states(pred, goal2, cost_last_n=3), expected)
+
 
 @pytest.mark.parametrize("mixed_regs", [False, True])
 def test_train_hjepa_config_end_to_end_exact_resume_and_eval_plan(monkeypatch, tmp_path, mixed_regs):
@@ -389,6 +394,12 @@ def test_train_hjepa_config_end_to_end_exact_resume_and_eval_plan(monkeypatch, t
     if mixed_regs:
         for key in ("visreg_scale_l1", "visreg_shape_l1", "visreg_center_l1", "svreg_floor_l2", "svreg_proj_std_l2"):
             assert all(math.isfinite(row[key]) for row in rows)
+
+    # --deterministic seeds the run and then switches kernels (patched: the switch is process-wide).
+    switched = []
+    monkeypatch.setattr(train_hjepa, "enable_determinism", lambda: switched.append(torch.initial_seed()))
+    train_hjepa.main([*common, "--epochs", "1", "--deterministic", "--save-dir", str(tmp_path / "deterministic")])
+    assert switched == [0]
 
     # Exact resume from epoch 1 must reproduce epoch 2 weights bit-for-bit.
     resumed_dir = tmp_path / "resumed"

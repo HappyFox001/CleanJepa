@@ -436,6 +436,8 @@ def test_eval_retrieval_loads_checkpoint_and_dispatches_build_multimodal_dataset
             "jsonl",
             "--device",
             "cpu",
+            "--ks",
+            "5,10",
             "--out",
             str(out_json),
         ]
@@ -446,7 +448,9 @@ def test_eval_retrieval_loads_checkpoint_and_dispatches_build_multimodal_dataset
     assert seen_cfgs[0]["img_size"] == 16
     parsed = json.loads(out_json.read_text())
     assert parsed["schema"] == SCHEMA and parsed["kind"] == "eval_retrieval"
-    assert "i2t_r1" in parsed["metrics"] and "random/i2t_r1" in parsed["metrics"]
+    # Without k = 1 the summary line reports the smallest requested cutoff.
+    assert "i2t_r5" in parsed["metrics"] and "random/i2t_r10" in parsed["metrics"]
+    assert "i2t_r1" not in parsed["metrics"]
     assert "zeroshot_top1" in parsed["metrics"] and "random/zeroshot_top1" in parsed["metrics"]
 
 

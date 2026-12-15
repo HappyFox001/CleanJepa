@@ -99,7 +99,7 @@ import torch
 from cleanjepa import file_fingerprint, import_encoder_modules, pick_device
 from cleanjepa.data import episode_groups, resolve_data, split_episodes
 from cleanjepa.hub import load_world_model_for_eval
-from cleanjepa.models import HJEPAWorldModel, LeWAM
+from cleanjepa.models import HJEPAWorldModel, LeWAM, VJEPA2ACWorldModel
 from cleanjepa.planners import (
     CEMSolver,
     HierarchicalPlanner,
@@ -359,6 +359,8 @@ def model_action_dim(model: torch.nn.Module) -> int:
         return model.frameskip * model.action_raw_dim
     if isinstance(model, HJEPAWorldModel):
         return model.level1.action_encoder.net[0].in_features
+    if isinstance(model, VJEPA2ACWorldModel):
+        return model.predictor.action_encoder.in_features
     return model.action_encoder.net[0].in_features
 
 

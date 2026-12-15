@@ -387,10 +387,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
     rank, world_size, device = init_distributed()
     main_rank = rank == 0
+    torch.manual_seed(args.seed + rank)
     if args.deterministic:
-        enable_determinism(args.seed + rank)
+        enable_determinism()
     else:
-        torch.manual_seed(args.seed + rank)
         enable_fast_math()
 
     use_amp, amp_dtype, _ = resolve_amp(args.amp, device)

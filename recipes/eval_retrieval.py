@@ -486,11 +486,11 @@ def _evaluate_one_model(
     return metrics
 
 
-def _format_summary(label: str, metrics: Mapping[str, float], prefix: str = "") -> str:
-    """Format a concise one-line retrieval/zero-shot summary."""
+def _format_summary(label: str, metrics: Mapping[str, float], k: int, prefix: str = "") -> str:
+    """Format a concise one-line retrieval/zero-shot summary at Recall@`k`."""
     parts = [
-        f"i2t_r1={metrics[f'{prefix}i2t_r1']:.2f}%",
-        f"t2i_r1={metrics[f'{prefix}t2i_r1']:.2f}%",
+        f"i2t_r{k}={metrics[f'{prefix}i2t_r{k}']:.2f}%",
+        f"t2i_r{k}={metrics[f'{prefix}t2i_r{k}']:.2f}%",
         f"i2t_medr={metrics[f'{prefix}i2t_medr']:.1f}",
         f"t2i_medr={metrics[f'{prefix}t2i_medr']:.1f}",
     ]
@@ -649,8 +649,9 @@ def main(argv: list[str] | None = None) -> dict[str, object]:
         device=device,
     )
 
-    print(_format_summary("model", metrics))
-    print(_format_summary("random", metrics, prefix="random/"))
+    k = min(int(k) for k in args.ks.split(",") if k.strip())
+    print(_format_summary("model", metrics, k))
+    print(_format_summary("random", metrics, k, prefix="random/"))
 
     if args.out:
         write_result(args.out, result)
