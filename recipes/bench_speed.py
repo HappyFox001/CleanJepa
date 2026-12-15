@@ -14,7 +14,7 @@ synchronized `plan()` calls. `--amp bf16` measures the planner's bf16 rollout, a
 records the setting. `--compile-rollout` compiles the CEM/MPPI rollout on CUDA (eager on CPU),
 which captures CUDA graphs for the fixed benchmark shapes.
 
-Image JEPA pretraining mode (`--mode image_pretrain`, or the `--mode pretrain` alias): benchmark
+Image JEPA pretraining mode (`--mode image_pretrain`): benchmark
 one full pretraining step for `--method ijepa` (multi-block masking + `MaskedPredictor` + EMA
 update), `--method lejepa` (multi-view GPU crops + `MLPProjector` + `SIGReg`), `--method rdmreg`
 (multi-view GPU crops + non-negative `MLPProjector` + `RDMReg`), or `--method visreg` / `--method svreg`
@@ -41,7 +41,7 @@ Examples:
   python recipes/bench_speed.py --mode image_pretrain --method ijepa --amp bf16 --compile default \\
       --img-size 224 --patch-size 16 --embed-dim 768 --enc-depth 12 --enc-heads 12 \\
       --pred-dim 384 --pred-depth 6 --pred-heads 12 --batch-size 64 --out bench_ijepa.json
-  python recipes/bench_speed.py --mode pretrain --method visreg --amp fp8 --fp8-recipe rowwise \\
+  python recipes/bench_speed.py --mode image_pretrain --method visreg --amp fp8 --fp8-recipe rowwise \\
       --img-size 224 --patch-size 16 --embed-dim 384 --enc-depth 12 --enc-heads 6 \\
       --batch-size 64 --out bench_visreg_fp8.json
   python recipes/bench_speed.py --mode video_pretrain --amp bf16 --compile default \\
@@ -93,9 +93,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument(
         "--mode",
-        choices=["train", "hjepa", "plan", "pretrain", "image_pretrain", "video_pretrain"],
+        choices=["train", "hjepa", "plan", "image_pretrain", "video_pretrain"],
         default="train",
-        help="What to time (default: train). `pretrain` aliases image_pretrain.",
+        help="What to time (default: train).",
     )
     p.add_argument("--img-size", type=int, default=224)
     p.add_argument("--patch-size", type=int, default=14)
@@ -544,10 +544,8 @@ def main(argv: list[str] | None = None) -> None:
             times.append((time.perf_counter() - start) * 1000)
         return times
 
-    if args.mode in ("image_pretrain", "pretrain"):
+    if args.mode == "image_pretrain":
         result = _benchmark_image_pretrain(args, device, dtype, measure)
-        if args.mode == "pretrain":
-            result["mode"] = "pretrain"
         print(json.dumps(result, indent=2))
         if args.out:
             Path(args.out).write_text(json.dumps(result, indent=2) + "\n")

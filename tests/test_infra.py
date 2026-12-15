@@ -173,7 +173,7 @@ def test_bench_speed_plan_mode_rejects_training_only_amp(monkeypatch, amp):
 def test_bench_speed_pretrain_reg_protocol(monkeypatch, tmp_path, method):
     out = tmp_path / "bench_pretrain.json"
     argv = [
-        "bench_speed.py", "--mode", "pretrain", "--method", method, "--device", "cpu",
+        "bench_speed.py", "--mode", "image_pretrain", "--method", method, "--device", "cpu",
         "--img-size", "16", "--patch-size", "8", "--embed-dim", "16", "--enc-depth", "1",
         "--enc-heads", "2", "--pred-dim", "16", "--pred-depth", "1", "--pred-heads", "2",
         "--num-global-views", "2", "--num-local-views", "2", "--num-proj", "8",
@@ -182,7 +182,7 @@ def test_bench_speed_pretrain_reg_protocol(monkeypatch, tmp_path, method):
     monkeypatch.setattr(sys, "argv", argv)
     _load_recipe("bench_speed").main()
     result = json.loads(out.read_text())
-    assert result["mode"] == "pretrain" and result["method"] == method
+    assert result["mode"] == "image_pretrain" and result["method"] == method
     assert result["p10_ms"] <= result["median_ms"] <= result["p90_ms"]
     assert "images_per_s" in result and "provenance" in result
 
