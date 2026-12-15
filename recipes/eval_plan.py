@@ -56,7 +56,9 @@ LeWM's evaluation does.
 
 Precision: `--amp bf16` runs the encoder and world-model rollout under autocast; goal costs and the
 CEM/MPPI elite or weight computations stay FP32. The default is `none`, so existing protocols and
-timings keep their FP32 behavior.
+timings keep their FP32 behavior. `--compile-rollout` compiles batched rollouts with
+`torch.compile(mode="reduce-overhead")` on CUDA for `cem`, `mppi`, `playwm`, and `hjepa`
+(staying eager on CPU).
 
 Memory: `--max-batch` caps how many candidate rollouts are evaluated at once and is the
 peak-memory knob; it splits the rollouts into chunks and leaves the plan unchanged. `--num-samples`
@@ -166,6 +168,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--mppi-noise-std", type=float, default=1.0, help="mppi: fixed sampling std of the action perturbations.")
     p.add_argument("--amp", choices=["none", "bf16"], default="none",
                    help="Autocast dtype for planner rollouts; costs stay FP32 (default: none).")  # fmt: skip
+    p.add_argument(
+        "--compile-rollout", action="store_true",
+        help="Compile batched rollouts on CUDA for cem, mppi, playwm, and hjepa (eager on CPU).",
+    )  # fmt: skip
     p.add_argument("--num-proposals", type=int, default=32, help="lewam: policy samples per replanning step.")
     p.add_argument("--grad-tr", type=float, default=0.0, help="lewam: trust-region weight to the policy sample.")
     p.add_argument("--playwm-sigma", type=float, default=0.5, help="playwm: noise scale on proposer actions.")
@@ -232,6 +238,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             args.warm_start = True
     if args.warm_start and args.planner != "cem":
         p.error("--warm-start is implemented for --planner cem only")
+    if args.max_batch is not None and args.max_batch < 1:
+        p.error(f"--max-batch must be >= 1, got {args.max_batch}")
+    if args.compile_rollout and args.planner not in ("cem", "mppi", "playwm", "hjepa"):
+        p.error("--compile-rollout applies to --planner cem, mppi, playwm, and hjepa only")
     if args.held_out and kind != "swm":
         p.error("--held-out applies to the swm worlds, whose tasks come from --data")
     if args.held_out and args.ckpt is None:
@@ -388,6 +398,11 @@ def make_planner(
         raise SystemExit("--planner grad differentiates JEPAWorldModel.predict; use lewam, cem, or mppi for LeWAM.")
     if args.amp != "none" and args.planner in ("lewam", "direct"):
         raise SystemExit(f"--amp {args.amp} does not apply to --planner {args.planner}, which does not roll out candidates.")
+    compile_rollout = bool(getattr(args, "compile_rollout", False))
+    if compile_rollout and args.planner not in ("cem", "mppi", "playwm", "hjepa"):
+        raise SystemExit(
+            f"--compile-rollout does not apply to --planner {args.planner}; use cem, mppi, playwm, or hjepa."
+        )
     if args.planner == "lewam":
         flow_rng = torch.Generator(device=device).manual_seed(args.seed)
         return LeWAMPlanner(model, horizon=args.horizon, num_proposals=args.num_proposals, grad_steps=args.n_steps,
@@ -404,15 +419,19 @@ def make_planner(
             action_cost_weight=args.action_cost_weight,
             receding_horizon=receding_horizon,
             action_block=action_block,
+            max_batch=args.max_batch,
             amp=args.amp,
+            compile_rollout=compile_rollout,
             seed=args.seed,
         )
     if args.planner == "cem":
         return CEMSolver(model, horizon=args.horizon, num_samples=args.num_samples, topk=args.topk,
-                         n_steps=args.n_steps, var_scale=args.var_scale, max_batch=args.max_batch, amp=args.amp)  # fmt: skip
+                         n_steps=args.n_steps, var_scale=args.var_scale, max_batch=args.max_batch, amp=args.amp,
+                         compile_rollout=compile_rollout)  # fmt: skip
     return build_planner(
         args.planner, model, args.horizon, args.num_samples, args.n_steps, args.max_batch,
         intent_mode=cfg.get("intact_mode", "goal_displacement"), noise_std=args.mppi_noise_std, amp=args.amp,
+        compile_rollout=compile_rollout,
         playwm_sigma=args.playwm_sigma, playwm_hold=args.playwm_hold, playwm_score=args.playwm_score, seed=args.seed,
     )  # fmt: skip
 
@@ -422,7 +441,7 @@ def main(argv: list[str] | None = None) -> None:
     world = make_world(args)
     config: dict[str, object] = {k: getattr(args, k) for k in (
         "env", "ckpt", "planner", "num_eval", "horizon", "budget", "num_samples", "n_steps", "topk",
-        "warm_start", "far", "held_out", "amp", "seed",
+        "warm_start", "far", "held_out", "amp", "max_batch", "compile_rollout", "seed",
     )}  # fmt: skip
     config.update(world.protocol)
     if args.planner == "mppi":

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import torch
 
+from cleanjepa.accel import disable_autocast
 from cleanjepa.models.jepa import JEPAWorldModel
 from cleanjepa.models.playwm import snap_actions
 from cleanjepa.planners._common import _autocast, check_amp, prepare_context
@@ -39,6 +40,8 @@ class PlayWMPlanner:
             bounds peak memory without changing the chosen plan.
         amp: Autocast dtype for encoder, proposer, and world-model forward (`"none"` or `"bf16"`);
             critic step scoring always runs in FP32.
+        compile_rollout: Compile the batched chunk rollout with
+            `torch.compile(mode="reduce-overhead")` on CUDA. CPU and unsupported devices stay eager.
         seed: RNG seed for candidate action noise.
     """
 
@@ -54,6 +57,7 @@ class PlayWMPlanner:
         action_set: torch.Tensor | None = None,
         max_batch: int | None = None,
         amp: str = "none",
+        compile_rollout: bool = False,
         seed: int = 0,
     ):
         if getattr(model, "goal_critic", None) is None:
@@ -76,8 +80,80 @@ class PlayWMPlanner:
         self.action_set = action_set
         self.max_batch = max_batch
         self.amp = check_amp(amp)
+        self.compile_rollout = bool(compile_rollout)
+        self._compiled_rollout = None
         self.gen = torch.Generator().manual_seed(seed)
         self.last: dict[str, torch.Tensor] | None = None
+
+    def _rollout_chunk(
+        self,
+        emb: torch.Tensor,
+        act_hist: torch.Tensor,
+        g: torch.Tensor,
+        noise: torch.Tensor,
+        action_set: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Roll out one chunk of candidate plans and return `(acts, cost)`."""
+        model = self.model
+        critic = model.goal_critic
+        proposer = getattr(model, "action_proposer", None)
+        rows = emb.size(0)
+        action_dim = noise.size(-1)
+        device = emb.device
+        ctx = model.history_size
+        best = emb.new_full((rows,), float("inf")) if self.score == "min" else None
+        seq: list[torch.Tensor] = []
+
+        for t in range(self.horizon):
+            z_cur = emb[:, -1]
+            z_prev = emb[:, -2] if emb.size(1) > 1 else z_cur
+            if proposer is not None:
+                with _autocast(self.amp, device):
+                    base = proposer(z_prev, z_cur, g).float()
+            else:
+                base = z_cur.new_zeros(rows, action_dim)
+            a = base + noise[:, t // self.hold]
+            if self.action_clip is not None:
+                a = a.clamp(-self.action_clip, self.action_clip)
+            if action_set is not None:
+                a = snap_actions(a, action_set)
+            seq.append(a)
+
+            act_hist = torch.cat([act_hist, a.unsqueeze(1)], dim=1)
+            with _autocast(self.amp, device):
+                nxt = model.predict(emb[:, -ctx:], model.encode_actions(act_hist[:, -ctx:]))[:, -1:].float()
+            emb = torch.cat([emb, nxt], dim=1)
+            if best is not None:
+                with disable_autocast(device):
+                    best = torch.minimum(best, critic(emb[:, -1], g))
+
+        acts = torch.stack(seq, dim=1)
+        if best is None:
+            with disable_autocast(device):
+                cost = critic(emb[:, -1], g)
+        else:
+            cost = best
+        return acts, cost
+
+    def _rollout_for(self, device: torch.device):
+        """Return the eager or compiled batched chunk rollout callable for `device`."""
+        if not self.compile_rollout or device.type != "cuda" or not hasattr(torch, "compile"):
+            return self._rollout_chunk
+        if self._compiled_rollout is None:
+            def rollout(
+                emb: torch.Tensor,
+                act_hist: torch.Tensor,
+                g: torch.Tensor,
+                noise: torch.Tensor,
+                action_set: torch.Tensor | None,
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                return self._rollout_chunk(emb, act_hist, g, noise, action_set)
+
+            try:
+                self._compiled_rollout = torch.compile(rollout, mode="reduce-overhead")
+            except Exception:  # pragma: no cover - unsupported compiler/backend
+                self._compiled_rollout = self._rollout_chunk
+        return self._compiled_rollout
 
     @torch.no_grad()
     def plan(
@@ -99,8 +175,6 @@ class PlayWMPlanner:
             (B, horizon, A) normalized actions of the chosen candidates.
         """
         model = self.model
-        critic = model.goal_critic
-        proposer = getattr(model, "action_proposer", None)
         B = init_pixels.size(0)
         N, h = self.num_samples, self.horizon
         device = init_pixels.device
@@ -113,6 +187,8 @@ class PlayWMPlanner:
             eps = torch.randn(B, N, n_draw, action_dim, generator=self.gen).to(device)
             eps[:, 0] = 0.0  # Candidate 0 follows the proposer without exploration noise.
             eps_flat = eps.reshape(B * N, n_draw, action_dim)
+            action_set = None if self.action_set is None else self.action_set.to(device=device, dtype=init_emb.dtype)
+            rollout_fn = self._rollout_for(device)
 
             total = B * N
             step = total if self.max_batch is None else self.max_batch
@@ -121,40 +197,16 @@ class PlayWMPlanner:
 
             for c0 in range(0, total, step):
                 c1 = min(total, c0 + step)
-                rows = c1 - c0
                 item = torch.arange(c0, c1, device=device) // N
                 emb = init_emb[item]  # (rows, H, D)
                 act_hist = past[item]  # (rows, H - 1, A)
                 g = goal_emb[item, 0]  # (rows, D)
                 noise = self.sigma * eps_flat[c0:c1]  # (rows, n_draw, A)
-                best = torch.full((rows,), float("inf"), device=device)
-                seq: list[torch.Tensor] = []
-
-                for t in range(h):
-                    z_cur = emb[:, -1]
-                    z_prev = emb[:, -2] if emb.size(1) > 1 else z_cur
-                    if proposer is not None:
-                        with _autocast(self.amp, device):
-                            base = proposer(z_prev, z_cur, g).float()
-                    else:
-                        base = z_cur.new_zeros(rows, action_dim)
-                    a = base + noise[:, t // self.hold]
-                    if self.action_clip is not None:
-                        a = a.clamp(-self.action_clip, self.action_clip)
-                    if self.action_set is not None:
-                        a = snap_actions(a, self.action_set)
-                    seq.append(a)
-
-                    act_hist = torch.cat([act_hist, a.unsqueeze(1)], dim=1)
-                    ctx = model.history_size
-                    with _autocast(self.amp, device):
-                        nxt = model.predict(emb[:, -ctx:], model.encode_actions(act_hist[:, -ctx:]))[:, -1:].float()
-                    emb = torch.cat([emb, nxt], dim=1)
-                    if self.score == "min":
-                        best = torch.minimum(best, critic(emb[:, -1], g))
-
-                acts_chunks.append(torch.stack(seq, dim=1))
-                cost_chunks.append(critic(emb[:, -1], g) if self.score == "final" else best)
+                # CUDA-graph outputs are reused buffers across calls; clone before the next chunk runs.
+                acts_chunk, cost_chunk = rollout_fn(emb, act_hist, g, noise, action_set)
+                acts_chunks.append(acts_chunk.clone())
+                cost_chunks.append(cost_chunk.clone())
+                del acts_chunk, cost_chunk
 
             acts = torch.cat(acts_chunks, dim=0).reshape(B, N, h, action_dim)
             cost = torch.cat(cost_chunks, dim=0).reshape(B, N)

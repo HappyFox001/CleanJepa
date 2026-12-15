@@ -2,9 +2,21 @@
 
 import pytest
 import torch
-from helpers import TINY_MODEL, _AdditiveModel, _planners, _tiny_encoder
+from helpers import TINY_MODEL, _AdditiveModel, _load_recipe, _planners, _tiny_encoder
 
-from cleanjepa import CEMSolver, GradientPlanner, JEPAWorldModel, MPPISolver, build_planner
+from cleanjepa import (
+    ActionProposer,
+    CEMSolver,
+    GoalValueCritic,
+    GradientPlanner,
+    HierarchicalLevel,
+    HierarchicalPlanner,
+    HJEPAWorldModel,
+    JEPAWorldModel,
+    MPPISolver,
+    PlayWMPlanner,
+    build_planner,
+)
 from cleanjepa.planners import MPCPolicy
 from cleanjepa.planners._common import prepare_context, rollout_costs
 
@@ -280,11 +292,131 @@ def test_compile_rollout_falls_back_to_eager_on_cpu():
     assert planner._compiled_rollout is None  # CPU kept the eager rollout.
 
 
-def test_compile_rollout_rejects_non_cem_mppi_planners():
+def test_playwm_and_hjepa_compile_rollout_via_build_planner_and_cuda_dispatch(monkeypatch):
+    torch.manual_seed(0)
+    playwm_model = JEPAWorldModel(
+        _tiny_encoder(),
+        action_dim=2,
+        embed_dim=32,
+        history_size=2,
+        representation="cls",
+        goal_critic=GoalValueCritic(32, hidden_dim=16, depth=1, gamma=0.99),
+        action_proposer=ActionProposer(32, 2, hidden_dim=16, depth=1),
+        **TINY_MODEL,
+    ).eval()
+    init_px, goal_px = torch.randn(2, 2, 3, 28, 28), torch.randn(2, 1, 3, 28, 28)
+
+    pw_eager = build_planner("playwm", playwm_model, horizon=3, num_samples=6, n_steps=1, max_batch=4, seed=0)
+    pw_comp = build_planner(
+        "playwm", playwm_model, horizon=3, num_samples=6, n_steps=1, max_batch=4, compile_rollout=True, seed=0
+    )
+    assert isinstance(pw_comp, PlayWMPlanner) and pw_comp.compile_rollout is True and pw_comp.max_batch == 4
+    plan_pw_eager = pw_eager.plan(init_px, goal_px, action_dim=2)
+    plan_pw_comp = pw_comp.plan(init_px, goal_px, action_dim=2)
+    assert torch.equal(plan_pw_comp, plan_pw_eager)
+    assert pw_comp._compiled_rollout is None  # CPU kept the eager rollout.
+
+    # Verify CUDA compilation dispatch, caching, and exception fallback without importing dynamo.
+    compile_calls: list[str] = []
+
+    def fake_compile(fn, *, mode=None):
+        compile_calls.append(str(mode))
+
+        def wrapped(*args, **kwargs):
+            return fn(*args, **kwargs)
+
+        return wrapped
+
+    monkeypatch.setattr(torch, "compile", fake_compile)
+    cuda_dev = torch.device("cuda")
+    fn1 = pw_comp._rollout_for(cuda_dev)
+    fn2 = pw_comp._rollout_for(cuda_dev)
+    assert fn1 is fn2 and pw_comp._compiled_rollout is fn1 and compile_calls == ["reduce-overhead"]
+
+    # Build a tiny 2-level H-JEPA model and verify build_planner wiring + CUDA dispatch + fallback.
+    torch.manual_seed(0)
+    lvl1 = JEPAWorldModel(
+        _tiny_encoder(), action_dim=2, embed_dim=32, history_size=2, representation="cls", **TINY_MODEL
+    )
+    lvl2 = HierarchicalLevel(
+        input_dim=32, embed_dim=32, action_dim=4, temporal_stride=2, temporal_window_size=1,
+        history_size=2, encoder_hidden_dim=32, predictor_depth=1, predictor_heads=4,
+        predictor_dim_head=8, predictor_mlp_dim=64, projector_hidden_dim=64,
+        action_encoder_dim=16, action_encoder_heads=2, action_encoder_layers=1,
+    )  # fmt: skip
+    hjepa_model = HJEPAWorldModel(lvl1, [lvl2]).eval()
+    hj_eager = build_planner("hjepa", hjepa_model, horizon=2, num_samples=4, n_steps=2, max_batch=3, seed=0)
+    hj_comp = build_planner(
+        "hjepa", hjepa_model, horizon=2, num_samples=4, n_steps=2, max_batch=3, compile_rollout=True, seed=0
+    )
+    assert isinstance(hj_comp, HierarchicalPlanner) and hj_comp.compile_rollout is True and hj_comp.max_batch == 3
+    plan_hj_eager = hj_eager.plan(init_px[:, :1], goal_px, action_dim=2)
+    plan_hj_comp = hj_comp.plan(init_px[:, :1], goal_px, action_dim=2)
+    assert torch.equal(plan_hj_comp, plan_hj_eager)
+    assert hj_comp._compiled_rollouts == {}  # CPU kept the eager rollout.
+
+    hj_fn1 = hj_comp._rollout_for(1, 1, cuda_dev)
+    hj_fn2 = hj_comp._rollout_for(1, 1, cuda_dev)
+    hj_fn_l2 = hj_comp._rollout_for(2, 1, cuda_dev)
+    assert hj_fn1 is hj_fn2 and hj_fn1 is not hj_fn_l2
+    assert set(hj_comp._compiled_rollouts) == {(1, 1), (2, 1)}
+    assert compile_calls == ["reduce-overhead"] * 3
+
+    # Failing torch.compile falls back cleanly to eager without raising.
+    def broken_compile(*args, **kwargs):
+        raise RuntimeError("unsupported backend")
+
+    monkeypatch.setattr(torch, "compile", broken_compile)
+    pw_fallback = PlayWMPlanner(playwm_model, horizon=2, num_samples=4, compile_rollout=True, seed=0)
+    assert pw_fallback._rollout_for(cuda_dev) == pw_fallback._rollout_chunk
+    hj_fallback = HierarchicalPlanner(hjepa_model, horizon=2, num_samples=4, n_steps=1, compile_rollout=True, seed=0)
+    assert callable(hj_fallback._rollout_for(1, 1, cuda_dev)) and (1, 1) in hj_fallback._compiled_rollouts
+
+
+def test_compile_rollout_rejects_unsupported_planners_and_eval_plan_wiring():
     model = _AdditiveModel()
     for name in ("grad", "direct"):
         with pytest.raises(ValueError, match="compile_rollout"):
             build_planner(name, model, horizon=1, num_samples=8, n_steps=1, compile_rollout=True)
+
+    eval_plan = _load_recipe("eval_plan")
+    for name in ("cem", "mppi", "playwm", "hjepa"):
+        args = eval_plan.parse_args(["--env", "toy", "--planner", name, "--max-batch", "4", "--compile-rollout"])
+        assert args.max_batch == 4 and args.compile_rollout is True
+    for bad in ("grad", "direct", "lewam"):
+        with pytest.raises(SystemExit):
+            eval_plan.parse_args(["--env", "toy", "--planner", bad, "--compile-rollout"])
+    with pytest.raises(SystemExit):
+        eval_plan.parse_args(["--env", "toy", "--max-batch", "0"])
+
+    # Verify eval_plan.make_planner forwards both flags for cem, mppi, playwm, and hjepa.
+    torch.manual_seed(0)
+    wm = JEPAWorldModel(
+        _tiny_encoder(),
+        action_dim=2,
+        embed_dim=32,
+        history_size=2,
+        representation="cls",
+        goal_critic=GoalValueCritic(32, hidden_dim=16, depth=1),
+        **TINY_MODEL,
+    ).eval()
+    for name, expected_cls in (("cem", CEMSolver), ("mppi", MPPISolver), ("playwm", PlayWMPlanner)):
+        args = eval_plan.parse_args(["--env", "toy", "--planner", name, "--max-batch", "3", "--compile-rollout"])
+        built = eval_plan.make_planner(args, wm, {}, torch.device("cpu"))
+        assert isinstance(built, expected_cls)
+        assert built.max_batch == 3 and built.compile_rollout is True
+
+    lvl2 = HierarchicalLevel(
+        input_dim=32, embed_dim=32, action_dim=4, temporal_stride=2, temporal_window_size=1,
+        history_size=2, encoder_hidden_dim=32, predictor_depth=1, predictor_heads=4,
+        predictor_dim_head=8, predictor_mlp_dim=64, projector_hidden_dim=64,
+        action_encoder_dim=16, action_encoder_heads=2, action_encoder_layers=1,
+    )  # fmt: skip
+    hjepa = HJEPAWorldModel(wm, [lvl2]).eval()
+    hj_args = eval_plan.parse_args(["--env", "toy", "--planner", "hjepa", "--max-batch", "3", "--compile-rollout"])
+    built_hj = eval_plan.make_planner(hj_args, hjepa, {}, torch.device("cpu"))
+    assert isinstance(built_hj, HierarchicalPlanner)
+    assert built_hj.max_batch == 3 and built_hj.compile_rollout is True
 
 
 def test_planner_options_compose_with_bf16():
@@ -531,7 +663,14 @@ def test_direct_planner_needs_an_actor_and_a_valid_mode():
 def test_compiled_rollout_matches_eager_on_cuda():
     torch.manual_seed(0)
     model = JEPAWorldModel(
-        _tiny_encoder(), action_dim=2, embed_dim=32, history_size=2, representation="cls", **TINY_MODEL
+        _tiny_encoder(),
+        action_dim=2,
+        embed_dim=32,
+        history_size=2,
+        representation="cls",
+        goal_critic=GoalValueCritic(32, hidden_dim=16, depth=1),
+        action_proposer=ActionProposer(32, 2, hidden_dim=16, depth=1),
+        **TINY_MODEL,
     ).to("cuda").eval()
     init_px, goal_px = torch.randn(1, 2, 3, 28, 28, device="cuda"), torch.randn(1, 1, 3, 28, 28, device="cuda")
     torch.manual_seed(0)
@@ -541,3 +680,26 @@ def test_compiled_rollout_matches_eager_on_cuda():
     compiled = compiled_planner.plan(init_px, goal_px, action_dim=2)
     torch.testing.assert_close(compiled, eager, rtol=1e-4, atol=1e-4)
     assert compiled_planner._compiled_rollout is not None
+
+    pw_eager = PlayWMPlanner(model, horizon=2, num_samples=8, max_batch=3, seed=0).plan(init_px, goal_px, action_dim=2)
+    pw_compiled_planner = PlayWMPlanner(model, horizon=2, num_samples=8, max_batch=3, compile_rollout=True, seed=0)
+    pw_compiled = pw_compiled_planner.plan(init_px, goal_px, action_dim=2)
+    torch.testing.assert_close(pw_compiled, pw_eager, rtol=1e-4, atol=1e-4)
+    assert pw_compiled_planner._compiled_rollout is not None
+
+    lvl2 = HierarchicalLevel(
+        input_dim=32, embed_dim=32, action_dim=4, temporal_stride=2, temporal_window_size=1,
+        history_size=2, encoder_hidden_dim=32, predictor_depth=1, predictor_heads=4,
+        predictor_dim_head=8, predictor_mlp_dim=64, projector_hidden_dim=64,
+        action_encoder_dim=16, action_encoder_heads=2, action_encoder_layers=1,
+    ).to("cuda")  # fmt: skip
+    hjepa = HJEPAWorldModel(model, [lvl2]).eval()
+    hj_eager = HierarchicalPlanner(
+        hjepa, horizon=2, upper_horizon=2, num_samples=6, n_steps=2, max_batch=3, seed=0
+    ).plan(init_px[:, :1], goal_px, action_dim=2)
+    hj_compiled_planner = HierarchicalPlanner(
+        hjepa, horizon=2, upper_horizon=2, num_samples=6, n_steps=2, max_batch=3, compile_rollout=True, seed=0
+    )
+    hj_compiled = hj_compiled_planner.plan(init_px[:, :1], goal_px, action_dim=2)
+    torch.testing.assert_close(hj_compiled, hj_eager, rtol=1e-4, atol=1e-4)
+    assert hj_compiled_planner._compiled_rollouts

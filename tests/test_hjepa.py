@@ -423,10 +423,25 @@ def test_train_hjepa_config_end_to_end_exact_resume_and_eval_plan(monkeypatch, t
     result, v2_result = outputs
     assert result["metrics"]["success_rate"] >= 0.0
     assert result["config"]["planner"] == "hjepa"
+    assert result["config"]["max_batch"] is None and result["config"]["compile_rollout"] is False
     assert result["metrics"].keys() == v2_result["metrics"].keys()
     for key, value in result["metrics"].items():
         if key != "plan_ms":
             assert value == pytest.approx(v2_result["metrics"][key], abs=1e-6), key
+
+    # --max-batch and --compile-rollout match the unchunked eager eval_plan.py run on CPU.
+    chunked_out = tmp_path / "plan_chunked.json"
+    eval_plan.main(
+        ["--env", "toy", "--ckpt", str(full_dir / "epoch_02.pt"), "--planner", "hjepa",
+         "--num-eval", "2", "--horizon", "2", "--upper-horizon", "2", "--budget", "4",
+         "--num-samples", "4", "--n-steps", "2", "--max-batch", "3", "--compile-rollout",
+         "--device", "cpu", "--out", str(chunked_out)]
+    )  # fmt: skip
+    chunked_result = json.loads(chunked_out.read_text())
+    assert chunked_result["config"]["max_batch"] == 3 and chunked_result["config"]["compile_rollout"] is True
+    for key, value in result["metrics"].items():
+        if key != "plan_ms":
+            assert chunked_result["metrics"][key] == pytest.approx(value, abs=1e-5), key
 
 
 def test_latent_mlp_and_sequence_action_encoder_shapes_and_validation():
@@ -512,3 +527,102 @@ def test_hierarchical_planner_known_answer_additive_dynamics_and_goal_anchoring(
     )
     act_anchor = planner_anchor.plan(start, goal, action_dim=2)
     assert torch.allclose(act_anchor.sum(dim=1), torch.tensor([[4.0, -2.0]]), atol=5e-2)
+
+    # Exact max_batch parity on additive dynamics across multiple tasks and non-dividing chunks.
+    start_b = torch.zeros(2, 1, 3, 2, 2)
+    goal_b = torch.zeros(2, 1, 3, 2, 2)
+    goal_b[0, 0, 0, 0, :2] = torch.tensor([4.0, -2.0])
+    goal_b[1, 0, 0, 0, :2] = torch.tensor([-3.0, 1.5])
+    ref_direct = HierarchicalPlanner(
+        model, horizon=2, upper_horizon=2, num_samples=5, n_steps=80, lr=0.2, cost_level=2, seed=7
+    ).plan(start_b, goal_b, action_dim=2)
+    for mb in (1, 3, 7):
+        chunked = HierarchicalPlanner(
+            model, horizon=2, upper_horizon=2, num_samples=5, n_steps=80, lr=0.2, cost_level=2,
+            max_batch=mb, seed=7,
+        ).plan(start_b, goal_b, action_dim=2)
+        assert torch.equal(chunked, ref_direct)
+    assert torch.allclose(ref_direct.sum(dim=1), torch.tensor([[4.0, -2.0], [-3.0, 1.5]]), atol=5e-2)
+    # Also verify bit-exact parity when post-step exploration noise is active.
+    ref_noisy = HierarchicalPlanner(
+        model, horizon=2, upper_horizon=2, num_samples=5, n_steps=15, lr=0.2, cost_level=2, action_noise=0.05, seed=7
+    ).plan(start_b, goal_b, action_dim=2)
+    chunked_noisy = HierarchicalPlanner(
+        model, horizon=2, upper_horizon=2, num_samples=5, n_steps=15, lr=0.2, cost_level=2, action_noise=0.05,
+        max_batch=3, seed=7,
+    ).plan(start_b, goal_b, action_dim=2)
+    assert torch.equal(chunked_noisy, ref_noisy)
+
+
+def test_hierarchical_planner_max_batch_parity_compile_fallback_and_validation():
+    model = _tiny_hjepa(num_levels=3, strides=(2, 2), windows=(1, 1), history_size=2, queue_size=16)
+    # Open AdaLN-zero gates across every level so candidate actions produce distinct costs.
+    torch.manual_seed(1)
+    for mod in model.modules():
+        if hasattr(mod, "ada"):
+            torch.nn.init.normal_(mod.ada[-1].weight, std=0.2)
+    px_train = torch.randn(6, model.required_level1_steps(1), 3, 16, 16)
+    act_train = torch.randn(6, px_train.size(1), 2)
+    model.encode_hierarchical(px_train, act_train)
+    model.eval()
+
+    for bad in (0, -1, -8):
+        with pytest.raises(ValueError, match="max_batch"):
+            HierarchicalPlanner(model, max_batch=bad)
+        with pytest.raises(ValueError, match="max_batch"):
+            build_planner("hjepa", model, horizon=2, num_samples=4, n_steps=2, max_batch=bad)
+
+    init_px = torch.randn(2, 2, 3, 16, 16)
+    goal_px = torch.randn(2, 1, 3, 16, 16)
+    past = torch.randn(2, 1, 2)
+
+    common = dict(
+        horizon=2,
+        upper_horizon=2,
+        num_samples=5,
+        n_steps=4,
+        action_cost_weight=0.2,
+        action_noise=0.02,
+        predictor_context="train",
+        seed=0,
+    )
+    ref = HierarchicalPlanner(model, **common).plan(init_px, goal_px, action_dim=2, past_actions=past)
+
+    # Track batch sizes seen by predict() to verify max_batch bounds every rollout call.
+    seen_batches: list[int] = []
+    orig_predicts = [model.get_level(lvl).predict for lvl in range(1, model.num_levels + 1)]
+    for lvl, orig in enumerate(orig_predicts, start=1):
+        def _wrap(fn):
+            def spy(emb, act_emb):
+                seen_batches.append(emb.size(0))
+                return fn(emb, act_emb)
+            return spy
+        model.get_level(lvl).predict = _wrap(orig)  # type: ignore[method-assign]
+
+    try:
+        # max_batch=3 does not divide num_samples=5 or B*S=10; max_batch=1 is smaller than B=2.
+        for mb in (3, 1):
+            seen_batches.clear()
+            planner = HierarchicalPlanner(model, max_batch=mb, compile_rollout=True, **common)
+            got = planner.plan(init_px, goal_px, action_dim=2, past_actions=past)
+            assert seen_batches and max(seen_batches) <= mb
+            assert planner._compiled_rollouts == {}  # CPU stayed eager.
+            torch.testing.assert_close(got, ref, rtol=1e-5, atol=1e-5)
+    finally:
+        for lvl, orig in enumerate(orig_predicts, start=1):
+            model.get_level(lvl).predict = orig  # type: ignore[method-assign]
+
+    # build_planner forwards max_batch and compile_rollout and matches eager unchunked planning.
+    built_ref = build_planner("hjepa", model, horizon=2, num_samples=5, n_steps=3, upper_horizon=2, seed=4)
+    built_chunked = build_planner(
+        "hjepa", model, horizon=2, num_samples=5, n_steps=3, upper_horizon=2,
+        max_batch=3, compile_rollout=True, seed=4,
+    )
+    assert built_chunked.max_batch == 3 and built_chunked.compile_rollout is True
+    torch.testing.assert_close(
+        built_chunked.plan(init_px, goal_px, action_dim=2, past_actions=past),
+        built_ref.plan(init_px, goal_px, action_dim=2, past_actions=past),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    assert built_chunked._compiled_rollouts == {}

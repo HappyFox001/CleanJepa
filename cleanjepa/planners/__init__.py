@@ -57,20 +57,24 @@ def build_planner(
         horizon: Planned action steps.
         num_samples: Candidate plans per iteration (CEM keeps the best tenth; unused by `grad`).
         n_steps: Optimization iterations.
-        max_batch: Candidate rollouts evaluated at once by CEM, MPPI, and PlayWM (None: all at once).
+        max_batch: Candidate rollouts evaluated at once by CEM, MPPI, PlayWM, and H-JEPA
+            (None: all at once).
         intent_mode: `direct` only: the INTACT goal intent mode the actor was trained with.
         noise_std: `mppi` only: fixed sampling standard deviation for the action perturbations.
-        amp: `cem`, `mppi`, `grad`, and `playwm` only: `none` (default) or `bf16` autocast for the
-            model forward, with costs and planner updates in FP32.
-        compile_rollout: `cem` and `mppi` only: compile the batched rollout on CUDA. Eager on CPU
-            and unsupported devices.
+        amp: `cem`, `mppi`, `grad`, `playwm`, and `hjepa` only: `none` (default) or `bf16` autocast
+            for the model forward, with costs and planner updates in FP32.
+        compile_rollout: `cem`, `mppi`, `playwm`, and `hjepa` only: compile the batched rollout on
+            CUDA. Eager on CPU and unsupported devices.
         playwm_sigma: `playwm` only: noise scale on proposer actions.
         playwm_hold: `playwm` only: steps each noise draw is held.
         playwm_score: `playwm` only: `"final"` or `"min"` critic scoring over the imagined horizon.
-        seed: `playwm` only: RNG seed for candidate noise.
+        seed: `playwm` and `hjepa`: RNG seed for candidate initialization/noise.
+        upper_horizon: `hjepa` only: planning horizon for levels 2..N (default: `horizon`).
+        cost_level: `hjepa` only: Level-1 cost-ladder projection target level.
+        action_cost_weight: `hjepa` only: cross-level macro-action MSE weight.
     """
-    if compile_rollout and name not in ("cem", "mppi"):
-        raise ValueError("compile_rollout applies to the cem and mppi planners only")
+    if compile_rollout and name not in ("cem", "mppi", "playwm", "hjepa"):
+        raise ValueError("compile_rollout applies to the cem, mppi, playwm, and hjepa planners only")
     if name == "cem":
         return CEMSolver(model, horizon=horizon, num_samples=num_samples, topk=max(1, num_samples // 10), n_steps=n_steps,
                          max_batch=max_batch, amp=amp, compile_rollout=compile_rollout)  # fmt: skip
@@ -86,11 +90,12 @@ def build_planner(
     if name == "playwm":
         return PlayWMPlanner(
             model, horizon=horizon, num_samples=num_samples, sigma=playwm_sigma, hold=playwm_hold,
-            score=playwm_score, max_batch=max_batch, amp=amp, seed=seed,
+            score=playwm_score, max_batch=max_batch, amp=amp, compile_rollout=compile_rollout, seed=seed,
         )  # fmt: skip
     if name == "hjepa":
         return HierarchicalPlanner(
             model, horizon=horizon, upper_horizon=upper_horizon, num_samples=num_samples, n_steps=n_steps,
-            cost_level=cost_level, action_cost_weight=action_cost_weight, amp=amp, seed=seed,
+            cost_level=cost_level, action_cost_weight=action_cost_weight, max_batch=max_batch, amp=amp,
+            compile_rollout=compile_rollout, seed=seed,
         )  # fmt: skip
     raise ValueError(f"Unknown planner={name!r}")

@@ -27,7 +27,7 @@ Matches the hierarchical planning algorithm of official H-JEPA (`HierarchicalSol
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import torch
 from torch import nn
@@ -196,7 +196,11 @@ class HierarchicalPlanner:
             uses 2%–98% quantiles of `latent_action_queue` (matching official H-JEPA).
         receding_horizon: Model steps executed per replan (for decreasing horizon schedules).
         action_block: Environment steps per Level-1 model step (for decreasing horizon schedules).
+        max_batch: Maximum candidate rollouts evaluated at once (`None`: all `B * S`); bounds peak
+            memory during differentiable rollouts and final scoring without changing the plan.
         amp: `"none"` or `"bf16"` autocast for differentiable rollouts (costs stay FP32).
+        compile_rollout: Compile each level's batched rollout with
+            `torch.compile(mode="reduce-overhead")` on CUDA. CPU and unsupported devices stay eager.
         seed: Optional RNG seed for deterministic candidate initialization.
     """
 
@@ -224,7 +228,9 @@ class HierarchicalPlanner:
         action_clip_sigma: float | None = None,
         receding_horizon: int = 1,
         action_block: int = 1,
+        max_batch: int | None = None,
         amp: str = "none",
+        compile_rollout: bool = False,
         seed: int | None = None,
     ):
         if not isinstance(model, HJEPAWorldModel):
@@ -236,6 +242,8 @@ class HierarchicalPlanner:
             raise ValueError(f"cost_level must be in [2, {n_levels}], got {cost_level}")
         if num_subgoals < 1:
             raise ValueError(f"num_subgoals must be >= 1, got {num_subgoals}")
+        if max_batch is not None and max_batch < 1:
+            raise ValueError(f"max_batch must be positive when set, got {max_batch}")
 
         self.model = model
         self.num_levels = n_levels
@@ -272,7 +280,10 @@ class HierarchicalPlanner:
         self.action_clip_sigma = action_clip_sigma
         self.receding_horizon = int(receding_horizon)
         self.action_block = int(action_block)
+        self.max_batch = None if max_batch is None else int(max_batch)
         self.amp = check_amp(amp)
+        self.compile_rollout = bool(compile_rollout)
+        self._compiled_rollouts: dict[tuple[int, int], Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = {}
         self.seed = seed
         self._gen: torch.Generator | None = None
 
@@ -288,6 +299,30 @@ class HierarchicalPlanner:
         if self.predictor_context == "train":
             return max_h
         return max(1, min(int(self.predictor_context), max_h))
+
+    def _rollout_for(
+        self,
+        level: int,
+        ctx_window: int,
+        device: torch.device,
+    ) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+        """Return the eager or compiled rollout callable for `(level, ctx_window)` on `device`."""
+        level_mod = self.model.get_level(level)
+
+        def eager_rollout(init_emb: torch.Tensor, action_seq: torch.Tensor) -> torch.Tensor:
+            return _rollout_with_context(level_mod, init_emb, action_seq, ctx_window)
+
+        if not self.compile_rollout or device.type != "cuda" or not hasattr(torch, "compile"):
+            return eager_rollout
+        key = (level, ctx_window)
+        compiled = self._compiled_rollouts.get(key)
+        if compiled is None:
+            try:
+                compiled = torch.compile(eager_rollout, mode="reduce-overhead")
+            except Exception:  # pragma: no cover - unsupported compiler/backend
+                compiled = eager_rollout
+            self._compiled_rollouts[key] = compiled
+        return compiled
 
     def _action_prior_and_bounds(
         self,
@@ -382,14 +417,14 @@ class HierarchicalPlanner:
         level_mod = self.model.get_level(level)
         ctx_window = self._context_window(level)
         gen = self._generator(device)
-
-        init_flat = obs_emb.unsqueeze(1).expand(B, S, H_init, -1).reshape(B * S, H_init, -1)
-        if past_actions is not None and H_init > 1:
-            past_flat = (
-                past_actions.to(device).unsqueeze(1).expand(B, S, H_init - 1, action_dim).reshape(B * S, H_init - 1, action_dim)
-            )
-        else:
-            past_flat = torch.empty(B * S, 0, action_dim, device=device)
+        rollout_fn = self._rollout_for(level, ctx_window, device)
+        past_dev = (
+            past_actions.to(device).expand(B, H_init - 1, action_dim)
+            if past_actions is not None and H_init > 1
+            else None
+        )
+        total = B * S
+        step = total if self.max_batch is None else self.max_batch
 
         mean, std, bounds = self._action_prior_and_bounds(level, action_dim, device)
         actions = mean.reshape(1, 1, 1, action_dim).expand(B, S, planning_horizon, action_dim).clone()
@@ -406,11 +441,21 @@ class HierarchicalPlanner:
         actions.requires_grad_(True)
         opt = torch.optim.AdamW([actions], lr=lr)
 
-        def eval_costs(cand_actions: torch.Tensor) -> torch.Tensor:
-            act_seq = torch.cat([past_flat, cand_actions.reshape(B * S, planning_horizon, action_dim)], dim=1)
+        def eval_chunk_costs(c0: int, c1: int, chunk_actions: torch.Tensor) -> torch.Tensor:
+            rows = c1 - c0
+            item = torch.arange(c0, c1, device=device) // S
+            init_chunk = obs_emb[item]  # (rows, H_init, D_level)
+            if past_dev is not None:
+                past_chunk = past_dev[item]  # (rows, H_init - 1, action_dim)
+            else:
+                past_chunk = torch.empty(rows, 0, action_dim, device=device)
+            act_seq = torch.cat([past_chunk, chunk_actions], dim=1)  # (rows, H_init - 1 + K, A)
             with _autocast(self.amp, device):
-                rollout = _rollout_with_context(level_mod, init_flat, act_seq, ctx_window)
-                rollout_bs = rollout.reshape(B, S, H_init + planning_horizon, -1)
+                rollout = rollout_fn(init_chunk, act_seq)  # (rows, H_init + K, D_level)
+                if self.compile_rollout and device.type == "cuda":
+                    # CUDA-graph outputs are reused buffers across calls; keep this chunk alive.
+                    rollout = rollout.clone()
+                rollout_bs = rollout.unsqueeze(1)  # (rows, 1, H_init + K, D_level)
                 if goal_level > level:
                     # Keep the newest real context frame + predicted future frames for upper projection.
                     stream = rollout_bs[:, :, H_init - 1 :, :]
@@ -433,19 +478,31 @@ class HierarchicalPlanner:
                     and goal_level == level + 1
                 ):
                     pred_act_up = self.model.project_actions_up(
-                        cand_actions, from_level=level, num_states=1 + planning_horizon, dense=dense_projection
+                        chunk_actions.unsqueeze(1),
+                        from_level=level,
+                        num_states=1 + planning_horizon,
+                        dense=dense_projection,
                     )
             with disable_autocast(device):
-                cost = self._score_states(pred_for_cost.float(), goal_target.float(), cost_last_n=cost_last_n)
+                goal_chunk = goal_target[item]  # (rows, 1, T_g, D_goal)
+                cost = self._score_states(pred_for_cost.float(), goal_chunk.float(), cost_last_n=cost_last_n)
                 if pred_act_up is not None and goal_action is not None and pred_act_up.size(2) > 0:
-                    w_act = min(cost_last_n, pred_act_up.size(2), goal_action.size(2))
-                    act_err = (pred_act_up[:, :, -w_act:].float() - goal_action[:, :, -w_act:].float().expand_as(pred_act_up[:, :, -w_act:])).square()
+                    goal_act_chunk = goal_action[item]  # (rows, 1, T_ga, A_up)
+                    w_act = min(cost_last_n, pred_act_up.size(2), goal_act_chunk.size(2))
+                    pred_act_tail = pred_act_up[:, :, -w_act:].float()
+                    goal_act_tail = goal_act_chunk[:, :, -w_act:].float().expand_as(pred_act_tail)
+                    act_err = (pred_act_tail - goal_act_tail).square()
                     cost = cost + self.action_cost_weight * act_err.sum(dim=(-2, -1))  # As H-JEPA's `_action_cost`.
-                return cost
+                return cost.squeeze(1)  # (rows,)
 
         for _ in range(n_steps):
             opt.zero_grad(set_to_none=True)
-            eval_costs(actions).sum().backward()
+            # Candidates are independent, so backpropagating one chunk at a time frees activations
+            # immediately while accumulating exact per-candidate gradients into `actions.grad`.
+            for c0 in range(0, total, step):
+                c1 = min(total, c0 + step)
+                chunk_actions = actions.reshape(total, planning_horizon, action_dim)[c0:c1]
+                eval_chunk_costs(c0, c1, chunk_actions).sum().backward()
             opt.step()
             with torch.no_grad():
                 if noise_std > 0.0:
@@ -456,17 +513,29 @@ class HierarchicalPlanner:
                     actions.clamp_(min=bounds[0].reshape(1, 1, 1, -1), max=bounds[1].reshape(1, 1, 1, -1))
 
         with torch.no_grad():
-            final_costs = eval_costs(actions)
+            flat_actions = actions.reshape(total, planning_horizon, action_dim)
+            cost_chunks = [
+                eval_chunk_costs(c0, min(total, c0 + step), flat_actions[c0 : min(total, c0 + step)])
+                for c0 in range(0, total, step)
+            ]
+            final_costs = torch.cat(cost_chunks, dim=0).reshape(B, S)
             best_idx = final_costs.argmin(dim=1)
             best_actions = actions[torch.arange(B, device=device), best_idx].detach()  # (B, K, A)
             best_past = (
-                past_actions.to(device)
-                if past_actions is not None and H_init > 1
+                past_dev
+                if past_dev is not None
                 else torch.empty(B, 0, action_dim, device=device)
             )
             best_seq = torch.cat([best_past, best_actions], dim=1)
+            best_step = B if self.max_batch is None else self.max_batch
+            best_chunks = []
             with _autocast(self.amp, device):
-                best_rollout = _rollout_with_context(level_mod, obs_emb, best_seq, ctx_window).float()
+                for b0 in range(0, B, best_step):
+                    b1 = min(B, b0 + best_step)
+                    best_chunks.append(
+                        _rollout_with_context(level_mod, obs_emb[b0:b1], best_seq[b0:b1], ctx_window).float()
+                    )
+            best_rollout = torch.cat(best_chunks, dim=0)
         return best_actions, best_rollout
 
     def plan(
