@@ -85,6 +85,14 @@ jobs:
       - name: Run unit tests
         run: pytest -v
 
+      - name: Smoke test recipes on minimum versions
+        run: |
+          SMOKE_DIR=$(mktemp -d)
+          python recipes/pretrain_image.py --config configs/lejepa_vit_s.yaml --data.source synthetic --data.batch_size 8 --data.num_workers 0 --encoder.img_size 16 --encoder.patch_size 4 --encoder.embed_dim 16 --encoder.depth 1 --encoder.heads 2 --predictor.embed_dim 16 --predictor.pred_dim 8 --predictor.depth 1 --predictor.heads 2 --predictor.mlp_dim 32 --masking.num_global_views 2 --masking.num_local_views 2 --objective.num_proj 8 --objective.extra.proj_dim 8 --objective.extra.proj_hidden_dim 16 --epochs 1 --save_dir "$SMOKE_DIR/lejepa" --system.device cpu --system.amp none
+          python recipes/eval_probe.py --synthetic --synthetic-train-samples 16 --synthetic-val-samples 8 --img-size 16 --patch-size 8 --embed-dim 24 --depth 1 --heads 3 --probe-epochs 1 --attentive-epochs 1 --device cpu --out "$SMOKE_DIR/probe.json"
+          python recipes/eval_retrieval.py --synthetic --synthetic-samples 12 --img-size 16 --patch-size 8 --embed-dim 24 --depth 1 --heads 3 --vocab-size 256 --device cpu --out "$SMOKE_DIR/retrieval.json"
+          python recipes/pretrain_video.py --config configs/vjepa_vit_s_wsd.yaml --data.source synthetic --data.batch_size 4 --data.num_workers 0 --encoder.num_frames 4 --encoder.tubelet_size 2 --encoder.img_size 16 --encoder.patch_size 4 --encoder.embed_dim 16 --encoder.depth 1 --encoder.heads 2 --predictor.embed_dim 16 --predictor.pred_dim 8 --predictor.depth 1 --predictor.heads 2 --predictor.mlp_dim 32 --masking.num_targets 2 --masking.min_keep 2 --epochs 1 --save_dir "$SMOKE_DIR/vjepa" --system.device cpu --system.amp none
+
   # Hosted macOS arm64 capacity is constrained; only run the MPS job for changes that can touch
   # MPS kernels/regularizers or their CI/tests. The required `test` job still gates on it when selected.
   mps-changes:
