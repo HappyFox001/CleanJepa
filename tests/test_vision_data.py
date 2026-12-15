@@ -21,7 +21,6 @@ from cleanjepa.data import (
     ImageFolderDataset,
     SyntheticImageDataset,
     WebDatasetImageDataset,
-    WebDatasetImageLoader,
     build_image_dataset,
     gpu_color_jitter,
     gpu_multiview_crop,
@@ -198,8 +197,6 @@ def test_hf_image_dataset_map_and_streaming_and_lazy_import(
 
 
 def test_webdataset_loader_pipeline_and_lazy_import(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert WebDatasetImageLoader is WebDatasetImageDataset
-
     t0 = torch.full((3, 10, 10), 77, dtype=torch.uint8)
     t1 = torch.full((3, 10, 10), 144, dtype=torch.uint8)
     ds = WebDatasetImageDataset(

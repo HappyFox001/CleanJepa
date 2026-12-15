@@ -137,7 +137,7 @@ class PlayWMPlanner:
 
     def _rollout_for(self, device: torch.device):
         """Return the eager or compiled batched chunk rollout callable for `device`."""
-        if not self.compile_rollout or device.type != "cuda" or not hasattr(torch, "compile"):
+        if not self.compile_rollout or device.type != "cuda":
             return self._rollout_chunk
         if self._compiled_rollout is None:
             def rollout(

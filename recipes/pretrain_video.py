@@ -551,8 +551,6 @@ def main(argv: Sequence[str] | None = None) -> None:
                 raw_projector.load_state_dict(resume_ckpt["projector"])
             if ema is not None and "target" in resume_ckpt:
                 ema.target.load_state_dict(resume_ckpt["target"])
-            if "mask_rng" in resume_ckpt:
-                mask_gen.set_state(resume_ckpt["mask_rng"].cpu())
 
         mp_dtype = amp_dtype if use_amp else None
         use_fp8 = cfg.system.amp == "fp8"
@@ -806,7 +804,6 @@ def main(argv: Sequence[str] | None = None) -> None:
                         "optimizer": opt_state,
                         "epoch": epoch,
                         "global_step": global_step,
-                        "mask_rng": mask_gen.get_state(),
                         "provenance": provenance,
                     }
                     if proj_state is not None:

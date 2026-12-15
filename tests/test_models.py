@@ -4,7 +4,7 @@ import math
 
 import pytest
 import torch
-from helpers import TINY_MODEL, _load_recipe, _tiny_encoder, _toy_args, _train
+from helpers import TINY_MODEL, _load_recipe, _tiny_encoder, _toy_args, _train, rope_rotate
 
 from cleanjepa import (
     ACPredictor,
@@ -18,7 +18,7 @@ from cleanjepa import (
 )
 from cleanjepa.checkpoint import load_world_model
 from cleanjepa.models import MaskedPredictor, build_encoder, register_encoder
-from cleanjepa.models.ac_predictor import block_causal_mask, rope_rotate
+from cleanjepa.models.ac_predictor import block_causal_mask
 from cleanjepa.models.encoders import ENCODERS
 from cleanjepa.models.predictor import ARPredictor, rep_relu
 from cleanjepa.models.vit import TransformerBlock

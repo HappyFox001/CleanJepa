@@ -142,16 +142,16 @@ def test_schedules_known_answers() -> None:
         schedule="cosine",
     )
     # 10 steps/epoch, 10 epochs -> total 100 steps, warmup 20 steps.
-    assert mod.compute_lr(0, 100, optim, steps_per_epoch=10) == pytest.approx(1e-3 * 1 / 20)
-    assert mod.compute_lr(19, 100, optim, steps_per_epoch=10) == pytest.approx(1e-3)
+    assert mod.make_lr_schedule(optim, 100, 10)(0) == pytest.approx(1e-3 * 1 / 20)
+    assert mod.make_lr_schedule(optim, 100, 10)(19) == pytest.approx(1e-3)
     # Midpoint of cosine decay (step 20 + 40 = 60): exact mean of lr and min_lr.
-    assert mod.compute_lr(60, 100, optim, steps_per_epoch=10) == pytest.approx(0.5 * (1e-3 + 1e-5))
-    assert mod.compute_lr(100, 100, optim, steps_per_epoch=10) == pytest.approx(1e-5)
+    assert mod.make_lr_schedule(optim, 100, 10)(60) == pytest.approx(0.5 * (1e-3 + 1e-5))
+    assert mod.make_lr_schedule(optim, 100, 10)(100) == pytest.approx(1e-5)
 
     # Constant schedule holds peak lr after warmup.
     const_opt = OptimConfig(lr=5e-4, warmup_epochs=1, schedule="constant")
-    assert mod.compute_lr(0, 40, const_opt, steps_per_epoch=4) == pytest.approx(5e-4 * 0.25)
-    assert mod.compute_lr(39, 40, const_opt, steps_per_epoch=4) == pytest.approx(5e-4)
+    assert mod.make_lr_schedule(const_opt, 40, 4)(0) == pytest.approx(5e-4 * 0.25)
+    assert mod.make_lr_schedule(const_opt, 40, 4)(39) == pytest.approx(5e-4)
 
     # Weight decay cosine from 0.04 to 0.40 over 100 steps.
     assert mod.compute_wd(49, 100, optim) == pytest.approx(0.5 * (0.04 + 0.4))

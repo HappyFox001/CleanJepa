@@ -168,7 +168,6 @@ from cleanjepa.models.multimodal import (
 from cleanjepa.optim import (
     LARS,
     Muon,
-    MuonWithAuxAdam,
     apply_lr_wd,
     build_lr_schedule,
     build_optimizer,
@@ -397,7 +396,6 @@ __all__ = [
     # Optimizers & schedules
     "LARS",
     "Muon",
-    "MuonWithAuxAdam",
     "apply_lr_wd",
     "build_lr_schedule",
     "build_optimizer",

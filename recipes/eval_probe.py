@@ -3,7 +3,6 @@
 Loads a frozen image or video encoder from any CleanJepa checkpoint format:
   - `recipes/pretrain_image.py` (`cleanjepa.pretrain_image/v1`, preferring EMA `target` if present)
   - `recipes/pretrain_video.py` (`cleanjepa.pretrain_video/v1`, preferring EMA `target` if present)
-  - `recipes/train_ijepa.py` / `recipes/train_vjepa.py` (preferring EMA `target` if present)
   - `recipes/train_wm.py` / `recipes/train_lewam.py` (`cleanjepa.wm/v1`, extracting `.encoder`)
   - `cleanjepa/v2` local directory or Hugging Face Hub repo ID (via `cleanjepa.hub.from_pretrained`)
 

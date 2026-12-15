@@ -272,26 +272,10 @@ def load_encoder_checkpoint(
         Tuple `(encoder_in_eval_mode, encoder_config_dict)`.
     """
     path = Path(ckpt)
-    is_local_file = path.is_file()
-    is_local_dir = path.is_dir()
+    if not path.is_file():  # A bundle directory or a Hub repo ID.
+        from cleanjepa.hub import from_pretrained
 
-    if is_local_dir or not is_local_file:
-        try:
-            from cleanjepa.hub import from_pretrained
-        except ImportError as error:
-            if not is_local_dir:
-                raise FileNotFoundError(
-                    f"Checkpoint file {ckpt!r} does not exist and cleanjepa.hub.from_pretrained "
-                    "is unavailable."
-                ) from error
-            raise ImportError(
-                f"Loading directory bundle {ckpt!r} requires cleanjepa.hub.from_pretrained."
-            ) from error
-        loaded = from_pretrained(ckpt, device=device, return_config=True)
-        if isinstance(loaded, tuple):
-            model, cfg = loaded
-        else:
-            model, cfg = loaded, {}
+        model, cfg = from_pretrained(ckpt, device=device, return_config=True)
         encoder = _extract_encoder_module(model, which=which).to(device).eval()
         if isinstance(cfg, Mapping):
             inner_cfg = cfg["config"] if isinstance(cfg.get("config"), Mapping) else cfg
@@ -329,19 +313,6 @@ def load_encoder_checkpoint(
         encoder.eval()
         return encoder, enc_cfg
 
-    if "encoder" in payload and "args" in payload:
-        args_cfg = dict(payload["args"])
-        state = strip_compile_prefix(_select_encoder_state(payload, which))
-        if "tubelet_embed.weight" in state or "tubelet_size" in args_cfg:
-            args_cfg.setdefault("encoder", "video_vit")
-        else:
-            args_cfg.setdefault("encoder", "vit")
-            args_cfg.setdefault("use_cls_token", "cls_token" in state)
-        encoder = build_encoder(args_cfg).to(device)
-        encoder.load_state_dict(state)
-        encoder.eval()
-        return encoder, args_cfg
-
     if "model" in payload and "args" in payload:
         wm, wm_cfg, _ = load_world_model(path, device=device)
         encoder = _extract_encoder_module(wm, which=which).to(device).eval()
@@ -349,7 +320,7 @@ def load_encoder_checkpoint(
 
     raise ValueError(
         f"Unrecognized checkpoint structure in {ckpt}; expected pretrain_image, pretrain_video, "
-        f"train_ijepa, train_vjepa, or train_wm checkpoint keys, got {sorted(payload)}"
+        f"or train_wm checkpoint keys, got {sorted(payload)}"
     )
 
 

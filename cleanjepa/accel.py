@@ -136,7 +136,7 @@ def maybe_compile(module: nn.Module, mode: str = "none") -> nn.Module:
         module: PyTorch module to compile.
         mode: "none" (no-op), "default", or "reduce-overhead".
     """
-    if mode == "none" or not hasattr(torch, "compile"):
+    if mode == "none":
         return module
     return torch.compile(module, mode=mode)
 

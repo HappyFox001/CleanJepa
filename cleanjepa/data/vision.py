@@ -422,8 +422,6 @@ class WebDatasetImageDataset(IterableDataset):
             yield img, _parse_label(raw_label)
 
 
-WebDatasetImageLoader = WebDatasetImageDataset
-
 
 class SyntheticImageDataset(Dataset):
     """Deterministic pure-PyTorch synthetic clustered image dataset for CPU smoke tests.

@@ -372,30 +372,7 @@ def test_eval_probe_loads_pretrain_image_ijepa_and_hub_checkpoints(monkeypatch, 
     assert parsed["schema"] == SCHEMA
     assert "knn_top1" in parsed["metrics"] and "random/knn_top1" in parsed["metrics"]
 
-    # 2. train_ijepa.py checkpoint (flat args dict, no CLS token).
-    ijepa_ckpt = tmp_path / "ijepa_epoch_01.pt"
-    torch.save(
-        {
-            "encoder": online_enc.state_dict(),
-            "target": target_enc.state_dict(),
-            "args": {
-                "img_size": 16,
-                "patch_size": 8,
-                "embed_dim": 24,
-                "depth": 1,
-                "heads": 2,
-            },
-        },
-        ijepa_ckpt,
-    )
-    loaded_ijepa, _ = eval_probe.load_encoder_checkpoint(str(ijepa_ckpt), device)
-    assert loaded_ijepa.use_cls_token is False
-    assert all(
-        torch.equal(loaded_ijepa.state_dict()[k], target_enc.state_dict()[k])
-        for k in target_enc.state_dict()
-    )
-
-    # 3. cleanjepa/v2 directory via cleanjepa.hub.from_pretrained contract:
+    # 2. cleanjepa/v2 directory via cleanjepa.hub.from_pretrained contract:
     #    both single-encoder bundle and kind="jepa" ModuleDict bundle with nested bundle["config"].
     bundle_dir = tmp_path / "v2_bundle"
     bundle_dir.mkdir()
@@ -810,32 +787,7 @@ def test_eval_probe_loads_pretrain_video_vjepa_and_build_video_dataset(monkeypat
         for k in online_vid.state_dict()
     )
 
-    # 2. train_vjepa.py checkpoint (flat args dict with num_frames + tubelet_size).
-    vjepa_ckpt = tmp_path / "vjepa_epoch_01.pt"
-    torch.save(
-        {
-            "encoder": online_vid.state_dict(),
-            "target": target_vid.state_dict(),
-            "args": {
-                "num_frames": 4,
-                "img_size": 16,
-                "patch_size": 8,
-                "tubelet_size": 2,
-                "embed_dim": 24,
-                "depth": 1,
-                "heads": 3,
-            },
-        },
-        vjepa_ckpt,
-    )
-    loaded_vjepa, _ = eval_probe.load_encoder_checkpoint(str(vjepa_ckpt), device)
-    assert isinstance(loaded_vjepa, VideoViTEncoder)
-    assert all(
-        torch.equal(loaded_vjepa.state_dict()[k], target_vid.state_dict()[k])
-        for k in target_vid.state_dict()
-    )
-
-    # 3. End-to-end dispatch to cleanjepa.data.video.build_video_dataset.
+    # 2. End-to-end dispatch to cleanjepa.data.video.build_video_dataset.
     seen_cfgs: list[dict[str, object]] = []
 
     def fake_build_video_dataset(cfg):

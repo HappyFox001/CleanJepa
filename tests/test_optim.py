@@ -13,7 +13,6 @@ from cleanjepa.configs import OptimConfig
 from cleanjepa.optim import (
     LARS,
     Muon,
-    MuonWithAuxAdam,
     apply_lr_wd,
     build_lr_schedule,
     build_optimizer,
@@ -78,8 +77,6 @@ def test_newtonschulz5_zero_matrix_and_validation():
 
 
 def test_split_muon_params_and_build_optimizer_routing():
-    assert MuonWithAuxAdam is Muon
-
     class _ToyModel(nn.Module):
         def __init__(self) -> None:
             super().__init__()

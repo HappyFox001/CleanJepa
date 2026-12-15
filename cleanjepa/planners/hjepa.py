@@ -312,7 +312,7 @@ class HierarchicalPlanner:
         def eager_rollout(init_emb: torch.Tensor, action_seq: torch.Tensor) -> torch.Tensor:
             return _rollout_with_context(level_mod, init_emb, action_seq, ctx_window)
 
-        if not self.compile_rollout or device.type != "cuda" or not hasattr(torch, "compile"):
+        if not self.compile_rollout or device.type != "cuda":
             return eager_rollout
         key = (level, ctx_window)
         compiled = self._compiled_rollouts.get(key)

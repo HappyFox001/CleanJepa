@@ -55,31 +55,6 @@ def block_causal_mask(num_frames: int, tokens_per_frame: int, device: torch.devi
     return frame[:, None] >= frame[None, :]
 
 
-def rope_rotate(x: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
-    """Rotary position embedding along the last axis.
-
-    Adjacent pairs (2i, 2i + 1) rotate by the angle `pos * 10000^(-2i / d)`. Position 0 is the
-    identity.
-
-    Args:
-        x: (..., L, d) queries or keys, d even.
-        pos: (L,) positions (any real values).
-
-    Returns:
-        (..., L, d) rotated tensor, same dtype as x.
-    """
-    d = x.size(-1)
-    omega = 1.0 / 10000 ** (torch.arange(d // 2, device=x.device, dtype=torch.float32) / (d / 2))
-    angle = pos.float()[:, None] * omega  # (L, d / 2)
-    # Each pair shares one frequency. The official code tiles the frequencies instead
-    # (`repeat(..., 2)`), which its comments call a bug kept for compatibility with released weights.
-    cos = angle.cos().repeat_interleave(2, dim=-1).to(x.dtype)  # (L, d)
-    sin = angle.sin().repeat_interleave(2, dim=-1).to(x.dtype)
-    x1, x2 = x.unflatten(-1, (-1, 2)).unbind(-1)  # (..., L, d / 2) each
-    rotated = torch.stack((-x2, x1), dim=-1).flatten(-2)  # (..., L, d)
-    return x * cos + rotated * sin
-
-
 def ac_rope_cos_sin_3d(
     head_dim: int,
     pos: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
@@ -163,11 +138,6 @@ class ACBlock(nn.Module):
         hidden = int(dim * mlp_ratio)
         self.fc1 = nn.Linear(dim, hidden)
         self.fc2 = nn.Linear(hidden, dim)
-
-    def _rope(self, x: torch.Tensor, pos: tuple[torch.Tensor, torch.Tensor, torch.Tensor]) -> torch.Tensor:
-        """(B, heads, L, head_dim) -> same, with time/row/column parts rotated by `pos` (3 x (L,))."""
-        cos, sin = ac_rope_cos_sin_3d(self.head_dim, pos, layout=self.rope_layout)
-        return apply_rope(x, cos, sin)
 
     def forward(
         self,

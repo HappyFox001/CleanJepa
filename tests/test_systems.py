@@ -8,6 +8,7 @@ import types
 
 import pytest
 import torch
+from helpers import rope_rotate
 from torch import nn
 
 from cleanjepa import (
@@ -21,7 +22,7 @@ from cleanjepa import (
     ViTEncoder,
 )
 from cleanjepa.models import MaskedPredictor
-from cleanjepa.models.ac_predictor import ac_rope_cos_sin_3d, rope_rotate
+from cleanjepa.models.ac_predictor import ac_rope_cos_sin_3d
 from cleanjepa.models.video_vit import rope_cos_sin_3d
 from cleanjepa.models.vit import apply_rope
 from cleanjepa.systems import (
@@ -537,7 +538,7 @@ def test_fused_rope_cpu_fallback_and_ac_rope_layouts(layout: str, head_dim: int)
     q_expected = apply_rope(q_ref, cos, sin)
     k_expected = apply_rope(k_ref, cos, sin)
 
-    # Interleaved layout must agree bit-for-bit with legacy per-axis `rope_rotate`.
+    # Interleaved layout must agree bit-for-bit with the per-axis reference `rope_rotate`.
     if layout == "interleaved":
         r = 2 * ((head_dim // 3) // 2)
         legacy = torch.cat(

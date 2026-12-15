@@ -276,7 +276,7 @@ from cleanjepa.training import (
     append_jsonl,
     export_pretrained_bundle,
     prepare_save_dir,
-    prune_epoch_checkpoints,
+    prune_checkpoints,
     resolve_amp,
     resume_mismatches,
     seed_epoch,
@@ -995,7 +995,7 @@ def main() -> None:
                     "action_stats": action_stats,
                 },
             )  # fmt: skip
-            prune_epoch_checkpoints(out, args.keep_last)
+            prune_checkpoints(out, keep_last=args.keep_last)
         if world_size > 1:
             dist.barrier()  # Other ranks wait for validation and the checkpoint before continuing.
 

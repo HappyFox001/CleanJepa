@@ -375,8 +375,6 @@ class Muon(torch.optim.Optimizer):
         return loss
 
 
-MuonWithAuxAdam = Muon
-
 
 def _extract_optim_dict(cfg: OptimConfig | Mapping[str, object]) -> dict[str, Any]:
     if isinstance(cfg, OptimConfig):

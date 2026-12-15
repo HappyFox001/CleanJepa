@@ -273,11 +273,6 @@ def prune_checkpoints(
     return removed
 
 
-def prune_epoch_checkpoints(save_dir: Path, keep_last: int) -> list[Path]:
-    """Delete older `epoch_*.pt` checkpoints, keeping the newest `keep_last`."""
-    return prune_checkpoints(save_dir, pattern="epoch_*.pt", keep_last=keep_last)
-
-
 def append_jsonl(path: Path, record: Mapping[str, object]) -> None:
     """Append one JSON record as a line to `path`, creating its directory if needed."""
     path.parent.mkdir(parents=True, exist_ok=True)

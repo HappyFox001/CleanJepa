@@ -102,7 +102,7 @@ class MPPISolver:
 
     def _rollout_for(self, device: torch.device):
         """The eager or compiled rollout callable for `device`."""
-        if not self.compile_rollout or device.type != "cuda" or not hasattr(torch, "compile"):
+        if not self.compile_rollout or device.type != "cuda":
             return self.model.rollout
         if self._compiled_rollout is None:
             def rollout(init_emb: torch.Tensor, action_seq: torch.Tensor) -> torch.Tensor:

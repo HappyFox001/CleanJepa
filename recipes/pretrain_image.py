@@ -101,7 +101,6 @@ from cleanjepa import (
     synchronize,
 )
 from cleanjepa.configs import (
-    OptimConfig,
     TrainConfig,
     parse_config_cli,
     save_config,
@@ -111,7 +110,6 @@ from cleanjepa.data import build_image_dataset
 from cleanjepa.masking import build_masker
 from cleanjepa.optim import (
     apply_lr_wd,
-    build_lr_schedule,
     build_optimizer,
     linear_ema_momentum,
 )
@@ -224,12 +222,6 @@ def resolve_config(cfg: TrainConfig) -> TrainConfig:
         cfg.objective.extra["proj_hidden_dim"] = proj_hidden
 
     return cfg
-
-
-def compute_lr(step: int, total_steps: int, optim: OptimConfig, steps_per_epoch: int) -> float:
-    """Compute the learning rate for 0-based update `step` of `total_steps`."""
-    schedule = build_lr_schedule(optim, total_steps, steps_per_epoch=steps_per_epoch)
-    return schedule(step)
 
 
 def make_datasets(cfg: TrainConfig) -> tuple[Dataset[Any], Dataset[Any] | None]:
@@ -670,8 +662,6 @@ def main(argv: Sequence[str] | None = None) -> None:
                 raw_projector.load_state_dict(resume_ckpt["projector"])
             if ema is not None and "target" in resume_ckpt:
                 ema.target.load_state_dict(resume_ckpt["target"])
-            if "mask_rng" in resume_ckpt:
-                mask_gen.set_state(resume_ckpt["mask_rng"].cpu())
 
         mp_dtype = amp_dtype if use_amp else None
         use_fp8 = cfg.system.amp == "fp8"
@@ -958,7 +948,6 @@ def main(argv: Sequence[str] | None = None) -> None:
                         "optimizer": opt_state,
                         "epoch": epoch,
                         "global_step": global_step,
-                        "mask_rng": mask_gen.get_state(),
                         "provenance": provenance,
                     }
                     if pred_state is not None:
