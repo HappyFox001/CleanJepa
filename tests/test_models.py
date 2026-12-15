@@ -183,7 +183,7 @@ def test_video_vit_and_frozen_dinov2_wrapper():
     )
     emb = wm.encode_pixels(torch.randn(2, 3, 3, 28, 28))
     assert emb.shape == (2, 3, 4, 32)
-    assert not emb.requires_grad or True  # projector stays trainable while backbone is frozen
+    assert emb.requires_grad  # The projector stays trainable while the backbone is frozen.
     assert all(not p.requires_grad for p in wm.encoder.parameters())
     assert any(p.requires_grad for p in wm.predictor.parameters())
 

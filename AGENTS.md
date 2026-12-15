@@ -226,8 +226,10 @@ touches them. The required `test` check gates on these jobs. CI has no CUDA GPU.
 - Prefer known-answer tests (closed forms, exact dynamics, hand-computed values) over shape and
   finiteness checks. Bugs here have passed shape-only tests before.
 - Recipe changes need an end-to-end test, and exact resume where the recipe supports resume.
-- Tests must run on CPU in seconds. GPU-only paths (CUDA AMP, real `torch.compile`, multi-GPU) need a
-  short manual GPU smoke run before release, because CI cannot cover them.
+- Tests must run on CPU in seconds. The suite pins itself to the CPU (`tests/conftest.py`); the
+  CUDA-only equivalence tests (Triton kernels, compiled rollouts) run on a CUDA machine with
+  `CLEANJEPA_TEST_CUDA=1 pytest -k cuda`. Run them, plus a short GPU smoke run of the other GPU-only
+  paths (CUDA AMP, multi-GPU), before a release, because CI cannot cover them.
 - Before committing: `ruff check .`, `pytest`, and `git diff --check` must pass.
 
 ## Results and data

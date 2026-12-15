@@ -332,6 +332,7 @@ def test_pick_device_prefers_cuda_then_mps_then_cpu(monkeypatch):
     assert pick_device("cpu") == torch.device("cpu")
 
 
+@pytest.mark.skipif(os.environ.get("CLEANJEPA_TEST_CUDA") == "1", reason="the CUDA-only run keeps the GPU visible")
 def test_suite_is_pinned_to_the_cpu():
     # conftest.py: recipes under test pick "auto" devices, and their known answers assume the CPU.
     assert pick_device("auto") == torch.device("cpu")

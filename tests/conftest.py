@@ -3,8 +3,11 @@
 The recipes pick CUDA (or MPS) when it is available, where TF32, autotuned kernels and
 nondeterministic reductions break the suite's bitwise resume checks and known answers. The full
 suite is pinned to the CPU everywhere; the macOS MPS CI job selects `-k mps` tests and checks
-their collection-time `skipif` conditions before this fixture runs. Other GPU paths are checked by
-manual smoke runs.
+their collection-time `skipif` conditions before this fixture runs.
+
+The CUDA-only tests (Triton kernel and compiled-rollout equivalence) are skipped under that pin. On a
+CUDA machine, run them alone with `CLEANJEPA_TEST_CUDA=1 pytest -k cuda`, which leaves the GPU visible;
+the rest of the suite is not meant to pass in that mode.
 """
 
 from __future__ import annotations
@@ -16,7 +19,8 @@ import pytest
 import torch
 
 # Hidden before CUDA initializes, and inherited by recipes the tests start as subprocesses.
-os.environ["CUDA_VISIBLE_DEVICES"] = ""
+if os.environ.get("CLEANJEPA_TEST_CUDA") != "1":
+    os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
 
 @pytest.fixture(autouse=True)
