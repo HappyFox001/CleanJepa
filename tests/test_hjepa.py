@@ -366,6 +366,11 @@ def test_train_hjepa_config_end_to_end_exact_resume_and_eval_plan(monkeypatch, t
     cfg_args = train_hjepa.parse_args(["--config", str(REPO_ROOT / "configs" / "hjepa_l2.yaml"), "--data", "x.h5"])
     assert (cfg_args.arch, cfg_args.num_levels, cfg_args.strides, cfg_args.windows) == ("hjepa", 2, [2], [1])
     assert (cfg_args.lr, cfg_args.upper_lr, cfg_args.upper_encoder) == (5e-5, 1e-5, "latent_mlp")
+    # A YAML value outside a flag's choices is refused like the flag itself: fp16 has no GradScaler here.
+    bad_yaml = tmp_path / "bad.yaml"
+    bad_yaml.write_text("amp: fp16\n", encoding="utf-8")
+    with pytest.raises(SystemExit):
+        train_hjepa.parse_args(["--config", str(bad_yaml), "--data", "x.h5"])
 
     data = _placeholder_data(tmp_path)
     common = [

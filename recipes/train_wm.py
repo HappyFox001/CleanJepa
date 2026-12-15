@@ -920,7 +920,8 @@ def main() -> None:
         roll_str = ""
         if main_rank and last_pixels is not None and last_actions is not None:
             # This is the last training batch, not held-out data, so label the metrics accordingly.
-            roll = rollout_mse(model, last_pixels, last_actions, init_steps=1)
+            with torch.no_grad():  # rollout_mse encodes the batch itself; no graph is needed here.
+                roll = rollout_mse(model, last_pixels, last_actions, init_steps=1)
             roll = {f"train_{k}": v for k, v in roll.items()}
             roll_str = " | " + " ".join(f"{k}={v.item():.4f}" for k, v in roll.items())
             epoch_record: dict[str, float | int] = {

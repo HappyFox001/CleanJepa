@@ -97,6 +97,22 @@ def _resolve_attentive_heads(embed_dim: int, requested: int | None) -> int:
     return 1
 
 
+def _check_distinct_splits(train_ds: Dataset, val_ds: Dataset, args: argparse.Namespace) -> None:
+    """Refuse a probe whose train and validation sets are the same data.
+
+    A folder without `<split>/` subfolders resolves both splits to the folder itself, and an HDF5 file
+    has no splits: a probe fit and scored on the same samples reports memorization, not transfer.
+    """
+    train_root, val_root = getattr(train_ds, "root", None), getattr(val_ds, "root", None)
+    same_folder = train_root is not None and train_root == val_root
+    same_file = args.data_source == "hdf5" and (args.val_data or args.data) == args.data
+    if same_folder or same_file:
+        raise SystemExit(
+            f"The train and validation sets are both {train_root if same_folder else args.data}: give the "
+            f"folder {args.train_split}/ and {args.val_split}/ subfolders, or pass --val-data."
+        )
+
+
 def _build_datasets(
     args: argparse.Namespace,
     img_size: int,
@@ -218,6 +234,7 @@ def _build_datasets(
         }
         train_ds = build_video_dataset(train_cfg)
         val_ds = build_video_dataset(val_cfg)
+        _check_distinct_splits(train_ds, val_ds, args)
         data_meta = {
             "source": video_source,
             "path": args.data,
@@ -261,6 +278,7 @@ def _build_datasets(
 
     train_ds = build_image_dataset(common_train)
     val_ds = build_image_dataset(common_val)
+    _check_distinct_splits(train_ds, val_ds, args)
     data_meta = {
         "source": args.data_source,
         "path": args.data,

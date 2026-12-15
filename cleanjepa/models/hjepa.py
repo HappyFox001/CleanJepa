@@ -585,8 +585,9 @@ class HJEPAWorldModel(nn.Module):
 
         When `sparse_level1_encode=True`, only the Level-1 frames actually read by at least one
         kept crop at any level are passed through the Level-1 visual encoder, scattering results
-        into a zero-filled full-length tensor before upper-level chunking. The cropped outputs are
-        numerically identical to dense encoding.
+        into a zero-filled full-length tensor before upper-level chunking. In eval mode the cropped
+        outputs equal dense encoding; in train mode a BatchNorm projector takes its batch statistics
+        from the kept frames only.
 
         Args:
             pixels: `(B, T_1, C, H, W)` normalized RGB frames (`T_1 >= required_level1_steps`).

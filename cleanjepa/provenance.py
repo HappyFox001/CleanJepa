@@ -27,10 +27,21 @@ def _git(*args: str) -> str | None:
     return out.stdout.strip() if out.returncode == 0 else None
 
 
+def _own_checkout() -> bool:
+    """Whether `_REPO` is itself the top of a git checkout.
+
+    git searches parent directories, so an installed package inside another project's checkout
+    (e.g. its `.venv/`) would otherwise report that project's commit.
+    """
+    top = _git("rev-parse", "--show-toplevel")
+    return top is not None and Path(top).resolve() == _REPO
+
+
 # Read once, when the library is imported: that is the code this process runs. Reading git at call
 # time would report whatever the checkout holds when a long run finishes, e.g. after a branch switch.
-_GIT_COMMIT = _git("rev-parse", "HEAD")
-_GIT_STATUS = _git("status", "--porcelain", "--untracked-files=no")
+_OWN_CHECKOUT = _own_checkout()
+_GIT_COMMIT = _git("rev-parse", "HEAD") if _OWN_CHECKOUT else None
+_GIT_STATUS = _git("status", "--porcelain", "--untracked-files=no") if _OWN_CHECKOUT else None
 
 
 def _device_name(device: torch.device | None) -> str:

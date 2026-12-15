@@ -222,6 +222,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     if defaults:
         p.set_defaults(**defaults)
     args = p.parse_args(argv)
+    # argparse checks `choices` on command-line values only, not on defaults set from YAML or presets.
+    for action in p._actions:
+        value = getattr(args, action.dest, None)
+        if action.choices is not None and value is not None and value not in action.choices:
+            p.error(f"{action.dest} must be one of {list(action.choices)}, got {value!r}.")
 
     if not args.data:
         p.error("--data is required (pass on CLI or in --config).")

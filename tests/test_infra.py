@@ -93,6 +93,19 @@ def test_provenance_records_the_commit_the_process_imported(monkeypatch):
     assert (after["git_commit"], after["git_dirty"]) == (before["git_commit"], before["git_dirty"])
 
 
+def test_provenance_ignores_a_checkout_the_package_is_only_nested_in(monkeypatch, tmp_path):
+    # git searches parent directories: a package installed under another project's checkout must
+    # not record that project's commit.
+    from cleanjepa import provenance
+
+    monkeypatch.setattr(provenance, "_git", lambda *args: str(provenance._REPO))
+    assert provenance._own_checkout()
+    monkeypatch.setattr(provenance, "_git", lambda *args: str(tmp_path))  # An enclosing checkout.
+    assert not provenance._own_checkout()
+    monkeypatch.setattr(provenance, "_git", lambda *args: None)  # Not in a checkout, or no git.
+    assert not provenance._own_checkout()
+
+
 def test_run_metadata_records_the_device_the_run_used(monkeypatch):
     from cleanjepa import provenance
 

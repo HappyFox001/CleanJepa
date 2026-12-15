@@ -27,7 +27,8 @@ class JEPAWorldModel(nn.Module):
         representation: "cls" (1 vector/frame, LeWM) or "patches" (N spatial tokens/frame).
         pool: Spatial pooling factor when representation == "patches".
         head_mode: "direct" (s_hat = pred_proj(h)) or "residual" (s_hat = s_t + head_d(h)).
-        relu_out: Apply RepReLU to projector and predictor outputs (non-negative LpWM / RDMReg).
+        relu_out: Apply RepReLU to the projector output and to the MLP prediction head (non-negative
+            LpWM / RDMReg); a linear prediction head stays unconstrained.
             Requires head_mode == "direct", since a residual update could make latents negative.
         predictor_depth: Number of AdaLN Transformer blocks in predictor.
         predictor_heads: Number of attention heads in predictor.

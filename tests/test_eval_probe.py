@@ -1080,6 +1080,22 @@ def test_eval_probe_recipe_dense_synthetic_end_to_end(tmp_path, video):
     assert "linear_top1" not in metrics
 
 
+def test_eval_probe_refuses_train_and_val_sets_that_are_the_same_data(tmp_path):
+    # A folder without split subfolders resolves both splits to itself, and HDF5 files have no splits.
+    eval_probe = _load_recipe("eval_probe")
+    check = eval_probe._check_distinct_splits
+    folder = types.SimpleNamespace(data_source="imagefolder", data=str(tmp_path), val_data=None, train_split="train", val_split="val")
+    train, val = types.SimpleNamespace(root=tmp_path / "train"), types.SimpleNamespace(root=tmp_path / "val")
+    check(train, val, folder)
+    with pytest.raises(SystemExit, match="--val-data"):
+        check(types.SimpleNamespace(root=tmp_path), types.SimpleNamespace(root=tmp_path), folder)
+    hdf5 = types.SimpleNamespace(data_source="hdf5", data="a.h5", val_data=None, train_split="train", val_split="val")
+    with pytest.raises(SystemExit, match="--val-data"):
+        check(object(), object(), hdf5)
+    hdf5.val_data = "b.h5"
+    check(object(), object(), hdf5)
+
+
 def test_eval_probe_dense_rejects_datasets_without_masks():
     eval_probe = _load_recipe("eval_probe")
     args = eval_probe.parse_args(["--probe", "dense", "--data", "/does/not/matter"])
