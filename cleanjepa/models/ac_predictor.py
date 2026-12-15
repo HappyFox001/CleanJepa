@@ -203,6 +203,8 @@ class ACPredictor(nn.Module):
             )
         self.grid = (grid_size, grid_size) if isinstance(grid_size, int) else tuple(grid_size)
         self.num_tokens = self.grid[0] * self.grid[1]
+        self.embed_dim = int(embed_dim)
+        self.action_dim = int(action_dim)
         self.state_dim = state_dim
         self.num_cond = 2 if state_dim > 0 else 1
         self.rope_layout = rope_layout
@@ -316,6 +318,14 @@ class VJEPA2ACWorldModel(nn.Module):
         self.predictor = predictor
         self.history_size = history_size
         self.normalize_reps = normalize_reps
+
+    @property
+    def embed_dim(self) -> int:
+        return self.predictor.embed_dim
+
+    @property
+    def action_dim(self) -> int:
+        return self.predictor.action_dim
 
     def train(self, mode: bool = True) -> VJEPA2ACWorldModel:
         super().train(mode)

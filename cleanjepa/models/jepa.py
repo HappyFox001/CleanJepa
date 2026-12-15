@@ -133,6 +133,7 @@ class JEPAWorldModel(nn.Module):
         self.head_mode = head_mode
         self.history_size = history_size
         self.embed_dim = embed_dim
+        self.action_dim = int(action_dim)
         if self.frozen_eyes:
             for parameter in self.encoder.parameters():
                 parameter.requires_grad_(False)

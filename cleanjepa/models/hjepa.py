@@ -520,6 +520,10 @@ class HJEPAWorldModel(nn.Module):
     def embed_dim(self) -> int:
         return self.level1.embed_dim
 
+    @property
+    def action_dim(self) -> int:
+        return self.level1.action_dim
+
     def get_level(self, level: int) -> JEPAWorldModel | HierarchicalLevel:
         """Return 1-based level module (`1` -> `level1`, `k >= 2` -> `upper_levels[k - 2]`)."""
         if level < 1 or level > self.num_levels:

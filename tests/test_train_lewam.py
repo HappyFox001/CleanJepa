@@ -186,3 +186,31 @@ def test_eval_plan_plans_with_a_lewam_checkpoint(tmp_path):
         assert result["metrics"]["success_rate"] in {0.0, 0.5, 1.0}
     with pytest.raises(SystemExit, match="grad"):
         eval_plan.main(["--env", "grid9-l1", "--ckpt", ckpt, "--planner", "grad"])
+
+
+def test_lewam_windows_reopens_h5_handle_on_pid_change_and_validates_preset_choices(monkeypatch, tmp_path):
+    import os
+
+    train_lewam = _load_recipe("train_lewam")
+    path = _toy_data(tmp_path)
+    ds = train_lewam.LeWAMWindows(
+        path, history_len=2, history_stride=1, num_actions=2, num_states=1, frameskip=1, goal_type="sampled", h_max=2
+    )
+    first = ds[0]
+    first_handle = ds._file
+    assert first_handle is not None and ds._file_pid == os.getpid()
+
+    # Simulate a forked DataLoader worker: new PID must reopen its own HDF5 handle.
+    fake_pid = os.getpid() + 10_000
+    monkeypatch.setattr(os, "getpid", lambda: fake_pid)
+    second = ds[0]
+    assert ds._file is not first_handle and ds._file_pid == fake_pid
+    assert torch.equal(first["history"], second["history"])
+    first_handle.close()
+    ds._file.close()
+
+    # Preset injection must still honor argparse choices via validate_parser_choices.
+    bad_presets = {**train_lewam.PRESETS, "gr": {**train_lewam.PRESETS["gr"], "amp": "fp16"}}
+    monkeypatch.setattr(train_lewam, "PRESETS", bad_presets)
+    with pytest.raises(SystemExit):
+        train_lewam.parse_args(["--data", path, "--preset", "gr"])

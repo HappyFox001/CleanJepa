@@ -278,8 +278,8 @@ from cleanjepa.training import (
     prepare_save_dir,
     prune_checkpoints,
     resolve_amp,
-    resume_mismatches,
     seed_epoch,
+    validate_world_model_resume,
     warmup_cosine,
 )
 
@@ -500,21 +500,10 @@ def check_resume(
     saved_args = dict(ckpt["args"])
     # Checkpoints from before --state-dim existed used the encoder/state width for both.
     saved_args.setdefault("state_dim", saved_args.get("embed_dim", args.state_dim))
-    mismatches = resume_mismatches(saved_args, vars(args), RESUME_FREE_ARGS, LEGACY_ARGS, REG_ARGS, args.reg)
-    if mismatches:
-        key, saved_value, current = mismatches[0]
-        raise SystemExit(f"--resume mismatch: checkpoint has {key}={saved_value!r}, but this run has {key}={current!r}.")
-
-    saved_steps = ckpt.get("steps_per_epoch", steps_per_epoch)
-    if saved_steps != steps_per_epoch:
-        raise SystemExit(f"--resume mismatch: checkpoint has {saved_steps} steps per epoch, this run has {steps_per_epoch}.")
-    saved_stats = ckpt.get("action_stats")
-    if saved_stats is not None and action_stats is not None:
-        if any(not torch.equal(saved_stats[k].cpu(), action_stats[k].cpu()) for k in ("mean", "std")):
-            raise SystemExit("--resume mismatch: the dataset's action statistics differ from the checkpoint's.")
-    saved_print = ckpt.get("data_fingerprint")
-    if saved_print is not None and data_fingerprint is not None and saved_print != data_fingerprint:
-        raise SystemExit(f"--resume mismatch: the dataset file changed ({saved_print} != {data_fingerprint}).")
+    validate_world_model_resume(
+        ckpt, vars(args), action_stats, steps_per_epoch, data_fingerprint,
+        free=RESUME_FREE_ARGS, legacy=LEGACY_ARGS, scoped=REG_ARGS, scope=args.reg, saved_args=saved_args,
+    )  # fmt: skip
 
 
 def main() -> None:

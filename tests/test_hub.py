@@ -1536,3 +1536,79 @@ def test_official_vjepa2_ac_conversion_inference_and_parity(
         ref_custom_width.state_dict(), grid_size=(2, 3), heads=2
     )
     assert loaded_custom.blocks[0].heads == 2
+
+
+def test_world_model_action_dim_recorded_and_legacy_fallback(tmp_path: Path):
+    from cleanjepa.checkpoint import infer_action_dim, load_world_model
+    from cleanjepa.models import LeWAM
+
+    # Explicit recorded action_dim takes precedence even when legacy weight keys are absent.
+    assert infer_action_dim({"arch": "jepa"}, {}, recorded=5) == 5
+    # Legacy fallback inspects the architecture's action weight width.
+    assert infer_action_dim({"arch": "jepa"}, {"action_encoder.net.0.weight": torch.zeros(8, 6)}) == 6
+    assert infer_action_dim({"arch": "lewam"}, {"action_proj.weight": torch.zeros(8, 3)}) == 3
+    assert infer_action_dim({"arch": "hjepa"}, {"level1.action_encoder.net.0.weight": torch.zeros(8, 4)}) == 4
+    assert infer_action_dim({"arch": "vjepa2_ac"}, {"predictor.action_encoder.weight": torch.zeros(8, 7)}) == 7
+    with pytest.raises(ValueError, match="Cannot infer action_dim"):
+        infer_action_dim({"arch": "jepa"}, {})
+
+    # LeWAM records raw action_dim (for build_world_model), not frameskip * action_raw_dim, in both
+    # v1 checkpoints and cleanjepa/v2 bundles, and round-trips cleanly.
+    lewam_cfg = {
+        "arch": "lewam",
+        "img_size": 28,
+        "patch_size": 7,
+        "embed_dim": 16,
+        "enc_depth": 1,
+        "enc_heads": 2,
+        "frameskip": 3,
+        "z_dim": 16,
+        "proj_hidden": 32,
+        "d_model": 16,
+        "n_heads": 2,
+        "depth": 1,
+        "dropout": 0.0,
+        "n_flow_steps": 2,
+        "num_actions_pred": 3,
+        "num_states_pred": 1,
+        "history_size": 2,
+        "goal_type": "sampled",
+        "action_head": "mse",
+        "state_head": "mse",
+        "flow_alpha_act": 1.0,
+        "flow_alpha_state": 1.0,
+    }
+    torch.manual_seed(0)
+    lewam = LeWAM(
+        ViTEncoder(img_size=28, patch_size=7, embed_dim=16, depth=1, heads=2),
+        action_dim=2,
+        frameskip=3,
+        z_dim=16,
+        proj_hidden=32,
+        d_model=16,
+        n_heads=2,
+        depth=1,
+        dropout=0.0,
+        n_flow_steps=2,
+        num_actions_pred=3,
+        num_states_pred=1,
+        history_len=2,
+        goal_type="sampled",
+        action_head="mse",
+        state_head="mse",
+    ).eval()
+    pt_path = tmp_path / "lewam.pt"
+    save_world_model(pt_path, lewam, lewam_cfg)
+    raw_pt = torch.load(pt_path, map_location="cpu", weights_only=True)
+    assert raw_pt["action_dim"] == 2
+    reloaded_pt, _, _ = load_world_model(pt_path, device="cpu")
+    assert isinstance(reloaded_pt, LeWAM) and reloaded_pt.action_dim == 6
+    _assert_state_dicts_equal(lewam, reloaded_pt)
+
+    bundle_dir = save_pretrained(lewam, tmp_path / "lewam_v2", lewam_cfg)
+    bundle_json = json.loads((bundle_dir / "config.json").read_text(encoding="utf-8"))
+    assert bundle_json["kind"] == "world_model"
+    assert bundle_json["action_dim"] == 2
+    reloaded_v2 = from_pretrained(bundle_dir, device="cpu")
+    assert isinstance(reloaded_v2, LeWAM) and reloaded_v2.action_dim == 6
+    _assert_state_dicts_equal(lewam, reloaded_v2)

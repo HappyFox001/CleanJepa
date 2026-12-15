@@ -212,6 +212,63 @@ def resume_mismatches(
     return mismatches
 
 
+def validate_parser_choices(parser: Any, args: Any) -> None:
+    """Enforce argparse `choices` on values populated from YAML configs or presets.
+
+    `argparse` checks `choices` only for explicit CLI tokens; values injected via `set_defaults`
+    otherwise bypass validation and can silently run unsupported modes (e.g. `amp: fp16` without a
+    GradScaler).
+    """
+    for action in parser._actions:
+        value = getattr(args, action.dest, None)
+        if action.choices is not None and value is not None and value not in action.choices:
+            parser.error(f"{action.dest} must be one of {list(action.choices)}, got {value!r}.")
+
+
+def validate_world_model_resume(
+    ckpt: Mapping[str, Any],
+    current_args: Mapping[str, object],
+    action_stats: Mapping[str, torch.Tensor] | None,
+    steps_per_epoch: int,
+    data_fingerprint: Mapping[str, object] | None = None,
+    *,
+    free: Iterable[str] = (),
+    legacy: Mapping[str, object] | None = None,
+    scoped: Mapping[str, str] | None = None,
+    scope: str | None = None,
+    saved_args: Mapping[str, object] | None = None,
+    require_recorded_stats: bool = False,
+) -> None:
+    """Refuse to resume a world-model run if settings, epoch length, or dataset properties changed."""
+    saved = ckpt["args"] if saved_args is None else saved_args
+    mismatches = resume_mismatches(saved, current_args, free, legacy, scoped, scope)
+    if mismatches:
+        key, saved_value, current = mismatches[0]
+        raise SystemExit(
+            f"--resume mismatch: checkpoint has {key}={saved_value!r}, but this run has {key}={current!r}."
+        )
+    saved_steps = ckpt.get("steps_per_epoch") if require_recorded_stats else ckpt.get("steps_per_epoch", steps_per_epoch)
+    if saved_steps != steps_per_epoch:
+        raise SystemExit(
+            f"--resume mismatch: checkpoint has {saved_steps} steps per epoch, this run has {steps_per_epoch}."
+        )
+    saved_stats = ckpt.get("action_stats")
+    if require_recorded_stats:
+        if saved_stats is None or action_stats is None or any(
+            not torch.equal(saved_stats[k].cpu(), action_stats[k].cpu()) for k in ("mean", "std")
+        ):
+            raise SystemExit("--resume mismatch: the dataset's action statistics differ from the checkpoint's.")
+    elif saved_stats is not None and action_stats is not None:
+        if any(not torch.equal(saved_stats[k].cpu(), action_stats[k].cpu()) for k in ("mean", "std")):
+            raise SystemExit("--resume mismatch: the dataset's action statistics differ from the checkpoint's.")
+    saved_print = ckpt.get("data_fingerprint")
+    if require_recorded_stats:
+        if saved_print != data_fingerprint:
+            raise SystemExit(f"--resume mismatch: the dataset file changed ({saved_print} != {data_fingerprint}).")
+    elif saved_print is not None and data_fingerprint is not None and saved_print != data_fingerprint:
+        raise SystemExit(f"--resume mismatch: the dataset file changed ({saved_print} != {data_fingerprint}).")
+
+
 def prepare_save_dir(save_dir: Path, resume: str | None, global_step: int) -> None:
     """Keep each run's outputs separate, and drop metric rows that a resumed run will log again.
 
@@ -479,15 +536,18 @@ def autocast_context(device: torch.device, amp: str) -> AbstractContextManager[A
 
 
 def unwrap_model(model: nn.Module) -> nn.Module:
-    """Unwrap nested `DistributedDataParallel` (`.module`) and `torch.compile` (`._orig_mod`)."""
-    current = model
-    while True:
+    """Unwrap nested `DistributedDataParallel`/`DataParallel` (`.module`) and `torch.compile` (`._orig_mod`)."""
+    current: Any = model
+    seen: set[int] = set()
+    while id(current) not in seen:
+        seen.add(id(current))
         if hasattr(current, "_orig_mod") and isinstance(current._orig_mod, nn.Module):
             current = current._orig_mod
-        elif isinstance(current, nn.parallel.DistributedDataParallel):
+        elif isinstance(current, (nn.parallel.DistributedDataParallel, nn.DataParallel)):
             current = current.module
         else:
-            return current
+            break
+    return current
 
 
 def _has_dtensor(module: nn.Module) -> bool:

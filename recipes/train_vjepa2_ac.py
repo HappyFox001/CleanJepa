@@ -528,6 +528,7 @@ def main(argv: list[str] | None = None) -> None:
         if save_dir is not None:
             payload = {
                 "format": CHECKPOINT_FORMAT,
+                "action_dim": int(model.action_dim),
                 "model": {k.replace("._orig_mod.", "."): v for k, v in model.state_dict().items()},
                 "optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict(), "args": vars(args),
                 "data_fingerprint": data_fingerprint, "encoder_fingerprint": encoder_fingerprint,

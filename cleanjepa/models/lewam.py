@@ -283,6 +283,16 @@ class LeWAM(nn.Module):
         """History frames H (the planners' name for it)."""
         return self.history_len
 
+    @property
+    def embed_dim(self) -> int:
+        """Latent width z_dim (matches the world-model contract)."""
+        return self.z_dim
+
+    @property
+    def action_dim(self) -> int:
+        """Action width of one model step: frameskip * action_raw_dim."""
+        return self.frameskip * self.action_raw_dim
+
     # -- Encoding --
     def encode(self, pixels: torch.Tensor) -> torch.Tensor:
         """(N, C, H, W) normalized images -> (N, z_dim) latents."""

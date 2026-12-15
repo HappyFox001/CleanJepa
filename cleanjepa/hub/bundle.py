@@ -21,11 +21,11 @@ import torch
 from torch import nn
 
 from cleanjepa.checkpoint import (
-    _ACTION_KEY,
     CHECKPOINT_FORMAT,
-    arch_of,
     build_world_model,
+    infer_action_dim,
     load_world_model,
+    model_builder_action_dim,
 )
 from cleanjepa.configs import EncoderConfig, PredictorConfig, TrainConfig, to_dict
 from cleanjepa.hub.official import (
@@ -50,6 +50,7 @@ from cleanjepa.models import (
     build_predictor,
 )
 from cleanjepa.provenance import run_metadata
+from cleanjepa.training import unwrap_model
 
 HUB_FORMAT = "cleanjepa/v2"
 WEIGHTS_FILENAME = "model.safetensors"
@@ -206,24 +207,9 @@ def _record_nondefault_model_attrs(model: nn.Module, cfg: dict[str, Any]) -> Non
             cfg["rope_layout"] = str(rope_layout)
 
 
-def _unwrap_model(model: nn.Module) -> nn.Module:
-    """Unwrap `torch.compile` (`_orig_mod`) and DDP (`module`) wrappers for config inspection."""
-    cur: Any = model
-    seen: set[int] = set()
-    while id(cur) not in seen:
-        seen.add(id(cur))
-        if hasattr(cur, "_orig_mod") and isinstance(cur._orig_mod, nn.Module):
-            cur = cur._orig_mod
-        elif hasattr(cur, "module") and isinstance(cur.module, nn.Module):
-            cur = cur.module
-        else:
-            break
-    return cur
-
-
 def _infer_model_config(model: nn.Module) -> dict[str, Any]:
     """Infer a `cleanjepa/v2` config dict directly from a built-in CleanJepa module."""
-    inner = _unwrap_model(model)
+    inner = unwrap_model(model)
     if isinstance(inner, ViTEncoder):
         heads = int(inner.blocks[0].heads) if inner.blocks else 1
         mlp_ratio = (
@@ -286,8 +272,8 @@ def _infer_model_config(model: nn.Module) -> dict[str, Any]:
         )
         cfg = {
             "name": "ac",
-            "embed_dim": int(inner.predictor_embed.in_features),
-            "action_dim": int(inner.action_encoder.in_features),
+            "embed_dim": int(inner.embed_dim),
+            "action_dim": int(inner.action_dim),
             "grid_size": list(inner.grid),
             "state_dim": int(inner.state_dim),
             "pred_dim": pred_dim,
@@ -402,9 +388,10 @@ def save_pretrained(
     """Save a model in the `cleanjepa/v2` Hub format (`model.safetensors` + `config.json`)."""
     from safetensors.torch import save_file
 
-    resolved_input_cfg = _infer_model_config(model) if config is None else config
-    resolved_kind = _infer_kind(_unwrap_model(model), resolved_input_cfg, kind)
-    resolved_cfg = _resolve_config_for_save(_unwrap_model(model), resolved_input_cfg, resolved_kind)
+    inner = unwrap_model(model)
+    resolved_input_cfg = _infer_model_config(inner) if config is None else config
+    resolved_kind = _infer_kind(inner, resolved_input_cfg, kind)
+    resolved_cfg = _resolve_config_for_save(inner, resolved_input_cfg, resolved_kind)
     state = _prepare_safetensors_state(model)
 
     directory = Path(save_dir)
@@ -426,9 +413,14 @@ def save_pretrained(
         "metadata": _plain_json(metadata) if metadata is not None else {},
     }
     if resolved_kind == "world_model":
-        action_key = _ACTION_KEY[arch_of(resolved_cfg)]
-        if action_key in state:
-            bundle["action_dim"] = int(state[action_key].shape[1])
+        recorded = model_builder_action_dim(getattr(inner, "_source", inner))
+        if recorded is not None:
+            bundle["action_dim"] = recorded
+        else:
+            try:
+                bundle["action_dim"] = infer_action_dim(resolved_cfg, state)
+            except ValueError:
+                pass
 
     _atomic_write_text(
         directory / CONFIG_FILENAME,
@@ -674,7 +666,7 @@ def from_pretrained(
             cfg["model_config"] = model_config
             if model_config.get("arch") == "vjepa2_ac":
                 cfg["arch"] = "vjepa2_ac"
-        action_dim = int(state_dict[_ACTION_KEY[arch_of(cfg)]].shape[1])
+        action_dim = infer_action_dim(cfg, state_dict, recorded=bundle.get("action_dim"))
         model = build_world_model(cfg, action_dim, device="cpu")
     else:
         kind = str(bundle.get("kind", ""))
@@ -688,15 +680,8 @@ def from_pretrained(
         elif kind == "predictor":
             model = build_predictor(cfg)
         elif kind == "world_model":
-            action_dim = bundle.get("action_dim")
-            if action_dim is None:
-                action_key = _ACTION_KEY[arch_of(cfg)]
-                if action_key not in state_dict:
-                    raise ValueError(
-                        f"Cannot infer action_dim: {action_key!r} missing from {WEIGHTS_FILENAME}."
-                    )
-                action_dim = int(state_dict[action_key].shape[1])
-            model = build_world_model(dict(cfg), int(action_dim), device="cpu")
+            action_dim = infer_action_dim(cfg, state_dict, recorded=bundle.get("action_dim"))
+            model = build_world_model(dict(cfg), action_dim, device="cpu")
         else:
             model = _build_jepa_from_config(cfg, state_dict)
 

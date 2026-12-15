@@ -1411,3 +1411,53 @@ def test_encoder_registry_builds_register_tokens():
         {"encoder": "vit", "img_size": 16, "patch_size": 8, "embed_dim": 32, "depth": 1, "heads": 4}
     )
     assert plain.num_register_tokens == 0 and plain.register_tokens is None
+
+
+def test_world_models_expose_unified_public_contract():
+    from cleanjepa.checkpoint import model_builder_action_dim
+    from cleanjepa.models import (
+        ACPredictor,
+        HierarchicalLevel,
+        HJEPAWorldModel,
+        LeWAM,
+        VJEPA2ACWorldModel,
+    )
+
+    eval_plan = _load_recipe("eval_plan")
+
+    enc = _tiny_encoder()
+    wm = JEPAWorldModel(enc, action_dim=6, embed_dim=32, history_size=3, **TINY_MODEL)
+    assert (wm.action_dim, wm.embed_dim, wm.history_size) == (6, 32, 3)
+    assert model_builder_action_dim(wm) == 6
+    assert eval_plan.model_action_dim(wm) == 6
+
+    lewam = LeWAM(
+        _tiny_encoder(), action_dim=2, frameskip=5, z_dim=16, proj_hidden=32,
+        d_model=16, n_heads=2, depth=1, history_len=2,
+    )
+    assert (lewam.action_dim, lewam.embed_dim, lewam.history_size) == (10, 16, 2)
+    assert model_builder_action_dim(lewam) == 2
+    assert eval_plan.model_action_dim(lewam) == 10
+
+    lvl2 = HierarchicalLevel(
+        input_dim=32, embed_dim=24, action_dim=4, temporal_stride=2, temporal_window_size=1,
+        history_size=2, predictor_depth=1, predictor_heads=2, predictor_mlp_dim=32,
+        projector_hidden_dim=32,
+    )
+    hjepa = HJEPAWorldModel(wm, [lvl2])
+    assert (hjepa.action_dim, hjepa.embed_dim, hjepa.history_size) == (6, 32, 3)
+    assert model_builder_action_dim(hjepa) == 6
+    assert eval_plan.model_action_dim(hjepa) == 6
+
+    ac_enc = ViTEncoder(img_size=16, patch_size=8, embed_dim=24, depth=1, heads=2)
+    ac_pred = ACPredictor(embed_dim=24, action_dim=7, grid_size=(2, 2), pred_dim=24, depth=1, heads=2)
+    vjepa_ac = VJEPA2ACWorldModel(ac_enc, ac_pred, history_size=4)
+    assert (ac_pred.action_dim, ac_pred.embed_dim) == (7, 24)
+    assert (vjepa_ac.action_dim, vjepa_ac.embed_dim, vjepa_ac.history_size) == (7, 24, 4)
+    assert model_builder_action_dim(vjepa_ac) == 7
+    assert eval_plan.model_action_dim(vjepa_ac) == 7
+
+    class _CustomWorldModel(torch.nn.Module):
+        action_dim = 9
+
+    assert eval_plan.model_action_dim(_CustomWorldModel()) == 9

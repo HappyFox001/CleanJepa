@@ -79,8 +79,9 @@ from cleanjepa.training import (
     prepare_save_dir,
     prune_checkpoints,
     resolve_amp,
-    resume_mismatches,
     seed_epoch,
+    validate_parser_choices,
+    validate_world_model_resume,
     warmup_cosine,
 )
 
@@ -222,11 +223,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     if defaults:
         p.set_defaults(**defaults)
     args = p.parse_args(argv)
-    # argparse checks `choices` on command-line values only, not on defaults set from YAML or presets.
-    for action in p._actions:
-        value = getattr(args, action.dest, None)
-        if action.choices is not None and value is not None and value not in action.choices:
-            p.error(f"{action.dest} must be one of {list(action.choices)}, got {value!r}.")
+    validate_parser_choices(p, args)
 
     if not args.data:
         p.error("--data is required (pass on CLI or in --config).")
@@ -368,24 +365,10 @@ def check_resume(
     data_fingerprint: dict[str, object] | None = None,
 ) -> None:
     """Refuse to resume if any experiment setting or dataset fingerprint changed."""
-    mismatches = resume_mismatches(ckpt["args"], vars(args), RESUME_FREE_ARGS, LEGACY_ARGS)
-    if mismatches:
-        key, saved_val, current = mismatches[0]
-        raise SystemExit(f"--resume mismatch: checkpoint has {key}={saved_val!r}, but this run has {key}={current!r}.")
-    if ckpt.get("steps_per_epoch", steps_per_epoch) != steps_per_epoch:
-        raise SystemExit(
-            f"--resume mismatch: checkpoint had {ckpt['steps_per_epoch']} steps/epoch, this run has {steps_per_epoch}."
-        )
-    saved_fp = ckpt.get("data_fingerprint")
-    if saved_fp is not None and data_fingerprint is not None and saved_fp != data_fingerprint:
-        raise SystemExit("--resume mismatch: --data does not match the file the checkpoint was trained on.")
-    saved_stats = ckpt.get("action_stats")
-    if saved_stats is not None and action_stats is not None:
-        if not (
-            torch.allclose(saved_stats["mean"].cpu(), action_stats["mean"].cpu())
-            and torch.allclose(saved_stats["std"].cpu(), action_stats["std"].cpu())
-        ):
-            raise SystemExit("--resume mismatch: dataset action normalization stats differ from the checkpoint.")
+    validate_world_model_resume(
+        ckpt, vars(args), action_stats, steps_per_epoch, data_fingerprint,
+        free=RESUME_FREE_ARGS, legacy=LEGACY_ARGS,
+    )  # fmt: skip
 
 
 def main(argv: Sequence[str] | None = None) -> None:

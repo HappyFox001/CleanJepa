@@ -303,3 +303,76 @@ def test_wrap_distributed_unwrap_and_export_pretrained_bundle(tmp_path):
     assert isinstance(reloaded, ViTEncoder) and not reloaded.use_cls_token
     for k, v in enc.state_dict().items():
         assert torch.equal(reloaded.state_dict()[k], v)
+
+
+def test_validate_parser_choices_and_world_model_resume():
+    import argparse
+
+    from cleanjepa.training import (
+        unwrap_model,
+        validate_parser_choices,
+        validate_world_model_resume,
+    )
+
+    p = argparse.ArgumentParser()
+    p.add_argument("--amp", choices=["none", "bf16"], default="none")
+    p.set_defaults(amp="fp16")
+    args = p.parse_args([])
+    assert args.amp == "fp16"  # argparse alone skips choices on set_defaults
+    with pytest.raises(SystemExit):
+        validate_parser_choices(p, args)
+
+    stats = {"mean": torch.tensor([0.1, -0.2]), "std": torch.tensor([1.0, 2.0])}
+    fp = {"size": 123, "sha256": "abc"}
+    ckpt = {
+        "args": {"lr": 1e-4, "epochs": 5, "save_dir": "a"},
+        "steps_per_epoch": 10,
+        "action_stats": stats,
+        "data_fingerprint": fp,
+    }
+    validate_world_model_resume(
+        ckpt, {"lr": 1e-4, "epochs": 5, "save_dir": "b"}, stats, 10, fp, free={"save_dir"}
+    )
+    with pytest.raises(SystemExit, match="mismatch.*lr"):
+        validate_world_model_resume(ckpt, {"lr": 2e-4, "epochs": 5, "save_dir": "b"}, stats, 10, fp, free={"save_dir"})
+    with pytest.raises(SystemExit, match="steps per epoch"):
+        validate_world_model_resume(ckpt, {"lr": 1e-4, "epochs": 5, "save_dir": "b"}, stats, 12, fp, free={"save_dir"})
+    with pytest.raises(SystemExit, match="action statistics"):
+        validate_world_model_resume(
+            ckpt,
+            {"lr": 1e-4, "epochs": 5, "save_dir": "b"},
+            {"mean": torch.tensor([9.0, 0.0]), "std": stats["std"]},
+            10,
+            fp,
+            free={"save_dir"},
+        )
+    with pytest.raises(SystemExit, match="dataset file changed"):
+        validate_world_model_resume(
+            ckpt, {"lr": 1e-4, "epochs": 5, "save_dir": "b"}, stats, 10, {"size": 999}, free={"save_dir"}
+        )
+    with pytest.raises(SystemExit, match="action statistics"):
+        validate_world_model_resume(
+            {"args": {"lr": 1e-4}, "steps_per_epoch": 10},
+            {"lr": 1e-4},
+            stats,
+            10,
+            fp,
+            require_recorded_stats=True,
+        )
+
+    # unwrap_model handles nested _orig_mod wrappers and guards against cycles.
+    inner = torch.nn.Linear(2, 2)
+
+    class _CycleProxy(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self._orig_mod = self
+
+    class _Wrap(torch.nn.Module):
+        def __init__(self, mod: torch.nn.Module) -> None:
+            super().__init__()
+            self._orig_mod = mod
+
+    assert unwrap_model(_Wrap(_Wrap(inner))) is inner
+    cycle = _CycleProxy()
+    assert unwrap_model(cycle) is cycle

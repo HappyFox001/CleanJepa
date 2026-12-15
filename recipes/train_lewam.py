@@ -55,6 +55,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import time
 from pathlib import Path
 
@@ -81,8 +82,9 @@ from cleanjepa.training import (
     export_pretrained_bundle,
     prepare_save_dir,
     resolve_amp,
-    resume_mismatches,
     seed_epoch,
+    validate_parser_choices,
+    validate_world_model_resume,
 )
 
 # Settings that may differ on resume because they do not change the experiment.
@@ -162,6 +164,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         # Presets replace the parser defaults, so an explicit flag still wins on the re-parse.
         p.set_defaults(**PRESETS[args.preset])
         args = p.parse_args(argv)
+    validate_parser_choices(p, args)
 
     # Resolve defaults before training so checkpoints record the values that were used.
     args.arch = "lewam"
@@ -200,7 +203,7 @@ class LeWAMWindows(Dataset):
         import hdf5plugin  # noqa: F401
         import numpy as np
 
-        self.path, self._file = path, None
+        self.path, self._file, self._file_pid = path, None, None
         self.history_len, self.history_stride = history_len, history_stride
         self.num_actions, self.num_states, self.frameskip = num_actions, num_states, frameskip
         self.goal_type, self.h_max = goal_type, h_max
@@ -244,7 +247,7 @@ class LeWAMWindows(Dataset):
 
     def __getstate__(self) -> dict:
         # An open HDF5 handle must not be shared with DataLoader workers.
-        return {**self.__dict__, "_file": None}
+        return {**self.__dict__, "_file": None, "_file_pid": None}
 
     def __len__(self) -> int:
         return self.frame_start.numel()
@@ -285,11 +288,14 @@ class LeWAMWindows(Dataset):
 
     def _frames(self, rows: list[int]) -> torch.Tensor:
         """Rows of `pixels` (any order, repeats allowed) -> (len(rows), 3, h, w) uint8, one sorted read."""
-        if self._file is None:
+        pid = os.getpid()
+        if self._file is None or self._file_pid != pid:
             import h5py
             import hdf5plugin  # noqa: F401
 
+            # Reopen per worker PID so a forked DataLoader worker never shares a parent HDF5 handle.
             self._file = h5py.File(self.path, "r")
+            self._file_pid = pid
         unique = sorted(set(rows))
         px = torch.from_numpy(self._file["pixels"][unique]).permute(0, 3, 1, 2)  # (M, 3, h, w)
         where = {r: j for j, r in enumerate(unique)}
@@ -368,18 +374,10 @@ def validate(
 
 def check_resume(ckpt: dict, args: argparse.Namespace, action_stats: dict, steps_per_epoch: int, fingerprint: dict) -> None:
     """Refuse a resume that would change the experiment (settings, dataset, or epoch length)."""
-    mismatches = resume_mismatches(ckpt["args"], vars(args), RESUME_FREE_ARGS, LEGACY_ARGS)
-    if mismatches:
-        key, saved, current = mismatches[0]
-        raise SystemExit(f"--resume mismatch: checkpoint has {key}={saved!r}, but this run has {key}={current!r}.")
-    if ckpt.get("steps_per_epoch") != steps_per_epoch:
-        raise SystemExit(f"--resume mismatch: checkpoint has {ckpt.get('steps_per_epoch')} steps per epoch, "
-                         f"this run has {steps_per_epoch}.")  # fmt: skip
-    saved = ckpt.get("action_stats")
-    if saved is None or any(not torch.equal(saved[k].cpu(), action_stats[k].cpu()) for k in ("mean", "std")):
-        raise SystemExit("--resume mismatch: the dataset's action statistics differ from the checkpoint's.")
-    if ckpt.get("data_fingerprint") != fingerprint:
-        raise SystemExit(f"--resume mismatch: the dataset file changed ({ckpt.get('data_fingerprint')} != {fingerprint}).")
+    validate_world_model_resume(
+        ckpt, vars(args), action_stats, steps_per_epoch, fingerprint,
+        free=RESUME_FREE_ARGS, legacy=LEGACY_ARGS, require_recorded_stats=True,
+    )  # fmt: skip
 
 
 def lr_scale(epoch: int, warmup_epochs: int, epochs: int) -> float:

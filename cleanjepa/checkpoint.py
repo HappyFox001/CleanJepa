@@ -79,6 +79,36 @@ def arch_of(cfg: Mapping[str, object]) -> str:
     return arch
 
 
+def model_builder_action_dim(model: torch.nn.Module) -> int | None:
+    """Action dimension argument expected by `build_world_model` for `model`.
+
+    `LeWAM` takes the raw single-step action dim (`action_raw_dim`); all other world models take
+    the per-model-step `action_dim`.
+    """
+    if isinstance(model, LeWAM):
+        return int(model.action_raw_dim)
+    action_dim = getattr(model, "action_dim", None)
+    return int(action_dim) if action_dim is not None else None
+
+
+def infer_action_dim(
+    cfg: Mapping[str, object],
+    state: Mapping[str, torch.Tensor],
+    *,
+    recorded: int | None = None,
+) -> int:
+    """Resolve `build_world_model`'s `action_dim` from a recorded value or legacy state_dict key."""
+    if recorded is not None:
+        return int(recorded)
+    arch = arch_of(cfg)
+    key = _ACTION_KEY[arch]
+    if key not in state:
+        raise ValueError(
+            f"Cannot infer action_dim for arch={arch!r}: neither 'action_dim' nor {key!r} is present."
+        )
+    return int(state[key].shape[1])
+
+
 def check_format(payload: dict) -> None:
     """Raise ValueError if `payload` declares a checkpoint format this version cannot read.
 
@@ -365,10 +395,9 @@ def load_world_model(
         cfg["arch"] = "vjepa2_ac"
         if not isinstance(cfg.get("model_config"), Mapping):
             # Checkpoints saved before model_config was recorded still have the args and state shapes.
-            action_dim = int(payload["model"][_ACTION_KEY["vjepa2_ac"]].shape[1])
+            action_dim = infer_action_dim(cfg, payload["model"], recorded=payload.get("action_dim"))
             cfg["model_config"] = _infer_vjepa2ac_model_config(cfg, payload["model"], action_dim)
-    # The action encoder's first layer maps (A,) actions, so its input width is the action dim.
-    action_dim = int(payload["model"][_ACTION_KEY[arch_of(cfg)]].shape[1])
+    action_dim = infer_action_dim(cfg, payload["model"], recorded=payload.get("action_dim"))
     model = build_world_model(cfg, action_dim, device)
     model.load_state_dict(payload["model"])
     model.eval()
@@ -424,10 +453,14 @@ def save_world_model(
         raise ValueError(
             f"model state_dict has no {_ACTION_KEY[arch]!r}; load_world_model reads the action dimension from that key."
         )
+    action_dim = model_builder_action_dim(model)
+    if action_dim is None:
+        action_dim = infer_action_dim(cfg, state)
     payload = {
         "format": CHECKPOINT_FORMAT,
         "model": state,
         "args": cfg,
+        "action_dim": action_dim,
         "action_stats": action_stats,
         "data_fingerprint": data_fingerprint,
         "provenance": provenance,
