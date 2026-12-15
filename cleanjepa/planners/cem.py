@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 
 from cleanjepa.models.jepa import JEPAWorldModel
-from cleanjepa.planners._common import check_amp, prepare_context, rollout_costs
+from cleanjepa.planners._common import check_amp, compile_rollout_fn, prepare_context, rollout_costs
 from cleanjepa.utils import eval_mode
 
 
@@ -118,13 +118,7 @@ class CEMSolver:
         if not self.compile_rollout or device.type != "cuda":
             return self.model.rollout
         if self._compiled_rollout is None:
-            def rollout(init_emb: torch.Tensor, action_seq: torch.Tensor) -> torch.Tensor:
-                return self.model.rollout(init_emb, action_seq)
-
-            try:
-                self._compiled_rollout = torch.compile(rollout, mode="reduce-overhead")
-            except Exception:  # pragma: no cover - unsupported compiler/backend
-                self._compiled_rollout = self.model.rollout
+            self._compiled_rollout = compile_rollout_fn(self.model.rollout)
         return self._compiled_rollout
 
     def _initial_mean(

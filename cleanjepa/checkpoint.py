@@ -43,6 +43,7 @@ from cleanjepa.models import (
     build_predictor,
 )
 from cleanjepa.regularizers import DSReg
+from cleanjepa.training import strip_compile_prefix
 
 CHECKPOINT_FORMAT = "cleanjepa.wm/v1"
 VJEPA2AC_CHECKPOINT_FORMAT = "cleanjepa.vjepa2_ac/v1"
@@ -418,7 +419,7 @@ def save_world_model(
     if missing:
         raise ValueError(f"args is missing the keys build_world_model indexes: {missing}.")
     # torch.compile wraps a submodule as `<name>._orig_mod`; load_world_model builds plain modules.
-    state = {k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v for k, v in model.state_dict().items()}
+    state = strip_compile_prefix(model.state_dict())
     if _ACTION_KEY[arch] not in state:
         raise ValueError(
             f"model state_dict has no {_ACTION_KEY[arch]!r}; load_world_model reads the action dimension from that key."
@@ -478,7 +479,7 @@ def _inference_payload(src: str | Path) -> dict:
     check_format(payload)
     out = {k: payload[k] for k in _INFERENCE_KEYS if k in payload}
     out["format"] = CHECKPOINT_FORMAT
-    out["model"] = {k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v for k, v in payload["model"].items()}
+    out["model"] = strip_compile_prefix(payload["model"])
     # Older checkpoints stored the unresolved synthetic image sizes; record the resolved ones.
     out["args"], out["args_resolved"] = resolve_config(payload), True
     return out

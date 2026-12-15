@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import AbstractContextManager
+from typing import Any
 
 import torch
 
@@ -30,6 +31,22 @@ def _autocast(amp: str, device: torch.device) -> AbstractContextManager:
     if device.type not in ("cpu", "cuda"):
         raise RuntimeError(f"amp={amp} needs a CPU or CUDA device, got {device.type}")
     return torch.autocast(device_type=device.type, dtype=AMP_DTYPES[amp])
+
+
+def compile_rollout_fn(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Compile a rollout callable with CUDA graphs, or return `fn` itself where compiling fails.
+
+    A plain function wraps `fn`, so a bound method compiles like any other callable. Outputs of the
+    compiled callable are buffers reused across calls: clone what must outlive the next call.
+    """
+
+    def rollout(*args: Any) -> Any:
+        return fn(*args)
+
+    try:
+        return torch.compile(rollout, mode="reduce-overhead")
+    except Exception:  # pragma: no cover - unsupported compiler/backend
+        return fn
 
 
 @torch.no_grad()

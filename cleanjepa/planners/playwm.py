@@ -20,7 +20,7 @@ import torch
 from cleanjepa.accel import disable_autocast
 from cleanjepa.models.jepa import JEPAWorldModel
 from cleanjepa.models.playwm import snap_actions
-from cleanjepa.planners._common import _autocast, check_amp, prepare_context
+from cleanjepa.planners._common import _autocast, check_amp, compile_rollout_fn, prepare_context
 from cleanjepa.utils import eval_mode
 
 
@@ -140,19 +140,7 @@ class PlayWMPlanner:
         if not self.compile_rollout or device.type != "cuda":
             return self._rollout_chunk
         if self._compiled_rollout is None:
-            def rollout(
-                emb: torch.Tensor,
-                act_hist: torch.Tensor,
-                g: torch.Tensor,
-                noise: torch.Tensor,
-                action_set: torch.Tensor | None,
-            ) -> tuple[torch.Tensor, torch.Tensor]:
-                return self._rollout_chunk(emb, act_hist, g, noise, action_set)
-
-            try:
-                self._compiled_rollout = torch.compile(rollout, mode="reduce-overhead")
-            except Exception:  # pragma: no cover - unsupported compiler/backend
-                self._compiled_rollout = self._rollout_chunk
+            self._compiled_rollout = compile_rollout_fn(self._rollout_chunk)
         return self._compiled_rollout
 
     @torch.no_grad()

@@ -34,7 +34,7 @@ from torch import nn
 
 from cleanjepa.accel import disable_autocast
 from cleanjepa.models.hjepa import HJEPAWorldModel
-from cleanjepa.planners._common import _autocast, check_amp
+from cleanjepa.planners._common import _autocast, check_amp, compile_rollout_fn
 from cleanjepa.utils import eval_mode
 
 
@@ -317,11 +317,7 @@ class HierarchicalPlanner:
         key = (level, ctx_window)
         compiled = self._compiled_rollouts.get(key)
         if compiled is None:
-            try:
-                compiled = torch.compile(eager_rollout, mode="reduce-overhead")
-            except Exception:  # pragma: no cover - unsupported compiler/backend
-                compiled = eager_rollout
-            self._compiled_rollouts[key] = compiled
+            compiled = self._compiled_rollouts[key] = compile_rollout_fn(eager_rollout)
         return compiled
 
     def _action_prior_and_bounds(
