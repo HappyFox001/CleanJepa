@@ -269,6 +269,8 @@ def build_world_model(
             predictor_mlp_dim=cfg.get("pred_mlp_dim", 2048),
             projector_hidden_dim=cfg.get("projector_hidden", 2048),
             projector_act=cfg.get("projector_act", "gelu"),
+            # Checkpoints from before this flag used pooled BatchNorm statistics over the window.
+            causal_norm=bool(cfg.get("causal_norm", False)),
         )
         n_upper = int(cfg["num_levels"]) - 1
         strides = list(cfg["strides"])
@@ -354,6 +356,8 @@ def build_world_model(
         frozen_adapter=cfg.get("frozen_adapter", "mlp"),
         frozen_adapter_hidden=cfg.get("frozen_adapter_hidden", 2048),
         predictor_head=cfg.get("predictor_head", "mlp"),
+        # Checkpoints from before this flag used pooled BatchNorm statistics over the window.
+        causal_norm=bool(cfg.get("causal_norm", False)),
     ).to(device)
 
 

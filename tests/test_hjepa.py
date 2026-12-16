@@ -45,6 +45,7 @@ def _tiny_hjepa(
     upper_action_dim: int = 4,
     history_size: int = 3,
     queue_size: int = 32,
+    causal_norm: bool = False,
 ) -> HJEPAWorldModel:
     torch.manual_seed(0)
     enc = ViTEncoder(img_size=16, patch_size=4, embed_dim=embed_dim, depth=1, heads=4)
@@ -60,6 +61,7 @@ def _tiny_hjepa(
         predictor_dim_head=8,
         predictor_mlp_dim=32,
         projector_hidden_dim=32,
+        causal_norm=causal_norm,
     )
     uppers: list[HierarchicalLevel] = []
     prev_dim = embed_dim
@@ -292,6 +294,29 @@ def test_hjepa_checkpoint_v1_and_v2_round_trip_with_dynamic_queue(tmp_path):
     assert isinstance(reloaded, HJEPAWorldModel) and bundle["kind"] == "world_model"
     assert reloaded.upper_levels[0].latent_action_queue.shape == (3, 4)
     assert all(torch.equal(v, reloaded.state_dict()[k]) for k, v in model.state_dict().items())
+
+
+def test_hjepa_checkpoint_round_trip_preserves_causal_norm(tmp_path):
+    model = _tiny_hjepa(num_levels=2, strides=(2,), windows=(1,), queue_size=16, causal_norm=True)
+    assert model.level1.projector.per_timestep is True
+    assert model.level1.pred_head.per_timestep is True
+    args = {
+        "arch": "hjepa", "encoder": "vit", "img_size": 16, "patch_size": 4, "embed_dim": 16,
+        "enc_depth": 1, "enc_heads": 4, "history_size": 3, "head": "direct", "pred_depth": 1,
+        "pred_heads": 4, "pred_dim_head": 8, "pred_mlp_dim": 32, "projector_hidden": 32, "num_levels": 2,
+        "strides": [2], "windows": [1], "upper_embed_dim": 16, "upper_action_dim": 4,
+        "upper_history_size": 3, "upper_encoder": "latent_mlp", "upper_encoder_hidden": 32,
+        "upper_pred_depth": 1, "upper_pred_heads": 4, "upper_pred_mlp_dim": 32,
+        "action_encoder_dim": 16, "action_encoder_heads": 2, "action_encoder_layers": 1,
+        "action_queue_size": 16, "reg": "sigreg", "frameskip": 1, "causal_norm": True,
+    }  # fmt: skip
+    path = tmp_path / "hjepa_causal.pt"
+    save_world_model(path, model, args, {"mean": torch.zeros(2), "std": torch.ones(2)})
+    loaded, _, _ = load_world_model(path)
+    assert isinstance(loaded, HJEPAWorldModel)
+    assert loaded.level1.projector.per_timestep is True
+    assert loaded.level1.pred_head.per_timestep is True
+    assert all(torch.equal(v, loaded.state_dict()[k]) for k, v in model.state_dict().items())
 
 
 def test_hierarchical_planner_and_cost_ladder_and_action_cost():

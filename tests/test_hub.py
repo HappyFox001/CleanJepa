@@ -31,7 +31,7 @@ from cleanjepa import (
     push_to_hub,
     save_pretrained,
 )
-from cleanjepa.checkpoint import CHECKPOINT_FORMAT, save_world_model
+from cleanjepa.checkpoint import CHECKPOINT_FORMAT, load_world_model, save_world_model
 from cleanjepa.hub import convert_official_vjepa_state_dict, load_official_vjepa_encoder
 from cleanjepa.models import MaskedPredictor
 from cleanjepa.models.ac_predictor import block_causal_mask
@@ -1612,3 +1612,46 @@ def test_world_model_action_dim_recorded_and_legacy_fallback(tmp_path: Path):
     reloaded_v2 = from_pretrained(bundle_dir, device="cpu")
     assert isinstance(reloaded_v2, LeWAM) and reloaded_v2.action_dim == 6
     _assert_state_dicts_equal(lewam, reloaded_v2)
+
+
+def test_world_model_round_trip_preserves_causal_norm(tmp_path: Path) -> None:
+    torch.manual_seed(5)
+    wm = JEPAWorldModel(
+        encoder=ViTEncoder(img_size=28, patch_size=7, embed_dim=32, depth=1, heads=4),
+        action_dim=2,
+        embed_dim=32,
+        history_size=2,
+        representation="cls",
+        head_mode="direct",
+        predictor_depth=1,
+        predictor_heads=4,
+        causal_norm=True,
+    ).eval()
+    args = {
+        "arch": "jepa", "encoder": "vit", "img_size": 28, "patch_size": 7, "embed_dim": 32,
+        "enc_depth": 1, "enc_heads": 4, "history_size": 2, "rep": "cls", "head": "direct",
+        "pred_depth": 1, "pred_heads": 4, "projector_act": "gelu", "causal_norm": True,
+    }  # fmt: skip
+    stats = {"mean": torch.zeros(2), "std": torch.ones(2)}
+
+    path = tmp_path / "causal.pt"
+    save_world_model(path, wm, args, stats)
+    loaded, _, _ = load_world_model(path, device="cpu")
+    assert isinstance(loaded, JEPAWorldModel)
+    assert loaded.projector.per_timestep is True
+    assert loaded.pred_head.per_timestep is True
+    _assert_state_dicts_equal(wm, loaded)
+
+    bundle = save_pretrained(wm, tmp_path / "causal_v2", args)
+    loaded_v2 = from_pretrained(bundle, device="cpu")
+    assert isinstance(loaded_v2, JEPAWorldModel)
+    assert loaded_v2.projector.per_timestep is True
+    assert loaded_v2.pred_head.per_timestep is True
+
+    legacy_args = {k: v for k, v in args.items() if k != "causal_norm"}
+    legacy_path = tmp_path / "legacy_pooled.pt"
+    save_world_model(legacy_path, wm, legacy_args, stats)
+    legacy, _, _ = load_world_model(legacy_path, device="cpu")
+    assert isinstance(legacy, JEPAWorldModel)
+    assert legacy.projector.per_timestep is False
+    assert legacy.pred_head.per_timestep is False
