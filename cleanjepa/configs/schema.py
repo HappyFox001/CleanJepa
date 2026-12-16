@@ -179,6 +179,7 @@ class WMModelConfig:
     pool: int = 2
     head: str = "direct"
     projector_act: str = "gelu"
+    causal_norm: bool = False
     no_projector: bool = False
     frozen_eyes: bool = False
     frozen_readout: str = "grid"

@@ -41,6 +41,10 @@ class JEPAWorldModel(nn.Module):
             encoder features (DINO-WM): with a frozen encoder the targets are then fixed and cannot
             collapse, whereas a trainable projector still can. Requires embed_dim == encoder.embed_dim.
         projector_act: Hidden activation of the projector and direct head MLPs ("gelu" as in LeWM).
+        causal_norm: Compute the BatchNorm training statistics of the projector and the direct MLP
+            head separately at each time step. The default pools them over the whole window as
+            in LeWM, which lets later frames and actions influence earlier predictions through
+            the batch statistics. Inference always uses the running statistics.
         intent_actor: Optional INTACT actor (`IntentActionActor`) trained with the world model; it
             maps a latent state and a latent intent to an action, and `DirectPlanner` uses it.
         split_invariant: d_H > 0 replaces the projector by SplitJEPA's two heads (`SplitProjector`):
@@ -84,6 +88,7 @@ class JEPAWorldModel(nn.Module):
         factorized_predictor: bool = False,
         use_projector: bool = True,
         projector_act: str = "gelu",
+        causal_norm: bool = False,
         intent_actor: nn.Module | None = None,
         dsreg_head: nn.Module | None = None,
         goal_critic: nn.Module | None = None,
@@ -159,7 +164,7 @@ class JEPAWorldModel(nn.Module):
             )
         elif use_projector:
             self.projector = MLPProjector(
-                encoder.embed_dim, embed_dim, projector_hidden_dim, relu_out=relu_out, act=projector_act, per_timestep=True
+                encoder.embed_dim, embed_dim, projector_hidden_dim, relu_out=relu_out, act=projector_act, per_timestep=causal_norm
             )
         else:
             self.projector = nn.Identity()
@@ -196,7 +201,7 @@ class JEPAWorldModel(nn.Module):
         if head_mode == "direct":
             if predictor_head == "mlp":
                 self.pred_head: nn.Module = MLPProjector(
-                    embed_dim, embed_dim, projector_hidden_dim, relu_out=relu_out, act=projector_act, per_timestep=True
+                    embed_dim, embed_dim, projector_hidden_dim, relu_out=relu_out, act=projector_act, per_timestep=causal_norm
                 )
             else:
                 self.pred_head = nn.Linear(embed_dim, embed_dim)

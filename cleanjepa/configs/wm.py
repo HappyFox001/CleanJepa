@@ -26,7 +26,7 @@ RESUME_FREE_ARGS = {
 # Values that checkpoints saved before these flags existed were trained with.
 LEGACY_ARGS = {
     "factorized": False, "no_projector": False, "sigreg_quadrature": "hermite", "val_fraction": 0.0, "val_split_seed": 0,
-    "val_group_key": "", "projector_act": "silu", "vicreg_std_correction": 0, "sadl_weight": 0.0, "intact": False,
+    "val_group_key": "", "projector_act": "silu", "causal_norm": False, "vicreg_std_correction": 0, "sadl_weight": 0.0, "intact": False,
     "intact_local_weight": 0.1, "intact_goal_weight": 0.05, "intact_mode": "goal_displacement", "intact_hidden": 1024,
     "intact_depth": 3, "dsreg": False, "dsreg_lr": 1e-2, "dsreg_k": 32, "dsreg_ridge": 1e-3, "dsreg_anchors": 256,
     "dsreg_obs_size": 16, "dsreg_momentum": 0.99, "dsreg_refit": 512, "dsreg_refit_steps": 1000, "dsreg_refit_restarts": 4,
@@ -111,6 +111,7 @@ WM_LEGACY_FIELDS: dict[str, str] = {
     "model.pool": "pool",
     "model.head": "head",
     "model.projector_act": "projector_act",
+    "model.causal_norm": "causal_norm",
     "model.no_projector": "no_projector",
     "model.frozen_eyes": "frozen_eyes",
     "model.frozen_readout": "frozen_readout",
@@ -339,6 +340,8 @@ def parse_wm_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--head", choices=WM_CHOICES["head"])
     p.add_argument("--embed-dim", type=int)
     p.add_argument("--projector-act", choices=WM_CHOICES["projector_act"], help="Projector MLP activation (LeWM: gelu).")
+    p.add_argument("--causal-norm", action="store_true",
+                   help="Compute the projector and head BatchNorm training statistics per time step.")  # fmt: skip
     p.add_argument("--no-projector", action="store_true", help="Predict raw encoder features (needs --embed-dim to match the encoder).")
     p.add_argument("--enc-depth", type=int)
     p.add_argument("--enc-heads", type=int)
