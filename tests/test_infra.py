@@ -5,6 +5,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -174,14 +175,19 @@ def test_bench_speed_plan_mode_reports_protocol(monkeypatch, tmp_path, planner, 
         "--img-size", "28", "--patch-size", "7", "--embed-dim", "32", "--enc-depth", "1",
         "--enc-heads", "4", "--pred-depth", "1", "--batch-size", "2", "--history-size", "2",
         "--action-dim", "2", "--horizon", "2", "--num-samples", "4", "--plan-iters", "1",
-        "--warmup", "0", "--steps", "3", "--out", str(out),
+        "--warmup", "0", "--steps", "2", "--out", str(out),
     ]  # fmt: skip
     monkeypatch.setattr(sys, "argv", argv)
-    _load_recipe("bench_speed").main()
+    bench = _load_recipe("bench_speed")
+    ticks = iter([0.0, 0.010, 1.0, 1.030])  # Two plans taking 10 and 30 ms.
+    monkeypatch.setattr(bench, "time", SimpleNamespace(perf_counter=ticks.__next__))
+    bench.main()
     result = json.loads(out.read_text())
     assert result["mode"] == "plan" and result["planner"] == planner
+    assert result["median_ms"] == 20.0
+    assert result["plans_per_s"] == 50.0
     assert result["p10_ms"] <= result["median_ms"] <= result["p90_ms"]
-    assert result["config"]["steps"] == 3 and result["config"]["amp"] == amp
+    assert result["config"]["steps"] == 2 and result["config"]["amp"] == amp
     assert "provenance" in result and "peak_memory_mb" in result
 
 

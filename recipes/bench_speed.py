@@ -637,14 +637,15 @@ def main(argv: list[str] | None = None) -> None:
 
         times = measure(plan_step)
         times_t = torch.tensor(times)
+        median_ms = times_t.quantile(0.5).item()
         result = {
             "mode": "plan",
             "config": vars(args),
             "planner": args.planner,
-            "median_ms": round(times_t.median().item(), 2),
+            "median_ms": round(median_ms, 2),
             "p10_ms": round(times_t.quantile(0.1).item(), 2),
             "p90_ms": round(times_t.quantile(0.9).item(), 2),
-            "plans_per_s": round(1000 / times_t.median().item(), 2),
+            "plans_per_s": round(1000 / median_ms, 2),
             "peak_memory_mb": round(torch.cuda.max_memory_allocated() / 2**20, 1) if cuda else None,
             "params_m": round(sum(p.numel() for p in model.parameters()) / 1e6, 2),
             "provenance": run_metadata(device),
