@@ -317,6 +317,30 @@ def _flatten_config(data: Mapping[str, Any], prefix: str = "") -> dict[str, Any]
     return flat
 
 
+def _collect_mismatches(
+    saved: Mapping[str, Any],
+    current: Mapping[str, Any],
+    ignored: set[str],
+    prefix: str,
+    mismatches: dict[str, tuple[Any, Any]],
+) -> None:
+    for key in sorted(set(saved) | set(current)):
+        path = f"{prefix}.{key}" if prefix else str(key)
+        if path in ignored:
+            continue
+        in_saved, in_current = key in saved, key in current
+        s_val = saved.get(key)
+        c_val = current.get(key)
+        if isinstance(s_val, Mapping) and isinstance(c_val, Mapping):
+            _collect_mismatches(s_val, c_val, ignored, path, mismatches)
+        elif in_saved and isinstance(s_val, Mapping) and not in_current:
+            _collect_mismatches(s_val, {}, ignored, path, mismatches)
+        elif in_current and isinstance(c_val, Mapping) and not in_saved:
+            _collect_mismatches({}, c_val, ignored, path, mismatches)
+        elif s_val != c_val:
+            mismatches[path] = (s_val, c_val)
+
+
 def config_mismatches(
     saved: Mapping[str, Any], current: Any, ignore: Iterable[str] = ()
 ) -> dict[str, tuple[Any, Any]]:
@@ -330,16 +354,9 @@ def config_mismatches(
     Returns:
         Mapping `{dotted_key: (saved_value, current_value)}` for every mismatch.
     """
-    ignored = set(ignore)
     current_dict = to_dict(current) if dataclasses.is_dataclass(current) else dict(current)
-    flat_saved = _flatten_config(saved)
-    flat_current = _flatten_config(current_dict)
     mismatches: dict[str, tuple[Any, Any]] = {}
-    for key in sorted(set(flat_saved) | set(flat_current)):
-        if key in ignored:
-            continue
-        if flat_saved.get(key) != flat_current.get(key):
-            mismatches[key] = (flat_saved.get(key), flat_current.get(key))
+    _collect_mismatches(saved, current_dict, set(ignore), "", mismatches)
     return mismatches
 
 

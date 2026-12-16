@@ -181,6 +181,23 @@ def test_config_mismatches():
     assert diffs == {"optim.lr": (1e-3, 5e-4)}
 
 
+def test_config_mismatches_empty_mapping_with_ignored_keys():
+    base = TrainConfig(epochs=20)
+    with_extra = apply_overrides(base, ["encoder.extra.grad_checkpointing=true"])
+    ignore = {"encoder.extra.grad_checkpointing"}
+
+    assert config_mismatches(to_dict(base), with_extra, ignore=ignore) == {}
+    assert config_mismatches(to_dict(with_extra), base, ignore=ignore) == {}
+
+    changed = apply_overrides(base, ["encoder.extra.pos_embed_type=rope"])
+    assert config_mismatches(to_dict(base), changed, ignore=ignore) == {
+        "encoder.extra.pos_embed_type": (None, "rope")
+    }
+    assert config_mismatches({"encoder": {"extra": {}}}, {"encoder": {"extra": None}}) == {
+        "encoder.extra": ({}, None)
+    }
+
+
 def test_yaml_missing_gives_clear_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     yaml_path = tmp_path / "sample.yaml"
     yaml_path.write_text("epochs: 5\n", encoding="utf-8")

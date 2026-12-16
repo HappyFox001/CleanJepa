@@ -484,6 +484,24 @@ def test_pretrain_image_resume_rejects_mismatched_config(tmp_path: Path) -> None
         mod.main(_tiny_ijepa_args(tmp_path / "bad_fmt_run", epochs=1, resume=str(bad_path)))
 
 
+def test_pretrain_image_resume_into_wsd_cooldown_from_empty_objective_extra(tmp_path: Path) -> None:
+    mod = _load_recipe("pretrain_image")
+    stage1_dir = tmp_path / "stage1"
+    stage2_dir = tmp_path / "stage2"
+
+    mod.main(_tiny_ijepa_args(stage1_dir, epochs=1, **{"optim.schedule": "wsd"}))
+    mod.main(
+        _tiny_ijepa_args(
+            stage2_dir,
+            epochs=2,
+            resume=str(stage1_dir / "epoch_01.pt"),
+            **{"optim.schedule": "wsd"},
+        )
+        + ["--set", "objective.extra.wsd_cooldown=true"]
+    )
+    assert (stage2_dir / "epoch_02.pt").is_file()
+
+
 @pytest.mark.parametrize("method", ["ijepa", "lejepa", "rdmreg"])
 @pytest.mark.parametrize("amp", ["none", "bf16"])
 def test_bench_speed_image_pretrain_smoke(tmp_path: Path, method: str, amp: str) -> None:
