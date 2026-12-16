@@ -39,26 +39,24 @@ CleanJepa builds **image, video, and multimodal JEPAs** alongside **action-condi
 
 ## Quick start
 
-Pretrain LeJEPA (Muon + WSD) on images and probe its frozen features:
+<p align="center">
+  <img src="https://raw.githubusercontent.com/HappyFox001/CleanJepa/main/assets/demo.avif" width="100%" alt="Microduck kicking a ball on ice, PushT, and OGBench Cube" />
+</p>
+
+Train the Microduck ice sidecar (needs [uv](https://docs.astral.sh/uv/) and one CUDA GPU):
 
 ```bash
+# 1. Get CleanJepa
 git clone https://github.com/HappyFox001/CleanJepa.git && cd CleanJepa
-pip install -e ".[vision]"
 
-python recipes/pretrain_image.py --config configs/lejepa_muon_wsd.yaml \
-    --data.path /path/to/imagenet --system.amp bf16 --save_dir runs/lejepa
-python recipes/eval_probe.py --ckpt runs/lejepa/pretrained --data /path/to/imagenet --probe all
+# 2. Install the Microduck simulator (MuJoCo Warp) and CleanJepa into its environment
+git clone https://github.com/pollen-robotics/microduck_rl.git ../microduck_rl && uv sync --project ../microduck_rl \
+    && uv pip install --python ../microduck_rl/.venv/bin/python -e . --no-deps
+
+# 3. Train the JEPA sidecar on flat ground, then the ice-soccer adapter on ice
+../microduck_rl/.venv/bin/python examples/microduck_ice/microduck_ice_jepa.py train-jepa --microduck-rl ../microduck_rl \
+    && ../microduck_rl/.venv/bin/python examples/microduck_ice/microduck_ice_soccer.py train-soccer --microduck-rl ../microduck_rl
 ```
-
-World models use the same config layer (`configs/wm_lewm.yaml`, `wm_lpwm`, `wm_dinowm`,
-`wm_vicreg`, `wm_splitjepa`, `wm_frozen_eyes`) and also keep the legacy `--preset` commands:
-
-```bash
-python recipes/train_wm.py --config configs/wm_lewm.yaml \
-    --data /path/to/pusht_c1.h5 --system.amp bf16 --save-dir runs/lewm
-```
-
-Optional extras: `[vision]`, `[video]`, `[multimodal]`, `[wm]`, `[kernels]`, `[fp8]`, `[logging]`. Multi-GPU runs use `torchrun`.
 
 ## Methods
 

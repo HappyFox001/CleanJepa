@@ -113,6 +113,19 @@ def _check_distinct_splits(train_ds: Dataset, val_ds: Dataset, args: argparse.Na
         )
 
 
+def _align_folder_labels(train_ds: Dataset, val_ds: Dataset) -> None:
+    """Use the training split's class IDs for folder-backed validation samples."""
+    train_ids = getattr(train_ds, "class_to_idx", None)
+    val_ids = getattr(val_ds, "class_to_idx", None)
+    if train_ids is None or val_ids is None or train_ids == val_ids:
+        return
+    if unknown := sorted(val_ids.keys() - train_ids.keys()):
+        raise SystemExit(f"Validation classes absent from training: {', '.join(unknown)}.")
+    remap = {label: train_ids[name] for name, label in val_ids.items()}
+    val_ds.samples = [(path, remap[label]) for path, label in val_ds.samples]
+    val_ds.class_to_idx = {name: train_ids[name] for name in val_ids}
+
+
 def _build_datasets(
     args: argparse.Namespace,
     img_size: int,
@@ -235,6 +248,7 @@ def _build_datasets(
         train_ds = build_video_dataset(train_cfg)
         val_ds = build_video_dataset(val_cfg)
         _check_distinct_splits(train_ds, val_ds, args)
+        _align_folder_labels(train_ds, val_ds)
         data_meta = {
             "source": video_source,
             "path": args.data,
@@ -279,6 +293,7 @@ def _build_datasets(
     train_ds = build_image_dataset(common_train)
     val_ds = build_image_dataset(common_val)
     _check_distinct_splits(train_ds, val_ds, args)
+    _align_folder_labels(train_ds, val_ds)
     data_meta = {
         "source": args.data_source,
         "path": args.data,

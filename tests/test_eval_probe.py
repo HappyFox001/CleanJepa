@@ -1096,6 +1096,31 @@ def test_eval_probe_refuses_train_and_val_sets_that_are_the_same_data(tmp_path):
     check(object(), object(), hdf5)
 
 
+@pytest.mark.parametrize("source", ["imagefolder", "video_folder"])
+def test_eval_probe_keeps_training_labels_when_validation_omits_a_class(tmp_path, source):
+    eval_probe = _load_recipe("eval_probe")
+    is_video = source == "video_folder"
+    shape = (2, 3, 8, 8) if is_video else (3, 8, 8)
+    for split, cls in (("train", "cat"), ("train", "dog"), ("val", "dog")):
+        folder = tmp_path / split / cls
+        folder.mkdir(parents=True)
+        torch.save(torch.zeros(shape, dtype=torch.uint8), folder / "example.pt")
+
+    args = eval_probe.parse_args(["--data", str(tmp_path), "--data-source", source])
+    train, val, _ = eval_probe._build_datasets(args, 8, 2, is_video)
+    _, train_labels = next(iter(DataLoader(train, batch_size=2)))
+    _, val_labels = next(iter(DataLoader(val, batch_size=1)))
+
+    # Frozen features separate cat and dog perfectly. The held-out dog must keep label 1.
+    features = torch.eye(2)
+    metrics = knn_evaluate(features, train_labels, features[1:], val_labels, k=1)
+    assert metrics["top1"] == 100.0
+
+    (tmp_path / "val" / "dog").rename(tmp_path / "val" / "fox")
+    with pytest.raises(SystemExit, match="Validation classes absent from training: fox"):
+        eval_probe._build_datasets(args, 8, 2, is_video)
+
+
 def test_eval_probe_dense_rejects_datasets_without_masks():
     eval_probe = _load_recipe("eval_probe")
     args = eval_probe.parse_args(["--probe", "dense", "--data", "/does/not/matter"])

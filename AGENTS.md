@@ -72,17 +72,74 @@ touches them. The required `test` check gates on these jobs. CI has no CUDA GPU.
 
 ## Architecture rules
 
-- **Minimal effective change, zero redundancy & prompt pruning**:
-  - Keep the codebase lean. Do not add speculative abstractions, dead
-    fallback stubs, or copy-pasted helpers across recipes (reuse shared plain functions in
-    `cleanjepa/training.py`, `cleanjepa/hub/`, and `cleanjepa/models/`).
-  - Keep files compact and single-responsibility; split large modules cleanly rather than letting
-    a single file grow past ~800–1,000 lines.
-  - When a unified module or recipe supersedes an older script, flag, or code path, prune the
-    redundant code and update tests/CI in the same PR instead of maintaining parallel paths.
-  - New methods must plug cleanly into existing CleanJepa encoders, predictors, world models, or
-    planners; do not submit standalone parallel stacks with their own encoder, checkpoint format,
-    and multi-stage trainer.
+- **Lean code**: every line in a PR must be needed by the change it makes.
+  - **Everything added is used.** A new function, class, argument, CLI flag, config field, or YAML
+    key has a caller or reader in the same PR: a recipe, a public name exported from `__init__`, or
+    another library module. A test is not a caller: code that only its own test reaches is deleted
+    with the test, and a helper that only tests need lives in `tests/helpers.py`.
+  - **One source per fact.** A default value, a list of choices, a key name, or a formula is written
+    once and read everywhere else. Typed config dataclasses own the defaults: `argparse` flags do
+    not repeat them as `default=`, presets and YAML files state only what they change, and
+    docstrings do not restate values the code holds.
+  - **No speculative generality.** Add a parameter when a second caller needs a different value, a
+    registry when a second entry exists, and a base class never (modules are flat). No `**kwargs`
+    pass-through, mode switch, or hook added "for later".
+  - **No code for cases that cannot happen.** Do not guard features of the supported versions
+    (Python >= 3.10, PyTorch >= 2.1), wrap core dependencies in `try/except ImportError`, keep a
+    branch for a removed format, or catch an exception only to continue silently. Validate inputs
+    once at the boundary (CLI parsing, file loading, a public constructor) and raise a clear error;
+    internal functions trust their callers.
+  - **Replace, do not add beside.** When a module, recipe, flag, or code path supersedes an older
+    one, the same PR deletes the old one together with its tests, aliases, re-exports, config keys,
+    assets, and docstring mentions. No deprecated alias and no parallel path is kept.
+  - **Keep the diff the size of the change.** A bug fix does not reformat, rename, or refactor
+    around itself, and a refactor does not change behavior. Before adding a branch or an option,
+    check whether removing or simplifying existing code solves the problem.
+  - **Keep files compact and single-responsibility.** Split a module cleanly rather than letting it
+    grow past ~800–1,000 lines.
+- **Reuse boundaries**: what is shared, where it lives, and what stays explicit.
+  - **Look before writing.** Shared plain functions already exist for resume checks, EMA, run
+    directories, epoch seeding, AMP, and DDP/FSDP2 (`cleanjepa/training.py`), compilation and fast
+    math (`cleanjepa/accel.py`), planner context, rollout costs, and rollout compilation
+    (`cleanjepa/planners/_common.py`), bundles and official weights (`cleanjepa/hub/`), frozen
+    feature extraction (`cleanjepa/probes/`), and test fixtures (`tests/helpers.py`).
+  - **Extract at the second use.** Logic that a second recipe or module needs moves into the
+    library as one plain function with a known-answer test, in the PR that adds the second use.
+    Never copy it, and never import one recipe from another. A function with a single caller stays
+    inline unless it isolates a computation worth testing on its own.
+  - **Share computations, not loops.** A shared helper is stateless and maps inputs to outputs (a
+    schedule, a resume check, a metric, checkpoint I/O). The training loop, the loss composition,
+    and the logging order stay written out in each recipe even when two recipes look alike.
+  - **Split a helper when its callers diverge.** A shared function takes data, not a recipe name
+    or a `mode` flag that selects per-caller behavior. If two callers need different behavior,
+    they call two functions that share the common part.
+  - **Dependencies point one way.** `examples/` and `recipes/` import `cleanjepa/`, `tests/` import
+    all three, and the library imports none of them. Inside the library, `models/`, `masking/`,
+    `regularizers/`, `optim/`, and `planners/` import the config schemas but never `training.py`
+    or `data/`, so each building block can be used on its own.
+  - **New methods plug into the existing stack.** A method reuses CleanJepa encoders, predictors,
+    world models, planners, and the checkpoint formats; do not submit a standalone parallel stack
+    with its own encoder, checkpoint format, and multi-stage trainer.
+- **No glue code**: glue is code that only translates between two interfaces this repository
+  owns, such as a wrapper, an adapter, or a converter of names, shapes, or config formats.
+  - **Change the interface instead of adapting to it.** When a caller needs a different argument,
+    shape, or return value, change the callee's signature and update its callers in the same PR.
+    Do not put an adapter between two CleanJepa modules.
+  - **No pass-through layers.** Do not add a function whose body is one call with the same
+    arguments, a class that wraps a module to rename its methods, or a "manager" or "factory" with
+    one implementation behind it.
+  - **One representation end to end.** A config, a batch, or a checkpoint keeps one form from where
+    it is parsed or loaded to where it is used. Do not convert between dataclass, namespace, and
+    dict along the way, re-key a batch between the dataset and the model, or add a second mapping
+    table next to an existing one (for world models, `WM_LEGACY_FIELDS` is the only one).
+  - **Fix the cause where it is.** A recipe does not work around a library gap by reaching into
+    private attributes or probing types with `hasattr`/`isinstance` chains; add the missing
+    argument, attribute, or method to the library class, with a test.
+  - **Translation belongs at external boundaries only**, each in its one place: official checkpoint
+    key maps in `cleanjepa/hub/official.py`, legacy v1 checkpoints in `cleanjepa/checkpoint.py`,
+    external simulators in `cleanjepa/worlds/`, and dataset file formats in `cleanjepa/data/`.
+  - **Review test**: if deleting the new function or class and adjusting the signatures on either
+    side gives the same behavior, it was glue. Do that instead.
 - **Library (`cleanjepa/`)**:
   - **Do not hand-roll solved libraries/utilities**: Only write custom code where CleanJepa adds
     genuine JEPA, world-model, or systems value (architectures, masking, regularizers, planners,

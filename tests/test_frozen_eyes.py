@@ -610,6 +610,7 @@ def test_frozen_eyes_cache_atomic_rename_and_partial_cleanup(monkeypatch, tmp_pa
 
     # 4. A frame cache missing window_frames.npy is treated as partial and rebuilt cleanly.
     if layout == "frames":
+        del wrapped  # Release both memory maps before removing cache files on Windows.
         (cache / "window_frames.npy").unlink()
         with pytest.raises(ValueError, match="no frozen-feature cache"):
             FrozenFeatureDataset(dataset, cache, key)
