@@ -376,3 +376,18 @@ def test_synchronize_waits_on_the_device_backend(monkeypatch):
     synchronize(torch.device("mps"))
     synchronize(torch.device("cuda", 0))
     assert calls == [("mps", None), ("cuda", torch.device("cuda", 0))]
+
+
+def test_ci_mps_cancellation_fails_the_required_gate():
+    import yaml
+
+    workflow = yaml.safe_load(
+        (Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    )
+    script = workflow["jobs"]["test"]["steps"][0]["run"]
+    # A cancelled MPS job must be an explicit error, not a warning that leaves the gate green.
+    assert "::warning title=macOS MPS tests cancelled" not in script
+    assert "::error title=macOS MPS tests did not run" in script
+    assert 'if [ "$MPS_RESULT" != "success" ]' in script
+    # Unrelated PRs still accept a skipped MPS job.
+    assert 'elif [ "$MPS_RESULT" != "skipped" ]' in script

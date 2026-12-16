@@ -46,6 +46,7 @@ in `pyproject.toml`.
    pytest -v
    git diff --check
    ```
+   For changes to the Metal kernels or MPS regularizers, a cancelled `test-mps` job does not count as verification. Rerun it or attach maintainer hardware validation before merging.
 7. **Commit messages**: Follow [Conventional Commits](https://www.conventionalcommits.org/)
    (`feat(reg): add ...`, `fix(models): ...`, `docs: ...`), imperative subject ≤ 72 chars.
 

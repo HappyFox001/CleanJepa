@@ -68,7 +68,9 @@ python recipes/train_wm.py --data CleanJepa/toy-square/toy.h5 --preset toy --epo
 CI (`.github/workflows/ci.yml`) runs lint, tests, and recipe smoke runs on Python 3.12 with the
 latest PyTorch (`test-linux`), and the tests on the minimum versions, Python 3.10 with PyTorch 2.1
 (`test-min-versions`). A macOS job (`test-mps`) runs the Metal kernel tests when a pull request
-touches them. The required `test` check gates on these jobs. CI has no CUDA GPU.
+touches them. The required `test` check gates on these jobs. A cancelled `test-mps` job is not
+verification: rerun it or attach maintainer hardware validation before merging MPS changes. CI has
+no CUDA GPU.
 
 ## Architecture rules
 
