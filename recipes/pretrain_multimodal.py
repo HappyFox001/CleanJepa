@@ -89,6 +89,7 @@ from cleanjepa import (
     run_metadata,
     synchronize,
 )
+from cleanjepa.accel import disable_autocast
 from cleanjepa.configs import (
     TrainConfig,
     parse_config_cli,
@@ -107,12 +108,14 @@ from cleanjepa.systems import apply_activation_checkpointing
 from cleanjepa.training import (
     PRETRAIN_RESUME_FREE_KEYS,
     append_jsonl,
+    autocast_context,
     call_regularizer,
     compute_wd,
     dataset_fingerprint,
     export_pretrained_bundle,
     full_optimizer_state_dict,
     full_state_dict,
+    make_grad_scaler,
     make_lr_schedule,
     prepare_save_dir,
     prune_checkpoints,
@@ -363,7 +366,7 @@ def cross_modal_alignment_loss(
     if temp_val <= 0:
         raise ValueError(f"temperature must be > 0, got {temp_val}.")
     # Keep similarity matmul and temperature scaling in FP32 even when called under AMP.
-    with torch.autocast(device_type=vis_feats.device.type, dtype=torch.bfloat16, enabled=False):
+    with disable_autocast(vis_feats.device):
         v = F.normalize(vis_feats.float(), dim=-1, eps=1e-8)
         t = F.normalize(txt_feats.float(), dim=-1, eps=1e-8)
         temp = temperature.float() if isinstance(temperature, torch.Tensor) else temperature
@@ -415,7 +418,7 @@ def multimodal_forward_loss(
     if ema is not None:
         with (
             torch.no_grad(),
-            torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp),
+            autocast_context(device, amp_dtype, enabled=use_amp),
         ):
             tgt_txt_raw = ema.target.encode_text(input_ids, attention_mask)
             tgt_txt = F.layer_norm(tgt_txt_raw.float(), (tgt_txt_raw.size(-1),))
@@ -423,7 +426,7 @@ def multimodal_forward_loss(
             if bidirectional:
                 tgt_vis_raw = ema.target.encode_vision(pixels)
                 tgt_vis = F.layer_norm(tgt_vis_raw.float(), (tgt_vis_raw.size(-1),))
-        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+        with autocast_context(device, amp_dtype, enabled=use_amp):
             out = model_run(pixels, input_ids, attention_mask)
             pred_txt = out["pred_txt"]
             v2t_loss = F.smooth_l1_loss(pred_txt.float(), tgt_txt)
@@ -449,7 +452,7 @@ def multimodal_forward_loss(
         direct_vis = out["z_vis"].detach().float()
         direct_txt = out["z_txt"].detach().float()
     else:
-        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+        with autocast_context(device, amp_dtype, enabled=use_amp):
             out = model_run(pixels, input_ids, attention_mask)
             z_vis = out["z_vis"]
             z_txt = out["z_txt"]
@@ -745,7 +748,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         )
         optimizer = build_optimizer(opt_modules, cfg.optim, device=device)
         trainable_params = [p for group in optimizer.param_groups for p in group["params"]]
-        scaler = torch.amp.GradScaler("cuda") if use_scaler else None
+        scaler = make_grad_scaler(use_scaler)
         if resume_ckpt is not None:
             optimizer.load_state_dict(resume_ckpt["optimizer"])
             if scaler is not None and "scaler" in resume_ckpt:
