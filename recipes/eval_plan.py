@@ -96,7 +96,7 @@ from pathlib import Path
 
 import torch
 
-from cleanjepa import file_fingerprint, import_encoder_modules, pick_device
+from cleanjepa import file_fingerprint, gpu_normalize_pixels, import_encoder_modules, pick_device
 from cleanjepa.data import episode_groups, resolve_data, split_episodes
 from cleanjepa.hub import load_world_model_for_eval
 from cleanjepa.models import HJEPAWorldModel, LeWAM
@@ -105,6 +105,7 @@ from cleanjepa.planners import (
     HierarchicalPlanner,
     LeWAMPlanner,
     MPCPolicy,
+    SphereWMPlanner,
     build_planner,
 )
 from cleanjepa.results import make_result, paired_p, wilson, write_result
@@ -155,7 +156,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--encoder-module", action="append", default=[], metavar="MODULE",
         help="Import MODULE before building the model, for an encoder it registers with register_encoder (repeatable).",
     )  # fmt: skip
-    p.add_argument("--planner", choices=["cem", "mppi", "grad", "direct", "lewam", "playwm", "hjepa"], default="cem")
+    p.add_argument(
+        "--planner", choices=["cem", "mppi", "grad", "direct", "lewam", "playwm", "hjepa", "sphere_wm"], default="cem"
+    )
     p.add_argument("--num-eval", type=int, default=None, help="Number of tasks (toy: 100, otherwise 50).")
     p.add_argument("--horizon", type=int, default=None, help="Planned model steps (toy: --reach-steps, Grid9: 8, swm: 5).")
     p.add_argument("--budget", type=int, default=None, help="Executed steps per task (toy: 2 * --reach-steps, Grid9: 25, swm: 50).")
@@ -163,14 +166,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--n-steps", type=int, default=None, help="Planner iterations per replanning step (Grid9: 5, otherwise 30).")
     p.add_argument("--topk", type=int, default=None, help="CEM elites (swm: 30, otherwise the best tenth).")
     p.add_argument("--var-scale", type=float, default=1.0, help="CEM initial std (normalized action units).")
-    p.add_argument("--warm-start", action="store_true", help="CEM: carry the unexecuted plan tail as the next initial mean.")
+    p.add_argument("--warm-start", action="store_true", help="CEM/sphere_wm: carry the unexecuted plan tail as the next initial mean.")
     p.add_argument("--max-batch", type=int, default=None, help="Candidate rollouts at once (bounds memory).")
     p.add_argument("--mppi-noise-std", type=float, default=1.0, help="mppi: fixed sampling std of the action perturbations.")
     p.add_argument("--amp", choices=["none", "bf16"], default="none",
                    help="Autocast dtype for planner rollouts; costs stay FP32 (default: none).")  # fmt: skip
     p.add_argument(
         "--compile-rollout", action="store_true",
-        help="Compile batched rollouts on CUDA for cem, mppi, playwm, and hjepa (eager on CPU).",
+        help="Compile batched rollouts on CUDA for cem, mppi, playwm, hjepa, and sphere_wm (eager on CPU).",
     )  # fmt: skip
     p.add_argument("--num-proposals", type=int, default=32, help="lewam: policy samples per replanning step.")
     p.add_argument("--grad-tr", type=float, default=0.0, help="lewam: trust-region weight to the policy sample.")
@@ -181,6 +184,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--upper-horizon", type=int, default=None, help="hjepa: planning horizon for levels 2..N.")
     p.add_argument("--cost-level", type=int, default=None, help="hjepa: Level-1 cost-ladder projection target level.")
     p.add_argument("--action-cost-weight", type=float, default=0.0, help="hjepa: cross-level macro-action MSE weight.")
+    p.add_argument("--sphere-eps", type=float, default=5e-3, help="sphere_wm: time penalty eps0 in first-hitting cost J_reach.")
+    p.add_argument("--sphere-u-done", type=float, default=0.20, help="sphere_wm: per-episode residual-ratio anytime stopping threshold (0: off).")
+    p.add_argument("--sphere-fit-episodes", type=int, default=200, help="sphere_wm: training episodes from --data used to fit System 2 (0: zero-fit).")
     p.add_argument("--seed", type=int, default=None, help="Seeds the tasks and the planner (swm: 42, otherwise 0).")
     p.add_argument("--device", type=str, default="auto", help="auto (CUDA, then MPS, then CPU), cpu, mps, or cuda.")
     p.add_argument("--out", type=str, default=None, help="Optional cleanjepa.result/v1 JSON output path.")
@@ -234,14 +240,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         args.walk, args.min_dist = 200, 12
         if args.env == "grid9-l0":
             args.budget = 16
-        if args.planner == "cem":
+        if args.planner in ("cem", "sphere_wm"):
             args.warm_start = True
-    if args.warm_start and args.planner != "cem":
-        p.error("--warm-start is implemented for --planner cem only")
+    if args.warm_start and args.planner not in ("cem", "sphere_wm"):
+        p.error("--warm-start is implemented for --planner cem and sphere_wm only")
     if args.max_batch is not None and args.max_batch < 1:
         p.error(f"--max-batch must be >= 1, got {args.max_batch}")
-    if args.compile_rollout and args.planner not in ("cem", "mppi", "playwm", "hjepa"):
-        p.error("--compile-rollout applies to --planner cem, mppi, playwm, and hjepa only")
+    if args.compile_rollout and args.planner not in ("cem", "mppi", "playwm", "hjepa", "sphere_wm"):
+        p.error("--compile-rollout applies to --planner cem, mppi, playwm, hjepa, and sphere_wm only")
     if args.held_out and kind != "swm":
         p.error("--held-out applies to the swm worlds, whose tasks come from --data")
     if args.held_out and args.ckpt is None:
@@ -398,9 +404,9 @@ def make_planner(
     if args.amp != "none" and args.planner in ("lewam", "direct"):
         raise SystemExit(f"--amp {args.amp} does not apply to --planner {args.planner}, which does not roll out candidates.")
     compile_rollout = bool(getattr(args, "compile_rollout", False))
-    if compile_rollout and args.planner not in ("cem", "mppi", "playwm", "hjepa"):
+    if compile_rollout and args.planner not in ("cem", "mppi", "playwm", "hjepa", "sphere_wm"):
         raise SystemExit(
-            f"--compile-rollout does not apply to --planner {args.planner}; use cem, mppi, playwm, or hjepa."
+            f"--compile-rollout does not apply to --planner {args.planner}; use cem, mppi, playwm, hjepa, or sphere_wm."
         )
     if args.planner == "lewam":
         flow_rng = torch.Generator(device=device).manual_seed(args.seed)
@@ -427,12 +433,89 @@ def make_planner(
         return CEMSolver(model, horizon=args.horizon, num_samples=args.num_samples, topk=args.topk,
                          n_steps=args.n_steps, var_scale=args.var_scale, max_batch=args.max_batch, amp=args.amp,
                          compile_rollout=compile_rollout)  # fmt: skip
+    if args.planner == "sphere_wm":
+        return SphereWMPlanner(
+            model,
+            horizon=args.horizon,
+            num_samples=args.num_samples,
+            topk=args.topk,
+            n_steps=args.n_steps,
+            var_scale=args.var_scale,
+            first_hitting_eps=args.sphere_eps,
+            u_done=args.sphere_u_done,
+            intent_mode=cfg.get("intact_mode", "goal_displacement"),
+            max_batch=args.max_batch,
+            amp=args.amp,
+            compile_rollout=compile_rollout,
+            seed=args.seed,
+        )
     return build_planner(
         args.planner, model, args.horizon, args.num_samples, args.n_steps, args.max_batch,
         intent_mode=cfg.get("intact_mode", "goal_displacement"), noise_std=args.mppi_noise_std, amp=args.amp,
         compile_rollout=compile_rollout,
         playwm_sigma=args.playwm_sigma, playwm_hold=args.playwm_hold, playwm_score=args.playwm_score, seed=args.seed,
+        sphere_eps=args.sphere_eps, sphere_u_done=args.sphere_u_done,
     )  # fmt: skip
+
+
+@torch.no_grad()
+def fit_sphere_wm_from_hdf5(
+    planner: SphereWMPlanner,
+    model: torch.nn.Module,
+    path: str,
+    act_mean: torch.Tensor,
+    act_std: torch.Tensor,
+    img_size: int,
+    device: torch.device,
+    *,
+    action_block: int = 1,
+    skip: Collection[int] = (),
+    max_episodes: int = 200,
+    max_steps: int = 24,
+    seed: int = 0,
+) -> dict[str, float]:
+    """Harvest up to `max_episodes` training trajectories from HDF5 and fit Sphere-WM System 2."""
+    import h5py
+    import hdf5plugin  # noqa: F401
+
+    skipped = set(skip)
+    with h5py.File(path, "r") as f:
+        if "ep_len" in f:
+            ep_map = dict(enumerate(zip(f["ep_offset"][:].tolist(), f["ep_len"][:].tolist(), strict=True)))
+        else:
+            lewm = HDF5EvalDataset(path)
+            ep_map = {e: (lewm.offsets[e], lewm.lengths[e]) for e in sorted(lewm.offsets)}
+        avail = [rows for e, rows in ep_map.items() if e not in skipped and rows[1] >= max(2, action_block + 1)]
+        if not avail:
+            return {}
+        gen = torch.Generator().manual_seed(int(seed))
+        n_take = min(int(max_episodes), len(avail))
+        perm = torch.randperm(len(avail), generator=gen)[:n_take].tolist()
+
+        mean_cpu = act_mean.detach().float().cpu()
+        std_cpu = act_std.detach().float().cpu().clamp_min(1e-6)
+        eps_lat: list[torch.Tensor] = []
+        eps_act: list[torch.Tensor] = []
+        model.eval()
+        for idx in perm:
+            off, length = avail[idx]
+            raw_len = min(int(length), int(max_steps) * int(action_block))
+            step_rows = list(range(off, off + raw_len, int(action_block)))
+            if len(step_rows) < 2:
+                continue
+            px_np = f["pixels"][step_rows]  # (T, H, W, 3) uint8
+            px = torch.from_numpy(px_np).permute(0, 3, 1, 2).unsqueeze(0).to(device)  # (1, T, 3, H, W)
+            px = gpu_normalize_pixels(px, img_size=img_size)
+            z = model.encode_pixels(px)[0].detach().float().cpu()  # (T, D)
+            n_t = z.size(0)
+            a_raw = torch.from_numpy(f["action"][off : off + (n_t - 1) * int(action_block)]).float()
+            a_raw = torch.nan_to_num(a_raw, nan=0.0)
+            a_norm = ((a_raw - mean_cpu) / std_cpu).reshape(n_t - 1, -1)
+            eps_lat.append(z)
+            eps_act.append(a_norm)
+    if not eps_lat:
+        return {}
+    return planner.fit(eps_lat, eps_act)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -454,6 +537,12 @@ def main(argv: list[str] | None = None) -> None:
             "upper_horizon": args.upper_horizon,
             "cost_level": args.cost_level,
             "action_cost_weight": args.action_cost_weight,
+        }
+    if args.planner == "sphere_wm":
+        config["sphere_wm"] = {
+            "first_hitting_eps": args.sphere_eps,
+            "u_done": args.sphere_u_done,
+            "fit_episodes": args.sphere_fit_episodes,
         }
 
     device = model = cfg = action_stats = None  # Without --ckpt only the baselines run.
@@ -506,11 +595,31 @@ def main(argv: list[str] | None = None) -> None:
         if action_stats is None:
             raise SystemExit("The checkpoint has no action_stats, so planned actions cannot be mapped to the world's units.")
         torch.manual_seed(args.seed)
+        planner = make_planner(
+            args, model, cfg, device,
+            receding_horizon=world.receding_horizon, action_block=world.action_block,
+        )
+        if (
+            isinstance(planner, SphereWMPlanner)
+            and args.data is not None
+            and args.sphere_fit_episodes > 0
+            and getattr(model, "representation", None) == "cls"
+        ):
+            fit_path, _ = resolve_data(args.data)
+            skip_eps = held_out_episodes(args.ckpt, fit_path) if args.held_out else ()
+            fit_stats = fit_sphere_wm_from_hdf5(
+                planner, model, fit_path, action_stats["mean"], action_stats["std"], cfg["img_size"], device,
+                action_block=world.action_block, skip=skip_eps, max_episodes=args.sphere_fit_episodes, seed=args.seed,
+            )
+            if fit_stats:
+                extra["sphere_wm_fit"] = fit_stats
+                print(
+                    f"[Sphere-WM S2] geo_trust={fit_stats['geo_trust']:.3f} "
+                    f"lp2_exog={fit_stats['lp2_exog_ratio']:.3f} "
+                    f"pl_ratio={fit_stats['procrustes_mse_ratio']:.3f}"
+                )
         policy = MPCPolicy(
-            make_planner(
-                args, model, cfg, device,
-                receding_horizon=world.receding_horizon, action_block=world.action_block,
-            ),
+            planner,
             action_stats["mean"], action_stats["std"], cfg["img_size"], device,
             history_size=model.history_size if world.use_history else 1, action_block=world.action_block,
             receding_horizon=world.receding_horizon, rest_action=world.rest_action, goal_steps=world.goal_steps,

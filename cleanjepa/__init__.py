@@ -181,16 +181,21 @@ from cleanjepa.optim import (
 
 # Planners
 from cleanjepa.planners import (
+    CausalSubspace,
     CEMSolver,
     DirectPlanner,
+    FisherRaoSphereMap,
     GradientPlanner,
     HierarchicalPlanner,
     LeWAMPlanner,
     MPCPolicy,
     MPPISolver,
     PlayWMPlanner,
+    RolloutProcrustesRefiner,
+    SphereWMPlanner,
     build_planner,
     decreasing_horizon_schedule,
+    first_hitting_cost,
     hierarchical_horizon_schedules,
 )
 
@@ -406,16 +411,21 @@ __all__ = [
     "linear_warmup_weight",
     "wsd_lr",
     # Planners
+    "CausalSubspace",
     "CEMSolver",
     "DirectPlanner",
+    "FisherRaoSphereMap",
     "GradientPlanner",
     "HierarchicalPlanner",
     "LeWAMPlanner",
     "MPCPolicy",
     "MPPISolver",
     "PlayWMPlanner",
+    "RolloutProcrustesRefiner",
+    "SphereWMPlanner",
     "build_planner",
     "decreasing_horizon_schedule",
+    "first_hitting_cost",
     "hierarchical_horizon_schedules",
     # Probes
     "AttentiveProbe",
