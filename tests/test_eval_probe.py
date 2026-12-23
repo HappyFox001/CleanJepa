@@ -216,6 +216,29 @@ def test_extract_features_pools_eval_mode_uint8_and_bf16():
     with pytest.raises(ValueError, match="use_cls_token"):
         extract_features(no_cls, loader, device="cpu", pool="cls")
 
+    # FrozenDINOv2Encoder supports return_tokens="all" so extract_features(..., pool="concat") works.
+    from cleanjepa.models.dinov2 import FrozenDINOv2Encoder
+
+    class _FakeDINO(torch.nn.Module):
+        embed_dim = 16
+
+        def forward_features(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
+            b = x.size(0)
+            return {
+                "x_norm_clstoken": torch.ones(b, 16) * 2.0,
+                "x_norm_patchtokens": torch.ones(b, 4, 16) * 5.0,
+            }
+
+    dino = FrozenDINOv2Encoder(img_size=28, backbone=_FakeDINO(), embed_dim=16)
+    dino_loader = DataLoader(
+        TensorDataset(torch.randint(0, 256, (4, 3, 28, 28), dtype=torch.uint8), torch.arange(4)),
+        batch_size=2,
+    )
+    dino_concat, _ = extract_features(dino, dino_loader, device="cpu", pool="concat")
+    assert dino_concat.shape == (4, 32)
+    torch.testing.assert_close(dino_concat[:, :16], torch.full((4, 16), 2.0))
+    torch.testing.assert_close(dino_concat[:, 16:], torch.full((4, 16), 5.0))
+
 
 def test_last_layers_flow_through_pooled_token_and_dense_extraction():
     encoder = ViTEncoder(img_size=16, patch_size=8, embed_dim=24, depth=2, heads=2).eval()
@@ -1133,3 +1156,28 @@ def test_eval_probe_dense_rejects_datasets_without_masks():
     assert mask.shape == (8, 8) and mask.dtype == torch.long
     # One 4x4 foreground square of a class in [1, 3) on background 0.
     assert int((mask > 0).sum()) == 16 and set(mask.unique().tolist()) <= {0, 1, 2}
+
+
+def test_knn_zero_vote_top5_and_sparse_labels_and_dense_probe_guards():
+    # Unseen class 1 with k=1 neighbor in class 5 receives zero votes and must score 0% top-5.
+    tr_f = torch.tensor([[1.0, 0.0], [0.0, 1.0]])
+    tr_y = torch.tensor([5, 9])
+    te_f = torch.tensor([[1.0, 0.0]])
+    res = knn_evaluate(tr_f, tr_y, te_f, torch.tensor([1]), k=1)
+    assert res == {"top1": 0.0, "top5": 0.0}
+
+    # Sparse large label IDs evaluate without allocating a giant (chunk, max_label + 1) matrix.
+    sparse_res = knn_evaluate(
+        tr_f, torch.tensor([10, 1_000_000]), tr_f, torch.tensor([10, 1_000_000]), k=1
+    )
+    assert sparse_res == {"top1": 100.0, "top5": 100.0}
+
+    # train_dense_probe skips all-ignore_index minibatches (no NaN loss / corrupted weights).
+    grids = torch.randn(4, 2, 2, 8)
+    all_ignored = torch.full((4, 2, 2), -100, dtype=torch.long)
+    probe = train_dense_probe(grids, all_ignored, num_outputs=3, epochs=2, batch_size=2, ignore_index=-100)
+    assert all(torch.isfinite(p).all() for p in probe.parameters())
+    # eval_dense_probe moves probe to the requested device and restores original device afterwards.
+    valid_y = torch.zeros(4, 2, 2, dtype=torch.long)
+    out = eval_dense_probe(probe, grids, valid_y, ignore_index=-100, device="cpu")
+    assert math.isfinite(out["val_loss"]) and next(probe.parameters()).device.type == "cpu"

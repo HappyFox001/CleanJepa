@@ -123,6 +123,7 @@ from cleanjepa.training import (
     export_pretrained_bundle,
     full_optimizer_state_dict,
     full_state_dict,
+    load_optimizer_state_dict,
     make_grad_scaler,
     make_lr_schedule,
     prepare_save_dir,
@@ -713,7 +714,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         scaler = make_grad_scaler(use_scaler)
 
         if resume_ckpt is not None:
-            optimizer.load_state_dict(resume_ckpt["optimizer"])
+            load_optimizer_state_dict(optimizer, resume_ckpt["optimizer"])
             if scaler is not None and "scaler" in resume_ckpt:
                 scaler.load_state_dict(resume_ckpt["scaler"])
 
