@@ -533,6 +533,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 drop_last=True,
                 num_workers=cfg.data.num_workers,
                 pin_memory=pin_memory,
+                generator=torch.Generator(),
             )
             steps_per_epoch = len(train_loader)
         else:
@@ -776,18 +777,52 @@ def main(argv: Sequence[str] | None = None) -> None:
                     (cfg.log_every > 0 and global_step % cfg.log_every == 0)
                     or step_in_epoch == steps_per_epoch
                 )
+                if should_log:
+                    if distributed:
+                        with torch.no_grad():
+                            stats_t = all_gather_with_grad(
+                                torch.stack(
+                                    (
+                                        loss.detach(),
+                                        pred_loss.detach(),
+                                        reg_loss.detach(),
+                                        cos_sim.detach(),
+                                    )
+                                ).unsqueeze(0)
+                            )
+                            diag_emb_log = all_gather_with_grad(diag_emb.detach())
+                        loss_v, pred_v, reg_v, cos_v = (
+                            float(v.item()) for v in stats_t.mean(dim=0).unbind(0)
+                        )
+                        if extra_stats:
+                            stat_keys = list(extra_stats)
+                            stat_t = all_gather_with_grad(
+                                torch.tensor(
+                                    [extra_stats[k] for k in stat_keys], device=device
+                                ).unsqueeze(0)
+                            )
+                            extra_stats = {
+                                k: float(v.item())
+                                for k, v in zip(stat_keys, stat_t.mean(dim=0), strict=True)
+                            }
+                        diag = latent_diagnostics(diag_emb_log)
+                    else:
+                        loss_v = float(loss.item())
+                        pred_v = float(pred_loss.item())
+                        reg_v = float(reg_loss.item())
+                        cos_v = float(cos_sim.item())
+                        diag = latent_diagnostics(diag_emb)
                 if should_log and is_main:
                     synchronize(device)
                     elapsed = max(time.perf_counter() - t_window, 1e-6)
                     clips_per_s = clips_window / elapsed
-                    diag = latent_diagnostics(diag_emb)
                     record: dict[str, object] = {
                         "epoch": epoch,
                         "step": global_step,
-                        "loss": float(loss.item()),
-                        "pred_loss": float(pred_loss.item()),
-                        "reg_loss": float(reg_loss.item()),
-                        "cos_sim": float(cos_sim.item()),
+                        "loss": loss_v,
+                        "pred_loss": pred_v,
+                        "reg_loss": reg_v,
+                        "cos_sim": cos_v,
                         "grad_norm": grad_norm,
                         "eff_rank": float(diag["eff_rank"].item()),
                         "emb_std": float(diag["emb_std"].item()),

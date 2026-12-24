@@ -441,6 +441,38 @@ def test_validate_parser_choices_and_world_model_resume():
     assert unwrap_model(cycle) is cycle
 
 
+def test_cpu_sync_batchnorm1d_matches_full_batch(monkeypatch):
+    import copy
+
+    import torch.distributed as dist
+
+    from cleanjepa import distributed as dist_mod
+
+    torch.manual_seed(0)
+    reference = torch.nn.BatchNorm1d(3, eps=1e-5, momentum=0.1)
+    local = copy.deepcopy(reference)
+    full_x = torch.randn(6, 3)
+    full_out = reference(full_x)
+
+    dist_mod._convert_cpu_batchnorm1d_inplace(local)
+    assert set(local.state_dict()) == set(reference.state_dict())
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 2)
+    peer = full_x[3:].detach()
+    monkeypatch.setattr(
+        dist_mod, "all_gather_with_grad", lambda tensor: torch.cat([tensor, peer], dim=0)
+    )
+
+    local_out = local(full_x[:3])
+    torch.testing.assert_close(local_out, full_out[:3], atol=1e-6, rtol=1e-6)
+    for name in ("running_mean", "running_var", "num_batches_tracked"):
+        torch.testing.assert_close(local.state_dict()[name], reference.state_dict()[name])
+    # Eval mode uses the shared running statistics and delegates to the native kernel.
+    full_eval = reference.eval()(full_x[:3])
+    torch.testing.assert_close(local.eval()(full_x[:3]), full_eval, atol=1e-6, rtol=1e-6)
+
+
 def test_make_grad_scaler_and_autocast_context_compat(monkeypatch):
     assert make_grad_scaler(False) is None
 
