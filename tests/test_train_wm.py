@@ -40,6 +40,12 @@ from cleanjepa.checkpoint import (
     load_world_model,
 )
 from cleanjepa.configs import WorldModelConfig, load_config, save_config, to_dict
+from cleanjepa.configs.wm import (
+    DEFAULT_REG_WEIGHT,
+    PRESETS,
+    WM_LEGACY_FIELDS,
+    legacy_args,
+)
 
 
 def test_train_resume_compiled_and_save_action_stats(monkeypatch, tmp_path):
@@ -389,7 +395,7 @@ def test_presets_compose_and_explicit_flags_win(monkeypatch):
         return train_wm.parse_args()
 
     plain = vars(parse())
-    for name, values in train_wm.PRESETS.items():
+    for name, values in PRESETS.items():
         assert set(values) <= set(plain), f"preset {name} sets unknown flags"
         args = vars(parse("--preset", name))
         assert {k: args[k] for k in values} == values
@@ -1028,10 +1034,9 @@ def _flatten_config(mapping, prefix=""):
 
 
 def test_legacy_flags_cover_every_world_model_config_field():
-    train_wm = _load_recipe("train_wm")
     fields = set(_flatten_config(to_dict(WorldModelConfig())))
-    assert fields == set(train_wm.WM_LEGACY_FIELDS)
-    assert len(set(train_wm.WM_LEGACY_FIELDS.values())) == len(train_wm.WM_LEGACY_FIELDS)
+    assert fields == set(WM_LEGACY_FIELDS)
+    assert len(set(WM_LEGACY_FIELDS.values())) == len(WM_LEGACY_FIELDS)
 
 
 @pytest.mark.parametrize(
@@ -1042,7 +1047,7 @@ def test_config_yaml_parses_to_the_equivalent_legacy_flags(monkeypatch, name):
     train_wm = _load_recipe("train_wm")
     path = WM_CONFIGS / name
     cfg = load_config(WorldModelConfig, path)
-    expected = train_wm.legacy_args(cfg)
+    expected = legacy_args(cfg)
     expected["data"] = "x.h5"
     expected["split_invariant"] = cfg.encoder.embed_dim // 2 if cfg.splitjepa.enabled else 0
     expected["state_dim"] = cfg.model.state_dim or cfg.encoder.embed_dim
@@ -1059,17 +1064,16 @@ def test_config_yaml_parses_to_the_equivalent_legacy_flags(monkeypatch, name):
 def test_method_presets_agree_with_their_yaml_configs(preset, name):
     # A method is defined twice, as a `--preset` (its model choices) and as a full YAML config: every
     # setting the preset makes must be the YAML's too, so the two cannot drift apart.
-    train_wm = _load_recipe("train_wm")
-    flat = train_wm.legacy_args(load_config(WorldModelConfig, WM_CONFIGS / name))
-    assert {key: flat[key] for key in train_wm.PRESETS[preset]} == train_wm.PRESETS[preset]
+    flat = legacy_args(load_config(WorldModelConfig, WM_CONFIGS / name))
+    assert {key: flat[key] for key in PRESETS[preset]} == PRESETS[preset]
 
 
 def test_flat_flag_defaults_come_from_the_typed_config():
     # The flags declare no defaults of their own: a bare command line is the dataclass, resolved.
     train_wm = _load_recipe("train_wm")
     args = vars(train_wm.parse_args(["--data", "x.h5"]))
-    expected = train_wm.legacy_args(WorldModelConfig())
-    expected.update(data="x.h5", split_invariant=0, state_dim=expected["embed_dim"], reg_weight=train_wm.DEFAULT_REG_WEIGHT["sigreg"])
+    expected = legacy_args(WorldModelConfig())
+    expected.update(data="x.h5", split_invariant=0, state_dim=expected["embed_dim"], reg_weight=DEFAULT_REG_WEIGHT["sigreg"])
     assert {key: args[key] for key in expected} == expected
 
 
