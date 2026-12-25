@@ -39,9 +39,9 @@ Differences from the official code:
     * Runs single-device (CPU/CUDA/MPS) without mandatory multi-node DDP launcher plumbing.
   - **LeJEPA** (`galilai-group/lejepa`, Balestriero & LeCun, 2025):
     * Multi-view crops and color jitter run on-device in pure PyTorch (`MultiViewGenerator` via
-      `F.grid_sample`), with `local_size` defaulting to `global_size` so fixed-`pos_embed` ViTs
-      encode all views in one batched forward pass (official uses CPU torchvision transforms and
-      smaller local crop resolutions with interpolated `pos_embed`).
+      `F.grid_sample`), with `local_size` defaulting to `global_size` in the LeJEPA preset; when
+      `local_size` differs, `encode_multiview` groups views by resolution and `ViTEncoder`
+      bicubic-interpolates `pos_embed` (official uses CPU torchvision transforms).
     * Uses CleanJepa's 2-layer `MLPProjector` (`Linear -> BatchNorm1d -> GELU -> Linear`, plus
       `rep_relu` for `RDMReg`) on the encoder representation; downstream probing evaluates the
       encoder backbone.
@@ -50,11 +50,12 @@ Differences from the official code:
       scale factor when `weight = lambda / (1 - lambda)`).
     * Regularizer statistics are computed on the local batch (single-process loop).
   - **DINO** (`facebookresearch/dino`, Caron et al., 2021):
-    * Uses CleanJepa's 2-layer `MLPProjector` (`Linear -> BatchNorm1d -> GELU -> Linear`) rather
-      than DINO's 3-layer weight-normalized projection head, and keeps a constant `teacher_temp`
-      without a teacher-temperature warmup schedule.
-    * Uses on-device `MultiViewGenerator` crops at uniform `img_size` and a linear EMA momentum
-      schedule (`linear_ema_momentum`) for both encoder and projector targets.
+    * Uses CleanJepa's 2-layer BN-free L2-normalized cosine `MLPProjector` (`Linear -> GELU ->`
+      L2-normalized hidden/weight `Linear` with `bias=False`) rather than DINO's 3-layer projection
+      head, and keeps a constant `teacher_temp` without a teacher-temperature warmup schedule.
+    * Uses on-device `MultiViewGenerator` crops (`224x224` global, `96x96` local) with
+      resolution-grouped ViT encoding and a linear EMA momentum schedule (`linear_ema_momentum`)
+      for both encoder and projector targets.
 
 Examples:
   # I-JEPA ViT-B/16 on an ImageFolder dataset
@@ -75,6 +76,10 @@ Examples:
       --encoder.img_size 32 --encoder.patch_size 8 --encoder.embed_dim 32 \\
       --encoder.depth 1 --encoder.heads 4 --predictor.pred_dim 32 --predictor.mlp_dim 64 \\
       --objective.num_proj 64 --system.amp none --epochs 2 --save_dir runs/smoke_lejepa
+
+Use --log_diagnostics to include main-rank geometry, collapse warnings and timings in
+metrics.jsonl at each training log step. Timings cover forward/loss and backward/update
+(including EMA), excluding data loading, device transfer and logging.
 """
 
 from __future__ import annotations
@@ -101,6 +106,8 @@ from cleanjepa import (
     EMAEncoder,
     MLPProjector,
     PredictionRelation,
+    StepProfiler,
+    ViTEncoder,
     all_gather_with_grad,
     build_encoder,
     build_objective,
@@ -114,7 +121,6 @@ from cleanjepa import (
     gpu_normalize_pixels,
     import_encoder_modules,
     init_distributed,
-    latent_diagnostics,
     maybe_compile,
     pick_device,
     prediction_residuals,
@@ -130,6 +136,7 @@ from cleanjepa.configs import (
     to_dict,
 )
 from cleanjepa.data import build_image_dataset
+from cleanjepa.evaluation import training_log_metrics
 from cleanjepa.masking import build_masker
 from cleanjepa.optim import (
     apply_lr_wd,
@@ -260,6 +267,8 @@ def resolve_config(cfg: TrainConfig) -> TrainConfig:
             cfg.objective.extra.setdefault("teacher_temp", 0.04)
             cfg.objective.extra.setdefault("student_temp", 0.1)
             cfg.objective.extra.setdefault("center_momentum", 0.9)
+            cfg.objective.extra.setdefault("use_bn", False)
+            cfg.objective.extra.setdefault("cosine_out", True)
         default_proj_dim = cfg.predictor.pred_dim or cfg.encoder.embed_dim
         proj_dim = int(cfg.objective.extra.get("proj_dim", default_proj_dim))
         proj_hidden = int(cfg.objective.extra.get("proj_hidden_dim", cfg.predictor.mlp_dim))
@@ -304,6 +313,12 @@ def extract_images(batch: Any) -> torch.Tensor:
     return images
 
 
+def _encode_view_batch(enc_run: nn.Module, pixels: torch.Tensor, use_cls: bool) -> torch.Tensor:
+    if use_cls:
+        return enc_run(pixels, return_tokens="cls")  # (M, D_enc)
+    return enc_run(pixels, return_tokens="patches").mean(dim=1)  # (M, D_enc)
+
+
 def encode_multiview(
     enc_run: nn.Module,
     proj_run: nn.Module,
@@ -314,12 +329,19 @@ def encode_multiview(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Normalize, encode, and project multi-view batches into `(B, V, D_enc)` and `(B, V, D_proj)`.
 
+    When all views share one spatial resolution (e.g. `local_size == global_size == img_size`),
+    all views run in a single `(V * B, C, H, W)` forward pass. When views span multiple
+    resolutions and `enc_run` wraps a `ViTEncoder` whose `patch_size` divides every view's
+    `(H, W)`, views are grouped by spatial size for one batched `enc_run` call per distinct
+    resolution, restored to their original view order, and projected together in one `proj_run`
+    call. Non-ViT encoders fall back to resizing each view to `(img_size, img_size)`.
+
     Args:
-        enc_run: Online encoder (possibly compiled).
+        enc_run: Online or EMA encoder (possibly compiled or distributed-wrapped).
         proj_run: Projector module (or `nn.Identity()`).
         global_views: List of `Vg` float32 tensors of shape `(B, C, Hg, Wg)` in `[0, 1]`.
         local_views: List of `Vl` float32 tensors of shape `(B, C, Hl, Wl)` in `[0, 1]`.
-        img_size: Encoder input spatial size.
+        img_size: Fallback encoder input spatial size for non-ViT or non-divisible views.
         use_cls: Whether to read the CLS token (`"cls"`) or average patch tokens (`"patches"`).
 
     Returns:
@@ -330,17 +352,44 @@ def encode_multiview(
     num_views = len(all_views)
     batch_size = all_views[0].size(0)
 
-    if all(v.shape[-2:] == (img_size, img_size) for v in all_views):
+    raw_enc = unwrap_model(enc_run)
+    if isinstance(raw_enc, EMAEncoder):
+        raw_enc = unwrap_model(raw_enc.target)
+    multires_vit = isinstance(raw_enc, ViTEncoder) and all(
+        v.shape[-2] > 0
+        and v.shape[-1] > 0
+        and v.shape[-2] % raw_enc.patch_size == 0
+        and v.shape[-1] % raw_enc.patch_size == 0
+        for v in all_views
+    )
+
+    first_hw = all_views[0].shape[-2:]
+    same_size = all(v.shape[-2:] == first_hw for v in all_views)
+
+    if same_size and (first_hw == (img_size, img_size) or multires_vit):
         stacked = gpu_normalize_pixels(torch.cat(all_views, dim=0))  # (V * B, C, H, W)
+        feats = _encode_view_batch(enc_run, stacked, use_cls)  # (V * B, D_enc)
+    elif multires_vit:
+        groups: dict[tuple[int, int], list[int]] = {}
+        for idx, view in enumerate(all_views):
+            groups.setdefault((view.shape[-2], view.shape[-1]), []).append(idx)
+
+        ordered: dict[int, torch.Tensor] = {}
+        for indices in groups.values():
+            group_px = gpu_normalize_pixels(
+                torch.cat([all_views[i] for i in indices], dim=0)
+            )  # (G * B, C, H, W)
+            group_out = _encode_view_batch(enc_run, group_px, use_cls).reshape(
+                len(indices), batch_size, -1
+            )  # (G, B, D_enc)
+            for pos, view_idx in enumerate(indices):
+                ordered[view_idx] = group_out[pos]
+        feats = torch.cat([ordered[i] for i in range(num_views)], dim=0)  # (V * B, D_enc)
     else:
         stacked = torch.cat(
             [gpu_normalize_pixels(v, img_size=img_size) for v in all_views], dim=0
         )  # (V * B, C, img_size, img_size)
-
-    if use_cls:
-        feats = enc_run(stacked, return_tokens="cls")  # (V * B, D_enc)
-    else:
-        feats = enc_run(stacked, return_tokens="patches").mean(dim=1)  # (V * B, D_enc)
+        feats = _encode_view_batch(enc_run, stacked, use_cls)  # (V * B, D_enc)
 
     z = proj_run(feats)  # (V * B, D_proj)
     feats_views = feats.reshape(num_views, batch_size, -1).transpose(0, 1)  # (B, V, D_enc)
@@ -482,7 +531,14 @@ def dino_forward_loss(
     use_amp: bool,
     *,
     update_center: bool = True,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, float]]:
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    dict[str, torch.Tensor],
+]:
     """Run one DINO multi-view self-distillation forward step via `PredictionRelation`.
 
     Uses `encode_once_and_gather` to encode all student views (`V_g + V_l`) once with autograd and
@@ -500,7 +556,7 @@ def dino_forward_loss(
         target="teacher_global_views",
         visibility="isolated",
         stop_gradient_target=True,
-        stat_axes=(0,),
+        stat_axes=(0, 1),
     )
     student_feats_holder: list[torch.Tensor] = []
 
@@ -532,7 +588,10 @@ def dino_forward_loss(
         )
 
     student_z, teacher_z = encoded[rel.name]
-    loss, extra_stats = objective(student_z, teacher_z, update_center=update_center)
+    assert rel.stat_axes is not None
+    loss, extra_stats = objective(
+        student_z, teacher_z, update_center=update_center, stat_axes=rel.stat_axes
+    )
     pred_loss = loss
     reg_loss = torch.zeros((), device=device, dtype=torch.float32)
 
@@ -806,6 +865,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                     proj_dim,
                     hidden_dim=proj_hidden,
                     relu_out=(cfg.objective.name == "rdmreg"),
+                    use_bn=bool(cfg.objective.extra.get("use_bn", not is_dino)),
+                    cosine_out=bool(cfg.objective.extra.get("cosine_out", is_dino)),
                 ).to(device)
             else:
                 raw_projector = nn.Identity().to(device)
@@ -868,6 +929,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             strategy=strategy,
             mp_dtype=mp_dtype,
             grad_checkpointing=grad_checkpointing,
+            static_graph=True,
             fp8=use_fp8,
             fp8_recipe=cfg.system.fp8_recipe,
         )
@@ -895,6 +957,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 strategy=strategy,
                 mp_dtype=mp_dtype,
                 grad_checkpointing=False,
+                static_graph=True,
             )
 
         trainable_modules: list[nn.Module] = [encoder]
@@ -969,52 +1032,43 @@ def main(argv: Sequence[str] | None = None) -> None:
                 wd = compute_wd(global_step, total_steps, cfg.optim)
                 apply_lr_wd(optimizer, lr, wd)
 
-                momentum: float | None = None
-                if is_masked:
-                    assert pred_run is not None
-                    px = gpu_normalize_pixels(images, img_size=cfg.encoder.img_size)
-                    loss, pred_loss, reg_loss, cos_sim, diag_emb, extra_stats = (
-                        masked_forward_loss(
-                            pixels=px,
-                            enc_run=enc_run,
-                            pred_run=pred_run,
-                            ema=ema,
-                            objective=objective,
-                            masker=masker,
-                            mask_gen=mask_gen,
-                            independent_targets=independent_targets,
-                            device=device,
-                            amp_dtype=amp_dtype,
-                            use_amp=use_amp,
-                            reg_weight=cfg.objective.weight,
-                            gather_reg=distributed,
+                should_log = (
+                    (cfg.log_every > 0 and (global_step + 1) % cfg.log_every == 0)
+                    or step_in_epoch + 1 == steps_per_epoch
+                )
+                profiler = (
+                    StepProfiler(device) if should_log and is_main and cfg.log_diagnostics else None
+                )
+                with profiler.stage("forward") if profiler else nullcontext():
+                    momentum: float | None = None
+                    if is_masked:
+                        assert pred_run is not None
+                        px = gpu_normalize_pixels(images, img_size=cfg.encoder.img_size)
+                        loss, pred_loss, reg_loss, cos_sim, diag_emb, extra_stats = (
+                            masked_forward_loss(
+                                pixels=px,
+                                enc_run=enc_run,
+                                pred_run=pred_run,
+                                ema=ema,
+                                objective=objective,
+                                masker=masker,
+                                mask_gen=mask_gen,
+                                independent_targets=independent_targets,
+                                device=device,
+                                amp_dtype=amp_dtype,
+                                use_amp=use_amp,
+                                reg_weight=cfg.objective.weight,
+                                gather_reg=distributed,
+                            )
                         )
-                    )
-                elif is_dino:
-                    assert proj_run is not None and ema is not None and ema_projector is not None
-                    loss, pred_loss, reg_loss, cos_sim, diag_emb, extra_stats = dino_forward_loss(
-                        raw_images=images,
-                        enc_run=enc_run,
-                        proj_run=proj_run,
-                        ema=ema,
-                        ema_projector=ema_projector,
-                        objective=objective,
-                        masker=masker,
-                        mask_gen=mask_gen,
-                        img_size=cfg.encoder.img_size,
-                        use_cls=use_cls,
-                        device=device,
-                        amp_dtype=amp_dtype,
-                        use_amp=use_amp,
-                        update_center=True,
-                    )
-                else:
-                    assert proj_run is not None
-                    loss, pred_loss, reg_loss, cos_sim, diag_emb, extra_stats = (
-                        multiview_forward_loss(
+                    elif is_dino:
+                        assert proj_run is not None and ema is not None and ema_projector is not None
+                        loss, pred_loss, reg_loss, cos_sim, diag_emb, extra_stats = dino_forward_loss(
                             raw_images=images,
                             enc_run=enc_run,
                             proj_run=proj_run,
+                            ema=ema,
+                            ema_projector=ema_projector,
                             objective=objective,
                             masker=masker,
                             mask_gen=mask_gen,
@@ -1023,84 +1077,109 @@ def main(argv: Sequence[str] | None = None) -> None:
                             device=device,
                             amp_dtype=amp_dtype,
                             use_amp=use_amp,
-                            reg_weight=cfg.objective.weight,
-                            gather_reg=distributed,
+                            update_center=True,
                         )
-                    )
+                    else:
+                        assert proj_run is not None
+                        loss, pred_loss, reg_loss, cos_sim, diag_emb, extra_stats = (
+                            multiview_forward_loss(
+                                raw_images=images,
+                                enc_run=enc_run,
+                                proj_run=proj_run,
+                                objective=objective,
+                                masker=masker,
+                                mask_gen=mask_gen,
+                                img_size=cfg.encoder.img_size,
+                                use_cls=use_cls,
+                                device=device,
+                                amp_dtype=amp_dtype,
+                                use_amp=use_amp,
+                                reg_weight=cfg.objective.weight,
+                                gather_reg=distributed,
+                            )
+                        )
 
-                optimizer.zero_grad(set_to_none=True)
-                max_norm = cfg.optim.grad_clip if cfg.optim.grad_clip > 0 else float("inf")
-                if scaler is not None and scaler.is_enabled():
-                    scaler.scale(loss).backward()
-                    scaler.unscale_(optimizer)
-                    norm_t = torch.nn.utils.clip_grad_norm_(trainable_params, max_norm)
-                    grad_norm = float(
-                        (norm_t.full_tensor() if hasattr(norm_t, "full_tensor") else norm_t).item()
-                    )
-                    scaler.step(optimizer)
-                    scaler.update()
-                else:
-                    loss.backward()
-                    norm_t = torch.nn.utils.clip_grad_norm_(trainable_params, max_norm)
-                    grad_norm = float(
-                        (norm_t.full_tensor() if hasattr(norm_t, "full_tensor") else norm_t).item()
-                    )
-                    optimizer.step()
+                with profiler.stage("backward_update") if profiler else nullcontext():
+                    optimizer.zero_grad(set_to_none=True)
+                    max_norm = cfg.optim.grad_clip if cfg.optim.grad_clip > 0 else float("inf")
+                    if scaler is not None and scaler.is_enabled():
+                        scaler.scale(loss).backward()
+                        scaler.unscale_(optimizer)
+                        norm_t = torch.nn.utils.clip_grad_norm_(trainable_params, max_norm)
+                        grad_norm = float(
+                            (norm_t.full_tensor() if hasattr(norm_t, "full_tensor") else norm_t).item()
+                        )
+                        scaler.step(optimizer)
+                        scaler.update()
+                    else:
+                        loss.backward()
+                        norm_t = torch.nn.utils.clip_grad_norm_(trainable_params, max_norm)
+                        grad_norm = float(
+                            (norm_t.full_tensor() if hasattr(norm_t, "full_tensor") else norm_t).item()
+                        )
+                        optimizer.step()
 
-                if ema is not None:
-                    momentum = linear_ema_momentum(
-                        global_step,
-                        total_steps,
-                        start=cfg.objective.ema_start,
-                        end=cfg.objective.ema_end,
-                    )
-                    update_ema(ema, encoder, momentum)
-                    if ema_projector is not None and projector is not None:
-                        update_ema(ema_projector, projector, momentum)
+                    if ema is not None:
+                        momentum = linear_ema_momentum(
+                            global_step,
+                            total_steps,
+                            start=cfg.objective.ema_start,
+                            end=cfg.objective.ema_end,
+                        )
+                        update_ema(ema, encoder, momentum)
+                        if ema_projector is not None and projector is not None:
+                            update_ema(ema_projector, projector, momentum)
 
                 global_step += 1
                 step_in_epoch += 1
                 imgs_window += images.size(0) * world_size
 
-                should_log = (
-                    (cfg.log_every > 0 and global_step % cfg.log_every == 0)
-                    or step_in_epoch == steps_per_epoch
-                )
                 if should_log:
                     if distributed:
                         with torch.no_grad():
                             stats_t = all_gather_with_grad(
                                 torch.stack(
                                     (
-                                        loss.detach(),
-                                        pred_loss.detach(),
-                                        reg_loss.detach(),
-                                        cos_sim.detach(),
+                                        loss.detach().float(),
+                                        pred_loss.detach().float(),
+                                        reg_loss.detach().float(),
+                                        cos_sim.detach().float(),
                                     )
                                 ).unsqueeze(0)
                             )
                             diag_emb_log = all_gather_with_grad(diag_emb.detach())
-                        loss_v, pred_v, reg_v, cos_v = (
-                            float(v.item()) for v in stats_t.mean(dim=0).unbind(0)
-                        )
+                        loss_v, pred_v, reg_v, cos_v = stats_t.mean(dim=0).tolist()
                         if extra_stats:
                             stat_keys = list(extra_stats)
-                            stat_t = all_gather_with_grad(
-                                torch.tensor(
-                                    [extra_stats[k] for k in stat_keys], device=device
-                                ).unsqueeze(0)
+                            stat_vals = torch.stack(
+                                [
+                                    extra_stats[k].detach().float().to(device)
+                                    if isinstance(extra_stats[k], torch.Tensor)
+                                    else torch.tensor(
+                                        float(extra_stats[k]), device=device, dtype=torch.float32
+                                    )
+                                    for k in stat_keys
+                                ]
+                            ).unsqueeze(0)
+                            with torch.no_grad():
+                                stat_t = all_gather_with_grad(stat_vals)
+                            logged_extra = dict(
+                                zip(stat_keys, stat_t.mean(dim=0).tolist(), strict=True)
                             )
-                            extra_stats = {
-                                k: float(v.item())
-                                for k, v in zip(stat_keys, stat_t.mean(dim=0), strict=True)
-                            }
-                        diag = latent_diagnostics(diag_emb_log)
+                        else:
+                            logged_extra = {}
                     else:
+                        diag_emb_log = diag_emb
                         loss_v = float(loss.item())
                         pred_v = float(pred_loss.item())
                         reg_v = float(reg_loss.item())
                         cos_v = float(cos_sim.item())
-                        diag = latent_diagnostics(diag_emb)
+                        logged_extra = {
+                            k: float(v.detach().item())
+                            if isinstance(v, torch.Tensor)
+                            else float(v)
+                            for k, v in extra_stats.items()
+                        }
                 if should_log and is_main:
                     synchronize(device)
                     elapsed = max(time.perf_counter() - t_window, 1e-6)
@@ -1113,13 +1192,11 @@ def main(argv: Sequence[str] | None = None) -> None:
                         "reg_loss": reg_v,
                         "cos_sim": cos_v,
                         "grad_norm": grad_norm,
-                        "eff_rank": float(diag["eff_rank"].item()),
-                        "emb_std": float(diag["emb_std"].item()),
-                        "emb_min_std": float(diag["emb_min_std"].item()),
+                        **training_log_metrics(diag_emb_log, profiler),
                         "lr": lr,
                         "wd": wd,
                         "img_per_s": round(img_per_s, 1),
-                        **extra_stats,
+                        **logged_extra,
                     }
                     if momentum is not None:
                         record["momentum"] = momentum

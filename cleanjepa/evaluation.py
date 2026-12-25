@@ -21,6 +21,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from cleanjepa.cost import StepProfiler
 from cleanjepa.models.jepa import JEPAWorldModel
 from cleanjepa.utils import eval_mode
 
@@ -69,6 +70,10 @@ def effective_rank(emb: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:
     return entropy.exp()
 
 
+def _embedding_std(emb: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    return (_flatten_samples(emb).var(dim=0, unbiased=False) + eps).sqrt()
+
+
 @torch.no_grad()
 def latent_diagnostics(emb: torch.Tensor, eps: float = 1e-6) -> dict[str, torch.Tensor]:
     """Compute representation collapse and temporal dynamics diagnostics in FP32.
@@ -84,8 +89,7 @@ def latent_diagnostics(emb: torch.Tensor, eps: float = 1e-6) -> dict[str, torch.
             - `eff_rank`: Spectral effective rank in [1, min(M, D)].
             - `delta_norm`: Mean L2 norm of single-step temporal changes (only when T >= 2).
     """
-    flat = _flatten_samples(emb)
-    std = (flat.var(dim=0, unbiased=False) + eps).sqrt()
+    std = _embedding_std(emb, eps)
     stats: dict[str, torch.Tensor] = {
         "emb_std": std.mean(),
         "emb_min_std": std.min(),
@@ -98,6 +102,30 @@ def latent_diagnostics(emb: torch.Tensor, eps: float = 1e-6) -> dict[str, torch.
         stats["delta_norm"] = delta.norm(p=2, dim=-1).mean()
 
     return stats
+
+
+def training_log_metrics(emb: torch.Tensor, profiler: StepProfiler | None) -> dict[str, object]:
+    """Log a (B, D) batch, preserving the original std floor and computing the spectrum once."""
+    if profiler is None:
+        return {key: value.item() for key, value in latent_diagnostics(emb).items()}
+
+    report = diagnose_training_step(emb, profiler=profiler)
+    # Collapse warnings use unsmoothed variance, unlike the existing training log fields.
+    std = _embedding_std(emb)
+    return {
+        "eff_rank": report.effective_rank,
+        "emb_std": std.mean().item(),
+        "emb_min_std": std.min().item(),
+        "diagnostics": {
+            "isotropy": report.isotropy,
+            "top1_energy": report.top1_energy,
+            "top10_energy": report.top10_energy,
+            "warnings": list(report.warnings),
+            "stage_ms": report.stage_ms,
+            "peak_mib": report.peak_mib,
+            "limiting_stage": report.limiting_stage,
+        },
+    }
 
 
 @torch.no_grad()
@@ -316,22 +344,48 @@ def gradient_norms(modules: Mapping[str, nn.Module]) -> dict[str, float]:
         Dictionary with one float L2 norm per module plus `"total"` (deduplicated across shared
         parameters). Modules with no gradients report `0.0`.
     """
-    out: dict[str, float] = {}
     all_seen: dict[int, torch.Tensor] = {}
+    per_module: list[tuple[str, list[torch.Tensor]]] = []
     for name, module in modules.items():
-        sq_sum = 0.0
+        mod_norms: list[torch.Tensor] = []
         seen: set[int] = set()
         for param in module.parameters():
             pid = id(param)
             if pid in seen or param.grad is None:
                 continue
             seen.add(pid)
-            g = param.grad.detach().float()
-            sq_sum += float(g.square().sum().item())
-            all_seen.setdefault(pid, g)
-        out[name] = sq_sum**0.5
-    total_sq = sum(float(g.square().sum().item()) for g in all_seen.values())
-    out["total"] = total_sq**0.5
+            sq_norm = all_seen.get(pid)
+            if sq_norm is None:
+                g = param.grad
+                grad_tensor = g.full_tensor() if hasattr(g, "full_tensor") else g
+                sq_norm = grad_tensor.detach().float().square().sum()
+                all_seen[pid] = sq_norm
+            mod_norms.append(sq_norm)
+        per_module.append((name, mod_norms))
+
+    if not all_seen:
+        out = {name: 0.0 for name, _ in per_module}
+        out["total"] = 0.0
+        return out
+
+    ref_device = next(iter(all_seen.values())).device
+    zero = torch.zeros((), device=ref_device, dtype=torch.float32)
+
+    def _sum_scalars(tensors: list[torch.Tensor]) -> torch.Tensor:
+        if not tensors:
+            return zero
+        items = [t if t.device == ref_device else t.to(ref_device) for t in tensors]
+        return items[0] if len(items) == 1 else torch.stack(items).sum()
+
+    totals = [_sum_scalars(mod_norms) for _, mod_norms in per_module]
+    totals.append(_sum_scalars(list(all_seen.values())))
+    sq_values = torch.stack(totals).tolist()
+
+    out = {
+        name: math.sqrt(sq_val)
+        for (name, _), sq_val in zip(per_module, sq_values[:-1], strict=True)
+    }
+    out["total"] = math.sqrt(sq_values[-1])
     return out
 
 
@@ -404,7 +458,7 @@ def diagnose_training_step(
             `limiting_stage()`.
         rank_collapse_threshold: Emit `"low_rank"` when `effective_rank` falls below this value.
         var_collapse_threshold: Emit `"low_variance"` when `emb_std` falls below this value, and
-            `"constant_target"` when `target_var` is at or below this value.
+            `"constant_target"` when `target_var` is at or below `var_collapse_threshold ** 2`.
         grad_vanish_threshold: Emit `"vanishing_grad"` when total gradient norm falls below this.
 
     Returns:
@@ -460,7 +514,7 @@ def diagnose_training_step(
     if emb_std < var_collapse_threshold:
         warnings.append("low_variance")
     if target_var is not None and (
-        target_var <= var_collapse_threshold or (nmse is not None and math.isnan(nmse))
+        target_var <= var_collapse_threshold**2 or (nmse is not None and math.isnan(nmse))
     ):
         warnings.append("constant_target")
     if grads is not None and grads.get("total", 0.0) < grad_vanish_threshold:

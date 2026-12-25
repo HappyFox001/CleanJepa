@@ -49,13 +49,17 @@ Examples:
       --encoder.patch_size 8 --encoder.embed_dim 32 --encoder.depth 1 --encoder.heads 4 \\
       --predictor.pred_dim 16 --predictor.depth 1 --predictor.heads 4 \\
       --masking.num_targets 4 --masking.min_keep 2 --system.amp none --epochs 2
+
+Use --log_diagnostics to include main-rank geometry, collapse warnings and timings in
+metrics.jsonl at each training log step. Timings cover forward/loss and backward/update
+(including EMA), excluding data loading, device transfer and logging.
 """
 
 from __future__ import annotations
 
 import time
 from collections.abc import Sequence
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -75,7 +79,9 @@ from cleanjepa import (
     EMAEncoder,
     MLPProjector,
     PredictionRelation,
+    StepProfiler,
     all_gather_with_grad,
+    analyze_reuse,
     build_encoder,
     build_objective,
     build_predictor,
@@ -87,7 +93,6 @@ from cleanjepa import (
     gpu_normalize_pixels,
     import_encoder_modules,
     init_distributed,
-    latent_diagnostics,
     maybe_compile,
     pick_device,
     resolve_target,
@@ -101,6 +106,7 @@ from cleanjepa.configs import (
     to_dict,
 )
 from cleanjepa.data import build_video_dataset, gpu_video_random_resized_crop, split_episodes
+from cleanjepa.evaluation import training_log_metrics
 from cleanjepa.masking import build_masker
 from cleanjepa.optim import (
     apply_lr_wd,
@@ -352,13 +358,22 @@ def video_forward_loss(
             h = enc_run(video)  # (B, N, D)
         h_norm = F.layer_norm(h.float(), (h.size(-1),))
 
-        ctx_list: list[torch.Tensor] | None = None
-        if len(relations) > 1:
+        reuse = analyze_reuse(relations, include_plans=False)
+        rel_by_name = {rel.name: rel for rel in relations}
+        ctx_by_name: dict[str, torch.Tensor] = {}
+        if any(len(group) > 1 for group in reuse.projection_groups):
             from cleanjepa import MaskedPredictor, VideoViTEncoder
 
             raw_enc, raw_pred = unwrap_model(enc_run), unwrap_model(pred_run)
             if type(raw_enc) is VideoViTEncoder and type(raw_pred) is MaskedPredictor:
-                ctx_list = enc_run(video, mask_indices=[rel.source_indices for rel in relations])
+                for group in reuse.projection_groups:
+                    if len(group) > 1:
+                        group_ctx = enc_run(
+                            video,
+                            mask_indices=[rel_by_name[name].source_indices for name in group],
+                        )
+                        for name, ctx_tensor in zip(group, group_ctx, strict=True):
+                            ctx_by_name[name] = ctx_tensor
 
         group_losses: list[torch.Tensor] = []
         group_cos_sims: list[torch.Tensor] = []
@@ -367,9 +382,8 @@ def video_forward_loss(
                 gather_tokens(h_norm, rel.target_indices),
                 stop_gradient=rel.stop_gradient_target,
             )
-            if ctx_list is not None:
-                ctx = ctx_list[group_idx]
-            else:
+            ctx = ctx_by_name.get(rel.name)
+            if ctx is None:
                 ctx = enc_run(video, mask_indices=rel.source_indices)
             pred = pred_run(
                 ctx,
@@ -631,6 +645,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             strategy=strategy,
             mp_dtype=mp_dtype,
             grad_checkpointing=grad_checkpointing,
+            static_graph=True,
             fp8=use_fp8,
             fp8_recipe=cfg.system.fp8_recipe,
         )
@@ -641,6 +656,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             strategy=strategy,
             mp_dtype=mp_dtype,
             grad_checkpointing=grad_checkpointing,
+            static_graph=True,
             fp8=use_fp8,
             fp8_recipe=cfg.system.fp8_recipe,
         )
@@ -722,96 +738,112 @@ def main(argv: Sequence[str] | None = None) -> None:
                 wd = compute_wd(global_step, total_steps, cfg.optim)
                 apply_lr_wd(optimizer, lr, wd)
 
-                loss, pred_loss, reg_loss, cos_sim, diag_emb, extra_stats = video_forward_loss(
-                    clips_btchw=clips,
-                    enc_run=enc_run,
-                    pred_run=pred_run,
-                    proj_run=proj_run,
-                    ema=ema,
-                    objective=objective,
-                    masker=masker,
-                    mask_gen=mask_gen,
-                    img_size=cfg.encoder.img_size,
-                    random_crop=random_crop,
-                    device=device,
-                    amp_dtype=amp_dtype,
-                    use_amp=use_amp,
-                    reg_weight=cfg.objective.weight,
-                    gather_reg=distributed,
+                should_log = (
+                    (cfg.log_every > 0 and (global_step + 1) % cfg.log_every == 0)
+                    or step_in_epoch + 1 == steps_per_epoch
                 )
+                profiler = (
+                    StepProfiler(device) if should_log and is_main and cfg.log_diagnostics else None
+                )
+                with profiler.stage("forward") if profiler else nullcontext():
+                    loss, pred_loss, reg_loss, cos_sim, diag_emb, extra_stats = video_forward_loss(
+                        clips_btchw=clips,
+                        enc_run=enc_run,
+                        pred_run=pred_run,
+                        proj_run=proj_run,
+                        ema=ema,
+                        objective=objective,
+                        masker=masker,
+                        mask_gen=mask_gen,
+                        img_size=cfg.encoder.img_size,
+                        random_crop=random_crop,
+                        device=device,
+                        amp_dtype=amp_dtype,
+                        use_amp=use_amp,
+                        reg_weight=cfg.objective.weight,
+                        gather_reg=distributed,
+                    )
 
-                optimizer.zero_grad(set_to_none=True)
-                max_norm = cfg.optim.grad_clip if cfg.optim.grad_clip > 0 else float("inf")
-                if scaler is not None and scaler.is_enabled():
-                    scaler.scale(loss).backward()
-                    scaler.unscale_(optimizer)
-                    norm_t = torch.nn.utils.clip_grad_norm_(trainable_params, max_norm)
-                    grad_norm = float(
-                        (norm_t.full_tensor() if hasattr(norm_t, "full_tensor") else norm_t).item()
-                    )
-                    scaler.step(optimizer)
-                    scaler.update()
-                else:
-                    loss.backward()
-                    norm_t = torch.nn.utils.clip_grad_norm_(trainable_params, max_norm)
-                    grad_norm = float(
-                        (norm_t.full_tensor() if hasattr(norm_t, "full_tensor") else norm_t).item()
-                    )
-                    optimizer.step()
+                with profiler.stage("backward_update") if profiler else nullcontext():
+                    optimizer.zero_grad(set_to_none=True)
+                    max_norm = cfg.optim.grad_clip if cfg.optim.grad_clip > 0 else float("inf")
+                    if scaler is not None and scaler.is_enabled():
+                        scaler.scale(loss).backward()
+                        scaler.unscale_(optimizer)
+                        norm_t = torch.nn.utils.clip_grad_norm_(trainable_params, max_norm)
+                        grad_norm = float(
+                            (norm_t.full_tensor() if hasattr(norm_t, "full_tensor") else norm_t).item()
+                        )
+                        scaler.step(optimizer)
+                        scaler.update()
+                    else:
+                        loss.backward()
+                        norm_t = torch.nn.utils.clip_grad_norm_(trainable_params, max_norm)
+                        grad_norm = float(
+                            (norm_t.full_tensor() if hasattr(norm_t, "full_tensor") else norm_t).item()
+                        )
+                        optimizer.step()
 
-                momentum: float | None = None
-                if ema is not None:
-                    momentum = linear_ema_momentum(
-                        global_step,
-                        total_steps,
-                        start=cfg.objective.ema_start,
-                        end=cfg.objective.ema_end,
-                    )
-                    update_ema(ema, encoder, momentum)
+                    momentum: float | None = None
+                    if ema is not None:
+                        momentum = linear_ema_momentum(
+                            global_step,
+                            total_steps,
+                            start=cfg.objective.ema_start,
+                            end=cfg.objective.ema_end,
+                        )
+                        update_ema(ema, encoder, momentum)
 
                 global_step += 1
                 step_in_epoch += 1
                 clips_window += clips.size(0) * world_size
 
-                should_log = (
-                    (cfg.log_every > 0 and global_step % cfg.log_every == 0)
-                    or step_in_epoch == steps_per_epoch
-                )
                 if should_log:
                     if distributed:
                         with torch.no_grad():
                             stats_t = all_gather_with_grad(
                                 torch.stack(
                                     (
-                                        loss.detach(),
-                                        pred_loss.detach(),
-                                        reg_loss.detach(),
-                                        cos_sim.detach(),
+                                        loss.detach().float(),
+                                        pred_loss.detach().float(),
+                                        reg_loss.detach().float(),
+                                        cos_sim.detach().float(),
                                     )
                                 ).unsqueeze(0)
                             )
                             diag_emb_log = all_gather_with_grad(diag_emb.detach())
-                        loss_v, pred_v, reg_v, cos_v = (
-                            float(v.item()) for v in stats_t.mean(dim=0).unbind(0)
-                        )
+                        loss_v, pred_v, reg_v, cos_v = stats_t.mean(dim=0).tolist()
                         if extra_stats:
                             stat_keys = list(extra_stats)
-                            stat_t = all_gather_with_grad(
-                                torch.tensor(
-                                    [extra_stats[k] for k in stat_keys], device=device
-                                ).unsqueeze(0)
+                            stat_vals = torch.stack(
+                                [
+                                    extra_stats[k].detach().float().to(device)
+                                    if isinstance(extra_stats[k], torch.Tensor)
+                                    else torch.tensor(
+                                        float(extra_stats[k]), device=device, dtype=torch.float32
+                                    )
+                                    for k in stat_keys
+                                ]
+                            ).unsqueeze(0)
+                            with torch.no_grad():
+                                stat_t = all_gather_with_grad(stat_vals)
+                            logged_extra = dict(
+                                zip(stat_keys, stat_t.mean(dim=0).tolist(), strict=True)
                             )
-                            extra_stats = {
-                                k: float(v.item())
-                                for k, v in zip(stat_keys, stat_t.mean(dim=0), strict=True)
-                            }
-                        diag = latent_diagnostics(diag_emb_log)
+                        else:
+                            logged_extra = {}
                     else:
+                        diag_emb_log = diag_emb
                         loss_v = float(loss.item())
                         pred_v = float(pred_loss.item())
                         reg_v = float(reg_loss.item())
                         cos_v = float(cos_sim.item())
-                        diag = latent_diagnostics(diag_emb)
+                        logged_extra = {
+                            k: float(v.detach().item())
+                            if isinstance(v, torch.Tensor)
+                            else float(v)
+                            for k, v in extra_stats.items()
+                        }
                 if should_log and is_main:
                     synchronize(device)
                     elapsed = max(time.perf_counter() - t_window, 1e-6)
@@ -824,13 +856,11 @@ def main(argv: Sequence[str] | None = None) -> None:
                         "reg_loss": reg_v,
                         "cos_sim": cos_v,
                         "grad_norm": grad_norm,
-                        "eff_rank": float(diag["eff_rank"].item()),
-                        "emb_std": float(diag["emb_std"].item()),
-                        "emb_min_std": float(diag["emb_min_std"].item()),
+                        **training_log_metrics(diag_emb_log, profiler),
                         "lr": lr,
                         "wd": wd,
                         "clips_per_s": round(clips_per_s, 1),
-                        **extra_stats,
+                        **logged_extra,
                     }
                     if momentum is not None:
                         record["momentum"] = momentum
