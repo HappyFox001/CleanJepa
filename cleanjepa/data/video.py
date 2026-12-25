@@ -12,7 +12,6 @@ inside constructors and loaders so core CleanJepa stays torch-only.
 from __future__ import annotations
 
 import math
-import os
 from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -23,6 +22,7 @@ import torch.nn.functional as F
 from torch.utils.data import Dataset
 
 from cleanjepa.configs.schema import DataConfig
+from cleanjepa.data.hdf5 import hdf5_state, open_hdf5
 from cleanjepa.data.hub import resolve_data
 from cleanjepa.data.trajectory import _contiguous_runs
 from cleanjepa.data.vision import _as_data_mapping
@@ -449,8 +449,6 @@ class HDF5VideoClipDataset(Dataset):
         self.label_key = label_key
         self.transform = transform
         self.return_labels = bool(return_labels)
-        self._file: Any = None
-        self._pid: int | None = None
 
         span = (self.num_frames - 1) * self.frameskip
         with h5py.File(self.path, "r") as f:
@@ -483,14 +481,10 @@ class HDF5VideoClipDataset(Dataset):
                 self._labels = None
 
     def _open(self) -> Any:
-        pid = os.getpid()
-        if self._file is None or self._pid != pid:
-            import h5py
-            import hdf5plugin  # noqa: F401
+        return open_hdf5(self)
 
-            self._file = h5py.File(self.path, "r")
-            self._pid = pid
-        return self._file
+    def __getstate__(self) -> dict[str, object]:
+        return hdf5_state(self)
 
     def __len__(self) -> int:
         return len(self.indices)
@@ -512,9 +506,6 @@ class HDF5VideoClipDataset(Dataset):
         if self.return_labels:
             return clip, label
         return clip
-
-    def __getstate__(self) -> dict[str, Any]:
-        return {**self.__dict__, "_file": None, "_pid": None}
 
 
 class SyntheticVideoDataset(Dataset):
