@@ -9,6 +9,7 @@ import os
 
 import torch
 import torch.distributed as dist
+from torch import nn
 
 
 def init_distributed() -> tuple[int, int, torch.device]:
@@ -74,3 +75,68 @@ def all_gather_with_grad(x: torch.Tensor) -> torch.Tensor:
     if not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() == 1:
         return x
     return _AllGather.apply(x)
+
+
+class _CpuSyncBatchNorm1d(nn.BatchNorm1d):
+    """BatchNorm1d whose training statistics span all DDP ranks on CPU.
+
+    PyTorch's `nn.SyncBatchNorm` only accepts GPU modules, so gloo-based CPU DDP would otherwise
+    normalize with local batch statistics and diverge from a matched single-device full batch.
+    Normalization and the running-stat updates use the globally gathered batch, matching
+    `nn.BatchNorm1d` on the concatenated batch while preserving its state-dict layout.
+    """
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        if (
+            not self.training
+            or not (dist.is_available() and dist.is_initialized())
+            or dist.get_world_size() == 1
+        ):
+            return super().forward(input)
+        if input.ndim not in (2, 3):
+            raise ValueError(
+                f"Expected 2D or 3D input for BatchNorm1d, got shape {tuple(input.shape)}."
+            )
+        lead = input.shape[:1] + input.shape[2:]
+        flat = input.movedim(1, -1).reshape(-1, self.num_features)
+        work = flat.float() if flat.dtype != torch.float32 else flat
+        gathered = all_gather_with_grad(work)
+        mean = gathered.mean(dim=0)
+        var = gathered.var(dim=0, unbiased=False)
+        normalized = (work - mean) * torch.rsqrt(var + self.eps)
+        if self.weight is not None:
+            normalized = normalized * self.weight.float()
+        if self.bias is not None:
+            normalized = normalized + self.bias.float()
+
+        if self.track_running_stats:
+            with torch.no_grad():
+                self.num_batches_tracked.add_(1)
+                factor = self.momentum
+                if factor is None:
+                    factor = 1.0 / float(self.num_batches_tracked)
+                count = gathered.size(0)
+                unbiased_var = var.detach() * (count / (count - 1)) if count > 1 else var.detach()
+                self.running_mean.mul_(1.0 - factor).add_(
+                    mean.detach().to(dtype=self.running_mean.dtype, device=self.running_mean.device),
+                    alpha=factor,
+                )
+                self.running_var.mul_(1.0 - factor).add_(
+                    unbiased_var.to(dtype=self.running_var.dtype, device=self.running_var.device),
+                    alpha=factor,
+                )
+
+        return (
+            normalized.to(input.dtype)
+            .reshape(*lead, self.num_features)
+            .movedim(-1, 1)
+            .contiguous()
+        )
+
+
+def _convert_cpu_batchnorm1d_inplace(model: nn.Module) -> nn.Module:
+    """Make `nn.BatchNorm1d` children global-statistics layers for CPU DDP."""
+    for module in model.modules():
+        if type(module) is nn.BatchNorm1d:
+            module.__class__ = _CpuSyncBatchNorm1d
+    return model

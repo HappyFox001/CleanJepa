@@ -547,6 +547,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 drop_last=True,
                 num_workers=cfg.data.num_workers,
                 pin_memory=pin_memory,
+                generator=torch.Generator(),
             )
             steps_per_epoch = len(train_loader)
         else:
@@ -661,15 +662,6 @@ def main(argv: Sequence[str] | None = None) -> None:
         )
         projector: nn.Module | None = None
         if raw_projector is not None:
-            if (
-                distributed
-                and strategy == "ddp"
-                and any(
-                    isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d))
-                    for m in raw_projector.modules()
-                )
-            ):
-                raw_projector = nn.SyncBatchNorm.convert_sync_batchnorm(raw_projector)
             has_proj_params = any(p.requires_grad for p in raw_projector.parameters())
             projector = wrap_distributed(
                 raw_projector,
@@ -746,11 +738,13 @@ def main(argv: Sequence[str] | None = None) -> None:
                 wd = compute_wd(global_step, total_steps, cfg.optim)
                 apply_lr_wd(optimizer, lr, wd)
 
-                should_log = is_main and (
+                should_log = (
                     (cfg.log_every > 0 and (global_step + 1) % cfg.log_every == 0)
                     or step_in_epoch + 1 == steps_per_epoch
                 )
-                profiler = StepProfiler(device) if should_log and cfg.log_diagnostics else None
+                profiler = (
+                    StepProfiler(device) if should_log and is_main and cfg.log_diagnostics else None
+                )
                 with profiler.stage("forward") if profiler else nullcontext():
                     loss, pred_loss, reg_loss, cos_sim, diag_emb, extra_stats = video_forward_loss(
                         clips_btchw=clips,
@@ -805,22 +799,68 @@ def main(argv: Sequence[str] | None = None) -> None:
                 clips_window += clips.size(0) * world_size
 
                 if should_log:
+                    if distributed:
+                        with torch.no_grad():
+                            stats_t = all_gather_with_grad(
+                                torch.stack(
+                                    (
+                                        loss.detach().float(),
+                                        pred_loss.detach().float(),
+                                        reg_loss.detach().float(),
+                                        cos_sim.detach().float(),
+                                    )
+                                ).unsqueeze(0)
+                            )
+                            diag_emb_log = all_gather_with_grad(diag_emb.detach())
+                        loss_v, pred_v, reg_v, cos_v = stats_t.mean(dim=0).tolist()
+                        if extra_stats:
+                            stat_keys = list(extra_stats)
+                            stat_vals = torch.stack(
+                                [
+                                    extra_stats[k].detach().float().to(device)
+                                    if isinstance(extra_stats[k], torch.Tensor)
+                                    else torch.tensor(
+                                        float(extra_stats[k]), device=device, dtype=torch.float32
+                                    )
+                                    for k in stat_keys
+                                ]
+                            ).unsqueeze(0)
+                            with torch.no_grad():
+                                stat_t = all_gather_with_grad(stat_vals)
+                            logged_extra = dict(
+                                zip(stat_keys, stat_t.mean(dim=0).tolist(), strict=True)
+                            )
+                        else:
+                            logged_extra = {}
+                    else:
+                        diag_emb_log = diag_emb
+                        loss_v = float(loss.item())
+                        pred_v = float(pred_loss.item())
+                        reg_v = float(reg_loss.item())
+                        cos_v = float(cos_sim.item())
+                        logged_extra = {
+                            k: float(v.detach().item())
+                            if isinstance(v, torch.Tensor)
+                            else float(v)
+                            for k, v in extra_stats.items()
+                        }
+                if should_log and is_main:
                     synchronize(device)
                     elapsed = max(time.perf_counter() - t_window, 1e-6)
                     clips_per_s = clips_window / elapsed
                     record: dict[str, object] = {
                         "epoch": epoch,
                         "step": global_step,
-                        "loss": float(loss.item()),
-                        "pred_loss": float(pred_loss.item()),
-                        "reg_loss": float(reg_loss.item()),
-                        "cos_sim": float(cos_sim.item()),
+                        "loss": loss_v,
+                        "pred_loss": pred_v,
+                        "reg_loss": reg_v,
+                        "cos_sim": cos_v,
                         "grad_norm": grad_norm,
-                        **training_log_metrics(diag_emb, profiler),
+                        **training_log_metrics(diag_emb_log, profiler),
                         "lr": lr,
                         "wd": wd,
                         "clips_per_s": round(clips_per_s, 1),
-                        **extra_stats,
+                        **logged_extra,
                     }
                     if momentum is not None:
                         record["momentum"] = momentum

@@ -756,6 +756,14 @@ def wrap_distributed(
         )
 
     model = model.to(device)
+    if distributed and strategy == "ddp":
+        if device.type == "cuda":
+            # Projector BatchNorm statistics over the global batch, as in single-GPU training.
+            model = nn.SyncBatchNorm.convert_sync_batchnorm(model)
+        else:
+            from cleanjepa.distributed import _convert_cpu_batchnorm1d_inplace
+
+            _convert_cpu_batchnorm1d_inplace(model)
     if grad_checkpointing:
         from cleanjepa.systems.scaling import apply_activation_checkpointing
 
