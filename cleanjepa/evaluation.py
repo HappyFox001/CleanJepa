@@ -30,6 +30,23 @@ def _flatten_samples(emb: torch.Tensor) -> torch.Tensor:
     return x
 
 
+def _effective_rank_from_svals(svals: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:
+    """Effective rank of centered samples from their singular values."""
+    # Eigenvalues of sample covariance are proportional to squared singular values.
+    eigs = svals.square()
+    total = eigs.sum()
+    if total <= eps:
+        return torch.tensor(1.0, device=svals.device, dtype=torch.float32)
+    p = (eigs / total).clamp_min(eps)
+    entropy = -(p * p.log()).sum()
+    return entropy.exp()
+
+
+def _feature_std(flat: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Per-dimension population standard deviation of `(M, D)` samples with a variance floor."""
+    return (flat.var(dim=0, unbiased=False) + eps).sqrt()
+
+
 @torch.no_grad()
 def effective_rank(emb: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:
     """Compute Roy & Vetterli spectral effective rank of centered embeddings in [1, min(M, D)].
@@ -46,15 +63,7 @@ def effective_rank(emb: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:
     """
     x = _flatten_samples(emb)
     x = x - x.mean(dim=0, keepdim=True)
-    # Eigenvalues of sample covariance are proportional to squared singular values.
-    svals = torch.linalg.svdvals(x)
-    eigs = svals.square()
-    total = eigs.sum()
-    if total <= eps:
-        return torch.tensor(1.0, device=x.device, dtype=torch.float32)
-    p = (eigs / total).clamp_min(eps)
-    entropy = -(p * p.log()).sum()
-    return entropy.exp()
+    return _effective_rank_from_svals(torch.linalg.svdvals(x), eps)
 
 
 @torch.no_grad()
@@ -73,11 +82,12 @@ def latent_diagnostics(emb: torch.Tensor, eps: float = 1e-6) -> dict[str, torch.
             - `delta_norm`: Mean L2 norm of single-step temporal changes (only when T >= 2).
     """
     flat = _flatten_samples(emb)
-    std = (flat.var(dim=0, unbiased=False) + eps).sqrt()
+    std = _feature_std(flat, eps)
+    centered = flat - flat.mean(dim=0, keepdim=True)
     stats: dict[str, torch.Tensor] = {
         "emb_std": std.mean(),
         "emb_min_std": std.min(),
-        "eff_rank": effective_rank(emb),
+        "eff_rank": _effective_rank_from_svals(torch.linalg.svdvals(centered)),
     }
 
     if emb.ndim >= 3 and emb.size(1) >= 2:
@@ -120,11 +130,11 @@ def latent_geometry(emb: torch.Tensor, eps: float = 1e-12) -> dict[str, torch.Te
         top10 = share[:10].sum()
         spectrum = energy / max(flat.size(0) - 1, 1)
         isotropy = spectrum.min() / spectrum.max().clamp_min(eps)
-    diag = latent_diagnostics(emb)
+    std = _feature_std(flat)
     return {
-        "effective_rank": diag["eff_rank"],
-        "emb_std": diag["emb_std"],
-        "emb_min_std": diag["emb_min_std"],
+        "effective_rank": _effective_rank_from_svals(svals),
+        "emb_std": std.mean(),
+        "emb_min_std": std.min(),
         "top1_energy": top1,
         "top10_energy": top10,
         "isotropy": isotropy,

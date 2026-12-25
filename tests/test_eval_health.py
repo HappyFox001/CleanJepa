@@ -42,6 +42,21 @@ def test_latent_geometry_known_answers():
     assert isotropic["isotropy"].item() > 0.5
 
 
+def test_latent_geometry_computes_one_spectrum(monkeypatch):
+    calls = []
+    real_svdvals = torch.linalg.svdvals
+
+    def counting_svdvals(x, *args, **kwargs):
+        calls.append(tuple(x.shape))
+        return real_svdvals(x, *args, **kwargs)
+
+    monkeypatch.setattr(torch.linalg, "svdvals", counting_svdvals)
+    geometry = latent_geometry(torch.randn(64, 8))
+    assert len(calls) == 1
+    assert geometry["effective_rank"].item() > 1.0
+    assert geometry["emb_std"].item() > 0.0
+
+
 def test_noise_invariance_known_answers():
     torch.manual_seed(0)
     x = torch.randn(16, 4)
