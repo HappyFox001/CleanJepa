@@ -51,7 +51,8 @@ def test_latent_geometry_computes_one_spectrum(monkeypatch):
         return real_svdvals(x, *args, **kwargs)
 
     monkeypatch.setattr(torch.linalg, "svdvals", counting_svdvals)
-    geometry = latent_geometry(torch.randn(64, 8))
+    x = torch.randn(64, 8, generator=torch.Generator().manual_seed(0))
+    geometry = latent_geometry(x)
     assert len(calls) == 1
     assert geometry["effective_rank"].item() > 1.0
     assert geometry["emb_std"].item() > 0.0
