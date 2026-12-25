@@ -829,7 +829,8 @@ def test_project_states_up_multilevel_per_level_padding_and_causality(windows):
             stream = torch.cat([s0, torch.randn(2, horizon, 16)], dim=1).unsqueeze(1)  # (B, 1, 1 + K, D)
             proj_dense = model.project_states_up(stream, from_level=1, to_level=3, dense=True)
             assert proj_dense.shape == (2, 1, 1 + horizon, 16)
-            torch.testing.assert_close(proj_dense[:, 0, 0:1, :], l3_init, atol=1e-6, rtol=1e-5)
+            # Single-token l3_init vs multi-token projection differs slightly in FP32 GEMM rounding.
+            torch.testing.assert_close(proj_dense[:, 0, 0:1, :], l3_init, atol=1e-5, rtol=1e-5)
 
             # Composing single-step projections 1->2->3 equals direct 1->3 projection.
             via_l2_dense = model.project_states_up(
@@ -843,7 +844,7 @@ def test_project_states_up_multilevel_per_level_padding_and_causality(windows):
             proj_strided = model.project_states_up(stream, from_level=1, to_level=3, dense=False)
             expected_len = (horizon // strides[0]) // strides[1] + 1
             assert proj_strided.shape == (2, 1, expected_len, 16)
-            torch.testing.assert_close(proj_strided[:, 0, 0:1, :], l3_init, atol=1e-6, rtol=1e-5)
+            torch.testing.assert_close(proj_strided[:, 0, 0:1, :], l3_init, atol=1e-5, rtol=1e-5)
             via_l2_strided = model.project_states_up(
                 model.project_states_up(stream, from_level=1, to_level=2, dense=False),
                 from_level=2,
