@@ -24,6 +24,7 @@ from torch.utils.data import Dataset
 
 from cleanjepa.configs.schema import DataConfig
 from cleanjepa.data.hub import resolve_data
+from cleanjepa.data.trajectory import _contiguous_runs
 from cleanjepa.data.vision import _as_data_mapping
 from cleanjepa.masking.multiview import random_resized_crop_batch
 
@@ -458,10 +459,8 @@ class HDF5VideoClipDataset(Dataset):
             if ep_key is not None:
                 ep = f[ep_key][:]
                 idx = np.arange(max(0, total - span))
-                ok_all = ep[idx + span] == ep[idx]
-                if "step_idx" in f:
-                    step = f["step_idx"][:]
-                    ok_all &= step[idx + span] == step[idx] + span
+                runs = _contiguous_runs(ep, f["step_idx"][:] if "step_idx" in f else None)
+                ok_all = runs[idx + span] == runs[idx]
                 self.all_episodes = np.unique(ep[idx[ok_all]])
                 ok = ok_all & np.isin(ep[idx], np.asarray(list(episodes))) if episodes is not None else ok_all
                 self.indices = idx[ok]
