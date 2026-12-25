@@ -30,9 +30,6 @@ from cleanjepa.data.vision import (
     SyntheticImageDataset,
     WebDatasetImageDataset,
     build_image_dataset,
-    gpu_color_jitter,
-    gpu_multiview_crop,
-    gpu_random_resized_crop,
 )
 
 __all__ = [
@@ -54,9 +51,6 @@ __all__ = [
     "build_video_dataset",
     "episode_groups",
     "frozen_cache_key",
-    "gpu_color_jitter",
-    "gpu_multiview_crop",
-    "gpu_random_resized_crop",
     "gpu_video_random_resized_crop",
     "load_clip_file",
     "resolve_data",

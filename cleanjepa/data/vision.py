@@ -3,8 +3,8 @@
 Provides lazy-imported loaders for local class-structured image folders (`ImageFolderDataset`),
 Hugging Face Datasets map-style and streaming splits (`HFImageDataset`), WebDataset shards
 (`WebDatasetImageDataset`), a deterministic pure-PyTorch synthetic dataset
-(`SyntheticImageDataset`), a unified factory (`build_image_dataset`), and pure-PyTorch GPU batch
-augmentation helpers (`gpu_random_resized_crop`, `gpu_multiview_crop`, `gpu_color_jitter`).
+(`SyntheticImageDataset`), and a unified factory (`build_image_dataset`). GPU batch augmentations
+live in `cleanjepa.masking.multiview`.
 
 Optional libraries (`PIL`, `datasets`, `webdataset`, `numpy`, `h5py`) are imported lazily inside
 constructors and loaders so core CleanJepa stays torch-only.
@@ -26,11 +26,6 @@ from torch.utils.data import Dataset, IterableDataset
 from cleanjepa.configs.schema import DataConfig
 from cleanjepa.data.frames import HDF5FrameDataset
 from cleanjepa.data.hub import resolve_data
-from cleanjepa.masking.multiview import (
-    MultiViewGenerator,
-    color_jitter_batch,
-    random_resized_crop_batch,
-)
 
 _PIL_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"})
 _TENSOR_EXTENSIONS = frozenset({".pt", ".pth", ".npy"})
@@ -664,101 +659,3 @@ def build_image_dataset(
         )
 
     raise ValueError(f"Unknown data source {source!r}; valid sources are {list(_VALID_SOURCES)}.")
-
-
-def gpu_random_resized_crop(
-    images: torch.Tensor,
-    size: int | tuple[int, int],
-    *,
-    scale: tuple[float, float] = (0.08, 1.0),
-    ratio: tuple[float, float] = (0.75, 4.0 / 3.0),
-    hflip_prob: float = 0.5,
-    generator: torch.Generator | None = None,
-) -> torch.Tensor:
-    """GPU-friendly vectorized random resized crop + horizontal flip via `F.grid_sample`.
-
-    Args:
-        images: Image batch `(B, C, H, W)` (float or uint8, CPU or GPU).
-        size: Output spatial size `S` or `(H_out, W_out)`.
-        scale: `(min, max)` cropped area fraction.
-        ratio: `(min, max)` aspect ratio.
-        hflip_prob: Horizontal flip probability in `[0, 1]`.
-        generator: Optional `torch.Generator` for reproducibility.
-
-    Returns:
-        Cropped batch `(B, C, H_out, W_out)` on `images.device`.
-    """
-    return random_resized_crop_batch(
-        images,
-        size,
-        scale=scale,
-        ratio=ratio,
-        hflip_prob=hflip_prob,
-        generator=generator,
-    )
-
-
-def gpu_multiview_crop(
-    images: torch.Tensor,
-    *,
-    num_global_views: int = 2,
-    num_local_views: int = 6,
-    global_size: int | tuple[int, int] | None = None,
-    local_size: int | tuple[int, int] | None = None,
-    global_scale: tuple[float, float] = (0.4, 1.0),
-    local_scale: tuple[float, float] = (0.05, 0.4),
-    ratio: tuple[float, float] = (0.75, 4.0 / 3.0),
-    hflip_prob: float = 0.5,
-    color_jitter: float = 0.0,
-    generator: torch.Generator | None = None,
-) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
-    """Generate `(global_views, local_views)` on GPU/CPU in pure PyTorch.
-
-    Args:
-        images: Image batch `(B, C, H, W)`.
-        num_global_views: Number of global crops.
-        num_local_views: Number of local crops.
-        global_size: Spatial size for global views (`None` preserves input size).
-        local_size: Spatial size for local views (`None` matches `global_size`).
-        global_scale: Area fraction bounds for global crops.
-        local_scale: Area fraction bounds for local crops.
-        ratio: Aspect ratio bounds.
-        hflip_prob: Horizontal flip probability per view.
-        color_jitter: Optional color jitter strength (`0.0` disables jitter).
-        generator: Optional `torch.Generator` for reproducibility.
-
-    Returns:
-        `(global_views, local_views)` lists of `(B, C, H_v, W_v)` tensors.
-    """
-    view_gen = MultiViewGenerator(
-        num_global_views=num_global_views,
-        num_local_views=num_local_views,
-        global_size=global_size,
-        local_size=local_size,
-        global_scale=global_scale,
-        local_scale=local_scale,
-        aspect_ratio=ratio,
-        hflip_prob=hflip_prob,
-        color_jitter=color_jitter,
-    )
-    return view_gen(images, generator=generator)
-
-
-def gpu_color_jitter(
-    images: torch.Tensor,
-    *,
-    brightness: float = 0.4,
-    contrast: float = 0.4,
-    saturation: float = 0.2,
-    prob: float = 0.8,
-    generator: torch.Generator | None = None,
-) -> torch.Tensor:
-    """GPU-friendly pure-PyTorch brightness/contrast/saturation jitter on `(B, C, H, W)`."""
-    return color_jitter_batch(
-        images,
-        brightness=brightness,
-        contrast=contrast,
-        saturation=saturation,
-        prob=prob,
-        generator=generator,
-    )

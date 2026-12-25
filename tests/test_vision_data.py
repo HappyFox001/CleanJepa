@@ -22,11 +22,13 @@ from cleanjepa.data import (
     SyntheticImageDataset,
     WebDatasetImageDataset,
     build_image_dataset,
-    gpu_color_jitter,
-    gpu_multiview_crop,
-    gpu_random_resized_crop,
 )
 from cleanjepa.data import vision as vision_mod
+from cleanjepa.masking.multiview import (
+    MultiViewGenerator,
+    color_jitter_batch,
+    random_resized_crop_batch,
+)
 
 try:
     from PIL import Image as PILImage
@@ -348,7 +350,7 @@ def test_gpu_batch_transforms_known_answers_and_normalize_pipeline() -> None:
     ramp = torch.linspace(0.0, 1.0, W).view(1, 1, 1, W).expand(B, C, H, W).clone()
 
     # Exact identity crop
-    cropped_id = gpu_random_resized_crop(
+    cropped_id = random_resized_crop_batch(
         ramp,
         size=16,
         scale=(1.0, 1.0),
@@ -359,7 +361,7 @@ def test_gpu_batch_transforms_known_answers_and_normalize_pipeline() -> None:
     assert torch.allclose(cropped_id, ramp, atol=1e-5)
 
     # Exact horizontal flip
-    cropped_flip = gpu_random_resized_crop(
+    cropped_flip = random_resized_crop_batch(
         ramp,
         size=16,
         scale=(1.0, 1.0),
@@ -370,22 +372,18 @@ def test_gpu_batch_transforms_known_answers_and_normalize_pipeline() -> None:
     assert torch.allclose(cropped_flip, torch.flip(ramp, dims=[-1]), atol=1e-5)
 
     # Color jitter no-op when prob=0 and deterministic under generator
-    assert torch.equal(gpu_color_jitter(ramp, prob=0.0), ramp)
-    j1 = gpu_color_jitter(ramp, prob=1.0, generator=torch.Generator().manual_seed(3))
-    j2 = gpu_color_jitter(ramp, prob=1.0, generator=torch.Generator().manual_seed(3))
+    assert torch.equal(color_jitter_batch(ramp, prob=0.0), ramp)
+    j1 = color_jitter_batch(ramp, prob=1.0, generator=torch.Generator().manual_seed(3))
+    j2 = color_jitter_batch(ramp, prob=1.0, generator=torch.Generator().manual_seed(3))
     assert torch.equal(j1, j2)
 
-    # End-to-end uint8 batch -> gpu_normalize_pixels -> gpu_multiview_crop
+    # End-to-end uint8 batch -> gpu_normalize_pixels -> MultiViewGenerator
     ds = SyntheticImageDataset(num_samples=8, img_size=24, num_classes=2, seed=0)
     batch_u8, _ = next(iter(DataLoader(ds, batch_size=4)))
     normed = gpu_normalize_pixels(batch_u8, img_size=24)
-    g_views, l_views = gpu_multiview_crop(
-        normed,
-        num_global_views=2,
-        num_local_views=3,
-        global_size=24,
-        generator=torch.Generator().manual_seed(19),
-    )
+    g_views, l_views = MultiViewGenerator(
+        num_global_views=2, num_local_views=3, global_size=24
+    )(normed, generator=torch.Generator().manual_seed(19))
     assert len(g_views) == 2 and len(l_views) == 3
     assert all(v.shape == (4, 3, 24, 24) and torch.isfinite(v).all() for v in g_views + l_views)
 
