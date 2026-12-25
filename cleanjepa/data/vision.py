@@ -12,7 +12,6 @@ constructors and loaders so core CleanJepa stays torch-only.
 
 from __future__ import annotations
 
-import dataclasses
 import io
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
@@ -26,6 +25,7 @@ from torch.utils.data import Dataset, IterableDataset
 from cleanjepa.configs.schema import DataConfig
 from cleanjepa.data.frames import HDF5FrameDataset
 from cleanjepa.data.hub import resolve_data
+from cleanjepa.registry import config_mapping
 
 _PIL_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"})
 _TENSOR_EXTENSIONS = frozenset({".pt", ".pth", ".npy"})
@@ -521,15 +521,7 @@ def _as_data_mapping(
     cfg: DataConfig | Mapping[str, object],
     overrides: Mapping[str, object],
 ) -> dict[str, Any]:
-    if isinstance(cfg, Mapping):
-        mapped: dict[str, Any] = dict(cfg)
-    elif dataclasses.is_dataclass(cfg) and not isinstance(cfg, type):
-        mapped = {f.name: getattr(cfg, f.name) for f in dataclasses.fields(cfg)}
-        extra = mapped.pop("extra", None)
-        if isinstance(extra, Mapping):
-            mapped = {**extra, **mapped}
-    else:
-        raise TypeError(f"Expected Mapping or DataConfig, got {type(cfg).__name__}")
+    mapped = config_mapping(cfg, "DataConfig")
     mapped.update(overrides)
     return mapped
 

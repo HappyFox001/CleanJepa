@@ -13,13 +13,13 @@ Built-in objectives:
 
 from __future__ import annotations
 
-import dataclasses
 from collections.abc import Callable, Mapping
 from typing import Any
 
 from torch import nn
 
 from cleanjepa.configs.schema import ObjectiveConfig
+from cleanjepa.registry import build_registered, config_mapping, register_builder
 from cleanjepa.regularizers.dsreg import DSReg
 from cleanjepa.regularizers.ema import EMAEncoder
 from cleanjepa.regularizers.rdmreg import RDMReg
@@ -37,15 +37,12 @@ OBJECTIVES: dict[str, ObjectiveBuilder] = {}
 def _as_objective_mapping(
     cfg: Mapping[str, object] | ObjectiveConfig, online_encoder: nn.Module | None = None
 ) -> dict[str, Any]:
-    if isinstance(cfg, Mapping):
-        mapped: dict[str, Any] = dict(cfg)
-    elif dataclasses.is_dataclass(cfg) and not isinstance(cfg, type):
-        raw: dict[str, Any] = {f.name: getattr(cfg, f.name) for f in dataclasses.fields(cfg)}
-        extra = raw.pop("extra", {}) or {}
-        mapped = {**extra, **raw}
-        mapped["objective"] = mapped.get("name", "ema")
-    else:
-        raise TypeError(f"Expected Mapping or ObjectiveConfig, got {type(cfg).__name__}")
+    mapped = config_mapping(
+        cfg,
+        "ObjectiveConfig",
+        name_key="objective",
+        default_name="ema",
+    )
     if online_encoder is not None:
         mapped["online_encoder"] = online_encoder
     return mapped
@@ -56,11 +53,7 @@ def register_objective(name: str, builder: ObjectiveBuilder) -> None:
 
     Re-registering a name raises `ValueError` so a typo cannot silently overwrite a built-in.
     """
-    if not name:
-        raise ValueError("objective name must not be empty")
-    if name in OBJECTIVES:
-        raise ValueError(f"objective {name!r} is already registered")
-    OBJECTIVES[name] = builder
+    register_builder(OBJECTIVES, "objective", name, builder)
 
 
 def list_objectives() -> list[str]:
@@ -81,13 +74,7 @@ def build_objective(
     """
     mapping = _as_objective_mapping(cfg, online_encoder=online_encoder)
     name = str(mapping.get("objective", mapping.get("name", "sigreg")))
-    builder = OBJECTIVES.get(name)
-    if builder is None:
-        raise ValueError(f"Unknown objective {name!r}; registered objectives are {sorted(OBJECTIVES)}.")
-    try:
-        return builder(mapping)
-    except KeyError as error:
-        raise ValueError(f"objective {name!r} needs config key {error.args[0]!r}") from error
+    return build_registered(OBJECTIVES, "objective", name, mapping)
 
 
 def _build_sigreg(cfg: Mapping[str, object]) -> nn.Module:

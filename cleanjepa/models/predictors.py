@@ -9,9 +9,7 @@ Built-in predictors:
 
 from __future__ import annotations
 
-import dataclasses
 from collections.abc import Callable, Mapping
-from typing import Any
 
 from torch import nn
 
@@ -19,6 +17,7 @@ from cleanjepa.configs.schema import PredictorConfig
 from cleanjepa.models.ac_predictor import ACPredictor
 from cleanjepa.models.masked_predictor import MaskedPredictor
 from cleanjepa.models.predictor import ARPredictor, TokenPredictor
+from cleanjepa.registry import build_registered, config_mapping, register_builder
 
 PredictorBuilder = Callable[[Mapping[str, object]], nn.Module]
 
@@ -26,41 +25,36 @@ PREDICTORS: dict[str, PredictorBuilder] = {}
 
 
 def _as_predictor_mapping(cfg: Mapping[str, object] | PredictorConfig) -> Mapping[str, object]:
-    if isinstance(cfg, Mapping):
-        extra = cfg.get("extra")
-        if isinstance(extra, Mapping):
-            merged: dict[str, Any] = dict(extra)
-            merged.update({k: v for k, v in cfg.items() if k != "extra"})
-            if str(merged.get("predictor", merged.get("name", "masked"))) == "masked":
-                if "grid_size" in extra:
-                    merged["grid_size"] = extra["grid_size"]
-                elif (
-                    merged.get("grid_size") == PredictorConfig.grid_size
-                    and "num_tokens" in merged
-                    and PredictorConfig.grid_size * PredictorConfig.grid_size
-                    != int(merged["num_tokens"])
-                ):
-                    merged["grid_size"] = None
-            return merged
-        return cfg
-    if dataclasses.is_dataclass(cfg) and not isinstance(cfg, type):
-        raw: dict[str, Any] = {f.name: getattr(cfg, f.name) for f in dataclasses.fields(cfg)}
-        extra = raw.pop("extra", {}) or {}
-        mapped: dict[str, Any] = {**extra, **raw}
-        mapped["predictor"] = mapped.get("name", "masked")
-        if mapped["predictor"] == "masked":
-            if "grid_size" in extra:
-                mapped["grid_size"] = extra["grid_size"]
-            elif (
-                isinstance(cfg, PredictorConfig)
-                and cfg.grid_size == PredictorConfig.grid_size
-                and cfg.grid_size * cfg.grid_size != cfg.num_tokens
+    mapping = config_mapping(
+        cfg,
+        "PredictorConfig",
+        flatten_mapping_extra=True,
+        name_key="predictor",
+        default_name="masked",
+    )
+    is_mapping = isinstance(cfg, Mapping)
+    extra = cfg.get("extra") if is_mapping else getattr(cfg, "extra", {}) or {}
+    masked = str(mapping.get("predictor", mapping.get("name", "masked"))) == "masked"
+    if masked and (not is_mapping or isinstance(extra, Mapping)):
+        if isinstance(extra, Mapping) and "grid_size" in extra:
+            mapping["grid_size"] = extra["grid_size"]
+        elif is_mapping:
+            if (
+                mapping.get("grid_size") == PredictorConfig.grid_size
+                and "num_tokens" in mapping
+                and PredictorConfig.grid_size * PredictorConfig.grid_size
+                != int(mapping["num_tokens"])
             ):
-                # PredictorConfig.grid_size defaults to 14 for ACPredictor; avoid rejecting shrunk
-                # MaskedPredictor configs that did not set grid_size explicitly.
-                mapped["grid_size"] = None
-        return mapped
-    raise TypeError(f"Expected Mapping or PredictorConfig, got {type(cfg).__name__}")
+                mapping["grid_size"] = None
+        elif (
+            isinstance(cfg, PredictorConfig)
+            and cfg.grid_size == PredictorConfig.grid_size
+            and cfg.grid_size * cfg.grid_size != cfg.num_tokens
+        ):
+            # PredictorConfig.grid_size defaults to 14 for ACPredictor; avoid rejecting shrunk
+            # MaskedPredictor configs that did not set grid_size explicitly.
+            mapping["grid_size"] = None
+    return mapping
 
 
 def register_predictor(name: str, builder: PredictorBuilder) -> None:
@@ -68,11 +62,7 @@ def register_predictor(name: str, builder: PredictorBuilder) -> None:
 
     Re-registering a name raises `ValueError` so a typo cannot silently overwrite a built-in.
     """
-    if not name:
-        raise ValueError("predictor name must not be empty")
-    if name in PREDICTORS:
-        raise ValueError(f"predictor {name!r} is already registered")
-    PREDICTORS[name] = builder
+    register_builder(PREDICTORS, "predictor", name, builder)
 
 
 def list_predictors() -> list[str]:
@@ -84,13 +74,7 @@ def build_predictor(cfg: Mapping[str, object] | PredictorConfig) -> nn.Module:
     """Build the predictor named by `cfg["predictor"]` / `PredictorConfig.name` (default "masked")."""
     mapping = _as_predictor_mapping(cfg)
     name = str(mapping.get("predictor", mapping.get("name", "masked")))
-    builder = PREDICTORS.get(name)
-    if builder is None:
-        raise ValueError(f"Unknown predictor {name!r}; registered predictors are {sorted(PREDICTORS)}.")
-    try:
-        return builder(mapping)
-    except KeyError as error:
-        raise ValueError(f"predictor {name!r} needs config key {error.args[0]!r}") from error
+    return build_registered(PREDICTORS, "predictor", name, mapping)
 
 
 def _build_masked(cfg: Mapping[str, object]) -> nn.Module:
