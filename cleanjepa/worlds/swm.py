@@ -143,6 +143,7 @@ class HDF5EvalDataset:
 
         self.path = path
         self._file = None
+        self._pid: int | None = None
         with h5py.File(path, "r") as f:
             ep_key = "episode_idx" if "episode_idx" in f else "ep_idx"
             episodes, steps = f[ep_key][:], f["step_idx"][:]
@@ -159,12 +160,18 @@ class HDF5EvalDataset:
         self.lengths = {int(e): int(n) for e, n in zip(ids, counts, strict=True)}
 
     def _open(self):
-        if self._file is None:
+        pid = os.getpid()
+        if self._file is None or self._pid != pid:
             import h5py
             import hdf5plugin  # noqa: F401
 
             self._file = h5py.File(self.path, "r")
+            self._pid = pid
         return self._file
+
+    def __getstate__(self) -> dict[str, object]:
+        # An open h5py handle cannot be pickled; a copy sent to a spawned worker reopens the file.
+        return {**self.__dict__, "_file": None, "_pid": None}
 
     def load_chunk(self, episodes: np.ndarray, starts: np.ndarray, ends: np.ndarray) -> list[dict[str, torch.Tensor]]:
         """Rows start..end-1 of each requested episode.
