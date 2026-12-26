@@ -22,6 +22,7 @@ from torch import nn
 
 from cleanjepa.configs.io import reject_extra
 from cleanjepa.configs.schema import ObjectiveConfig
+from cleanjepa.registry import build_registered, register_builder
 from cleanjepa.regularizers.dino import DINOLoss
 from cleanjepa.regularizers.dsreg import DSReg
 from cleanjepa.regularizers.ema import EMAEncoder
@@ -59,11 +60,7 @@ def register_objective(name: str, builder: ObjectiveBuilder) -> None:
 
     Re-registering a name raises `ValueError` so a typo cannot silently overwrite a built-in.
     """
-    if not name:
-        raise ValueError("objective name must not be empty")
-    if name in OBJECTIVES:
-        raise ValueError(f"objective {name!r} is already registered")
-    OBJECTIVES[name] = builder
+    register_builder(OBJECTIVES, "objective", name, builder)
 
 
 def list_objectives() -> list[str]:
@@ -88,15 +85,9 @@ def build_objective(
     """
     mapping = _as_objective_mapping(cfg, online_encoder=online_encoder)
     name = str(mapping.get("objective", mapping.get("name", "sigreg")))
-    builder = OBJECTIVES.get(name)
-    if builder is None:
-        raise ValueError(f"Unknown objective {name!r}; registered objectives are {sorted(OBJECTIVES)}.")
     if name in _BUILTIN_OBJECTIVES and isinstance(cfg, ObjectiveConfig):
         reject_extra("objective", cfg)
-    try:
-        return builder(mapping)
-    except KeyError as error:
-        raise ValueError(f"objective {name!r} needs config key {error.args[0]!r}") from error
+    return build_registered(OBJECTIVES, "objective", name, mapping)
 
 
 def _eps(cfg: Mapping[str, object]) -> dict[str, float]:

@@ -310,6 +310,26 @@ def test_config_mismatches_empty_mapping_with_ignored_keys():
     }
 
 
+def test_shared_registry_helpers():
+    from cleanjepa.registry import build_registered, register_builder
+
+    registry: dict[str, object] = {}
+    register_builder(registry, "widget", "w", lambda cfg: dict(cfg))
+    assert build_registered(registry, "widget", "w", {"a": 1}) == {"a": 1}
+    with pytest.raises(ValueError, match="widget name must not be empty"):
+        register_builder(registry, "widget", "", lambda cfg: cfg)
+    with pytest.raises(ValueError, match="already registered"):
+        register_builder(registry, "widget", "w", lambda cfg: cfg)
+    with pytest.raises(ValueError, match=r"Unknown widget 'missing'; registered widgets are \['w'\]\."):
+        build_registered(registry, "widget", "missing", {})
+    with pytest.raises(ValueError, match=r": use --widget\."):
+        build_registered(registry, "widget", "missing", {}, hint="use --widget")
+
+    register_builder(registry, "widget", "needs-key", lambda cfg: cfg["missing"])
+    with pytest.raises(ValueError, match="widget 'needs-key' needs config key 'missing'"):
+        build_registered(registry, "widget", "needs-key", {})
+
+
 def test_encoder_registry_typed_and_legacy(monkeypatch: pytest.MonkeyPatch):
     assert {"vit", "video_vit", "dinov2"}.issubset(set(list_encoders()))
 

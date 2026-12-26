@@ -36,6 +36,7 @@ from cleanjepa.configs.schema import EncoderConfig
 from cleanjepa.models.dinov2 import FrozenDINOv2Encoder
 from cleanjepa.models.video_vit import VideoViTEncoder
 from cleanjepa.models.vit import ViTEncoder
+from cleanjepa.registry import build_registered, register_builder
 
 EncoderBuilder = Callable[[Mapping[str, object]], nn.Module]
 
@@ -69,11 +70,7 @@ def register_encoder(name: str, builder: EncoderBuilder) -> None:
         name: Value stored in `args["encoder"]` / `EncoderConfig.name` and read back from checkpoints.
         builder: Callable that maps the resolved config (a mapping) to an `nn.Module`.
     """
-    if not name:
-        raise ValueError("encoder name must not be empty")
-    if name in ENCODERS:
-        raise ValueError(f"encoder {name!r} is already registered")
-    ENCODERS[name] = builder
+    register_builder(ENCODERS, "encoder", name, builder)
 
 
 def list_encoders() -> list[str]:
@@ -106,20 +103,14 @@ def build_encoder(cfg: Mapping[str, object] | EncoderConfig) -> nn.Module:
     """
     mapping = encoder_settings(cfg)
     name = str(mapping.get("encoder", mapping.get("name", "vit")))
-    builder = ENCODERS.get(name)
-    if builder is None:
-        hint = "import the module that calls register_encoder first (recipes: --encoder-module MODULE)"
-        modules = mapping.get("encoder_module") or []
-        if modules:
-            flags = " ".join(f"--encoder-module {module}" for module in modules)
-            hint = f"it was trained with {flags}; pass the same flag or import that module first"
-        raise ValueError(f"Unknown encoder {name!r}; registered encoders are {sorted(ENCODERS)}: {hint}.")
+    hint = "import the module that calls register_encoder first (recipes: --encoder-module MODULE)"
+    modules = mapping.get("encoder_module") or []
+    if modules:
+        flags = " ".join(f"--encoder-module {module}" for module in modules)
+        hint = f"it was trained with {flags}; pass the same flag or import that module first"
     if name in _BUILTIN_ENCODERS and isinstance(cfg, EncoderConfig):
         reject_extra("encoder", cfg)
-    try:
-        return builder(mapping)
-    except KeyError as error:
-        raise ValueError(f"encoder {name!r} needs config key {error.args[0]!r}") from error
+    return build_registered(ENCODERS, "encoder", name, mapping, hint=hint)
 
 
 def _build_vit(cfg: Mapping[str, object]) -> nn.Module:
