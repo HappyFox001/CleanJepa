@@ -8,8 +8,6 @@ encoder:
   img_size: 224
   patch_size: 14
   embed_dim: 384
-  depth: 12
-  heads: 3
   dinov2_model: dinov2_vits14
 
 predictor:
