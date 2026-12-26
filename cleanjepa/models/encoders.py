@@ -24,10 +24,8 @@ caller did not name, which keeps `torch.load`'s weights-only protection meaningf
 
 from __future__ import annotations
 
-import dataclasses
 import importlib
 from collections.abc import Callable, Iterable, Mapping
-from typing import Any
 
 from torch import nn
 
@@ -35,6 +33,7 @@ from cleanjepa.configs.schema import EncoderConfig
 from cleanjepa.models.dinov2 import FrozenDINOv2Encoder
 from cleanjepa.models.video_vit import VideoViTEncoder
 from cleanjepa.models.vit import ViTEncoder
+from cleanjepa.registry import build_registered, config_mapping, register_builder
 
 EncoderBuilder = Callable[[Mapping[str, object]], nn.Module]
 
@@ -42,23 +41,18 @@ ENCODERS: dict[str, EncoderBuilder] = {}
 
 
 def _as_encoder_mapping(cfg: Mapping[str, object] | EncoderConfig) -> Mapping[str, object]:
-    if isinstance(cfg, Mapping):
-        extra = cfg.get("extra")
-        if isinstance(extra, Mapping):
-            merged = dict(extra)
-            merged.update({k: v for k, v in cfg.items() if k != "extra"})
-            return merged
-        return cfg
-    if dataclasses.is_dataclass(cfg) and not isinstance(cfg, type):
-        raw: dict[str, Any] = {f.name: getattr(cfg, f.name) for f in dataclasses.fields(cfg)}
-        extra = raw.pop("extra", {}) or {}
-        mapped: dict[str, Any] = {**extra, **raw}
-        mapped["encoder"] = mapped.get("name", "vit")
-        mapped.setdefault("enc_depth", mapped.get("depth"))
-        mapped.setdefault("enc_heads", mapped.get("heads"))
-        mapped.setdefault("encoder_module", mapped.get("modules", []))
-        return mapped
-    raise TypeError(f"Expected Mapping or EncoderConfig, got {type(cfg).__name__}")
+    mapping = config_mapping(
+        cfg,
+        "EncoderConfig",
+        flatten_mapping_extra=True,
+        name_key="encoder",
+        default_name="vit",
+    )
+    if not isinstance(cfg, Mapping):
+        mapping.setdefault("enc_depth", mapping.get("depth"))
+        mapping.setdefault("enc_heads", mapping.get("heads"))
+        mapping.setdefault("encoder_module", mapping.get("modules", []))
+    return mapping
 
 
 def register_encoder(name: str, builder: EncoderBuilder) -> None:
@@ -70,11 +64,7 @@ def register_encoder(name: str, builder: EncoderBuilder) -> None:
         name: Value stored in `args["encoder"]` / `EncoderConfig.name` and read back from checkpoints.
         builder: Callable that maps the resolved config (a mapping) to an `nn.Module`.
     """
-    if not name:
-        raise ValueError("encoder name must not be empty")
-    if name in ENCODERS:
-        raise ValueError(f"encoder {name!r} is already registered")
-    ENCODERS[name] = builder
+    register_builder(ENCODERS, "encoder", name, builder)
 
 
 def list_encoders() -> list[str]:
@@ -106,18 +96,12 @@ def build_encoder(cfg: Mapping[str, object] | EncoderConfig) -> nn.Module:
     """
     mapping = _as_encoder_mapping(cfg)
     name = str(mapping.get("encoder", mapping.get("name", "vit")))
-    builder = ENCODERS.get(name)
-    if builder is None:
-        hint = "import the module that calls register_encoder first (recipes: --encoder-module MODULE)"
-        modules = mapping.get("encoder_module") or []
-        if modules:
-            flags = " ".join(f"--encoder-module {module}" for module in modules)
-            hint = f"it was trained with {flags}; pass the same flag or import that module first"
-        raise ValueError(f"Unknown encoder {name!r}; registered encoders are {sorted(ENCODERS)}: {hint}.")
-    try:
-        return builder(mapping)
-    except KeyError as error:
-        raise ValueError(f"encoder {name!r} needs config key {error.args[0]!r}") from error
+    hint = "import the module that calls register_encoder first (recipes: --encoder-module MODULE)"
+    modules = mapping.get("encoder_module") or []
+    if modules:
+        flags = " ".join(f"--encoder-module {module}" for module in modules)
+        hint = f"it was trained with {flags}; pass the same flag or import that module first"
+    return build_registered(ENCODERS, "encoder", name, mapping, hint=hint)
 
 
 def _build_vit(cfg: Mapping[str, object]) -> nn.Module:

@@ -197,6 +197,34 @@ def test_config_mismatches_empty_mapping_with_ignored_keys():
     }
 
 
+def test_shared_registry_and_config_mapping_helpers():
+    from cleanjepa.registry import build_registered, config_mapping, register_builder
+
+    raw = {"a": 1, "extra": {"b": 2}}
+    assert config_mapping(raw, "Example", flatten_mapping_extra=True) == {"a": 1, "b": 2}
+    assert config_mapping(raw, "Example") == raw
+    cfg = EncoderConfig(name="vit", extra={"use_cls_token": False})
+    assert config_mapping(cfg, "EncoderConfig", flatten_mapping_extra=True, name_key="encoder", default_name="vit")["encoder"] == "vit"
+    with pytest.raises(TypeError, match="Expected Mapping or Example"):
+        config_mapping(1, "Example")
+
+    registry: dict[str, object] = {}
+    register_builder(registry, "widget", "w", lambda cfg: dict(cfg))
+    assert build_registered(registry, "widget", "w", {"a": 1}) == {"a": 1}
+    with pytest.raises(ValueError, match="widget name must not be empty"):
+        register_builder(registry, "widget", "", lambda cfg: cfg)
+    with pytest.raises(ValueError, match="already registered"):
+        register_builder(registry, "widget", "w", lambda cfg: cfg)
+    with pytest.raises(ValueError, match=r"Unknown widget 'missing'; registered widgets are \['w'\]\."):
+        build_registered(registry, "widget", "missing", {})
+    with pytest.raises(ValueError, match=r": use --widget\."):
+        build_registered(registry, "widget", "missing", {}, hint="use --widget")
+
+    register_builder(registry, "widget", "needs-key", lambda cfg: cfg["missing"])
+    with pytest.raises(ValueError, match="widget 'needs-key' needs config key 'missing'"):
+        build_registered(registry, "widget", "needs-key", {})
+
+
 def test_encoder_registry_typed_and_legacy(monkeypatch: pytest.MonkeyPatch):
     assert {"vit", "video_vit", "dinov2"}.issubset(set(list_encoders()))
 

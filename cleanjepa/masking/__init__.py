@@ -8,13 +8,13 @@ Built-in maskers:
 
 from __future__ import annotations
 
-import dataclasses
 from collections.abc import Callable, Mapping
 from typing import Any
 
 from cleanjepa.configs.schema import MaskingConfig
 from cleanjepa.masking.multiblock import MultiBlock2DMasker, MultiBlock3DMasker
 from cleanjepa.masking.multiview import MultiViewGenerator
+from cleanjepa.registry import build_registered, config_mapping, register_builder
 
 MaskerBuilder = Callable[[Mapping[str, object]], Any]
 
@@ -33,15 +33,12 @@ def _as_masker_mapping(
     cfg: Mapping[str, object] | MaskingConfig,
     overrides: Mapping[str, object],
 ) -> dict[str, Any]:
-    if isinstance(cfg, Mapping):
-        mapped: dict[str, Any] = dict(cfg)
-    elif dataclasses.is_dataclass(cfg) and not isinstance(cfg, type):
-        raw: dict[str, Any] = {f.name: getattr(cfg, f.name) for f in dataclasses.fields(cfg)}
-        extra = raw.pop("extra", {}) or {}
-        mapped = {**extra, **raw}
-        mapped["masking"] = mapped.get("name", "multiblock_2d")
-    else:
-        raise TypeError(f"Expected Mapping or MaskingConfig, got {type(cfg).__name__}")
+    mapped = config_mapping(
+        cfg,
+        "MaskingConfig",
+        name_key="masking",
+        default_name="multiblock_2d",
+    )
     mapped.update(overrides)
     return mapped
 
@@ -56,11 +53,7 @@ def register_masker(name: str, builder: MaskerBuilder) -> None:
         name: Value stored in `MaskingConfig.name` / `cfg["masking"]`.
         builder: Callable mapping the resolved config mapping to a masker instance.
     """
-    if not name:
-        raise ValueError("masker name must not be empty")
-    if name in MASKERS:
-        raise ValueError(f"masker {name!r} is already registered")
-    MASKERS[name] = builder
+    register_builder(MASKERS, "masker", name, builder)
 
 
 def list_maskers() -> list[str]:
@@ -87,13 +80,7 @@ def build_masker(
     """
     mapping = _as_masker_mapping(cfg, overrides)
     name = str(mapping.get("masking", mapping.get("name", "multiblock_2d")))
-    builder = MASKERS.get(name)
-    if builder is None:
-        raise ValueError(f"Unknown masker {name!r}; registered maskers are {sorted(MASKERS)}.")
-    try:
-        return builder(mapping)
-    except KeyError as error:
-        raise ValueError(f"masker {name!r} needs config key {error.args[0]!r}") from error
+    return build_registered(MASKERS, "masker", name, mapping)
 
 
 def _build_multiblock_2d(cfg: Mapping[str, object]) -> MultiBlock2DMasker:
