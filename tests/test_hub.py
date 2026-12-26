@@ -315,6 +315,72 @@ def test_round_trip_composite_jepa_bundle(tmp_path: Path):
     _assert_state_dicts_equal(bundle_mod, loaded)
 
 
+def test_round_trip_masked_predictor_context_reads_target_false(tmp_path: Path):
+    torch.manual_seed(41)
+    pred = MaskedPredictor(
+        num_tokens=16,
+        enc_dim=32,
+        pred_dim=24,
+        depth=2,
+        heads=3,
+        independent_targets=True,
+        context_reads_target=False,
+    ).eval()
+    ctx_tokens = torch.randn(2, 6, 32)
+    ctx_idx = torch.tensor([[0, 1, 2, 3, 4, 5], [10, 11, 12, 13, 14, 15]])
+    tgt_idx = [
+        torch.tensor([[6, 7, 8], [0, 1, 2]]),
+        torch.tensor([[9, 10, 11], [3, 4, 5]]),
+    ]
+
+    # Standalone inferred config and explicit PredictorConfig without extra.
+    for tag, cfg in (
+        ("inferred", None),
+        (
+            "explicit",
+            PredictorConfig(
+                name="masked", num_tokens=16, embed_dim=32, pred_dim=24, depth=2, heads=3
+            ),
+        ),
+    ):
+        out_dir = save_pretrained(pred, tmp_path / f"pred_{tag}", cfg)
+        loaded, bundle = from_pretrained(out_dir, return_config=True)
+        assert isinstance(loaded, MaskedPredictor)
+        assert loaded.independent_targets is True
+        assert loaded.context_reads_target is False
+        assert bundle["config"]["context_reads_target"] is False
+        _assert_state_dicts_equal(pred, loaded)
+        with torch.no_grad():
+            orig_out = pred(ctx_tokens, ctx_idx, tgt_idx)
+            loaded_out = loaded(ctx_tokens, ctx_idx, tgt_idx)
+            for a, b in zip(orig_out, loaded_out, strict=True):
+                assert torch.allclose(a, b, atol=1e-6, rtol=0.0)
+            # Failure control: defaulting context_reads_target=True produces different predictions.
+            ctrl = MaskedPredictor(
+                num_tokens=16,
+                enc_dim=32,
+                pred_dim=24,
+                depth=2,
+                heads=3,
+                independent_targets=True,
+                context_reads_target=True,
+            ).eval()
+            ctrl.load_state_dict(pred.state_dict())
+            ctrl_out = ctrl(ctx_tokens, ctx_idx, tgt_idx)
+            assert any(
+                (a - b).abs().max().item() > 1e-3 for a, b in zip(orig_out, ctrl_out, strict=True)
+            )
+
+    # Composite kind="jepa" bundle also preserves predictor.context_reads_target=False.
+    enc = ViTEncoder(img_size=32, patch_size=8, embed_dim=32, depth=1, heads=4).eval()
+    jepa = nn.ModuleDict({"encoder": enc, "predictor": pred}).eval()
+    jepa_dir = save_pretrained(jepa, tmp_path / "jepa_shared_prefix")
+    loaded_jepa, jepa_bundle = from_pretrained(jepa_dir, return_config=True)
+    assert isinstance(loaded_jepa, nn.ModuleDict)
+    assert loaded_jepa["predictor"].context_reads_target is False
+    assert jepa_bundle["config"]["predictor"]["context_reads_target"] is False
+
+
 def test_legacy_v1_world_model_fallback_pt_and_safetensors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

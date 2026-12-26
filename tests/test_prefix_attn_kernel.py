@@ -543,3 +543,34 @@ def test_prefix_attn_triton_cuda_visibility_non_leakage(causal_branches: bool) -
             _earlier_tokens, base, tuple(pert_future), grad_input_index=0, atol=1e-5, rtol=1e-5
         )
         assert vis_causal.passed, f"Future token leaked under causal_branches=True: {vis_causal}"
+
+
+@_CUDA_TRITON
+def test_prefix_attn_triton_cuda_large_bkh_grid_exceeds_65535() -> None:
+    """B * K * H > 65535 (CUDA gridDim.y limit) must launch cleanly in forward and backward."""
+    device = torch.device("cuda")
+    # 4 * 1025 * 16 = 65600 > 65535 (matches batched CEM planning with many candidate branches).
+    inputs = _make_inputs(
+        batch=4,
+        branches=1025,
+        heads=16,
+        prefix_len=2,
+        branch_len=1,
+        head_dim=16,
+        device=device,
+        dtype=torch.float32,
+        seed=2026,
+    )
+    grad_w = torch.randn_like(inputs[0])
+    ref_in = [t.detach().clone().requires_grad_(True) for t in inputs]
+    tri_in = [t.detach().clone().requires_grad_(True) for t in inputs]
+
+    out_ref = _branch_prefix_attention_pytorch(*ref_in, causal_branches=True)
+    out_tri = fused_branch_prefix_attention(*tri_in, causal_branches=True, use_triton=True)
+    torch.testing.assert_close(out_tri, out_ref, atol=1e-4, rtol=1e-4)
+
+    (out_ref * grad_w).sum().backward()
+    (out_tri * grad_w).sum().backward()
+    for ref_t, tri_t in zip(ref_in, tri_in, strict=True):
+        assert ref_t.grad is not None and tri_t.grad is not None
+        torch.testing.assert_close(tri_t.grad, ref_t.grad, atol=1e-4, rtol=1e-4)

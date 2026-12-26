@@ -124,12 +124,19 @@ class DINOLoss(nn.Module):
                 student_out.float() / self.student_temp, dim=-1
             )  # (B, V_s, D)
 
-            ce_matrix = -torch.einsum("bgd,bsd->bgs", teacher_probs, student_log_probs)
-            off_diag = (
-                torch.arange(V_g, device=ce_matrix.device).unsqueeze(1)
-                != torch.arange(V_s, device=ce_matrix.device).unsqueeze(0)
-            )  # (V_g, V_s) with V_g * (V_s - 1) True entries
-            loss = ce_matrix[:, off_diag].mean()
+            # Compute off-diagonal cross-entropy elementwise per global view instead of via
+            # `einsum`/`bmm` so forward and backward stay in exact FP32 even when TF32 is enabled.
+            per_global = []
+            for g in range(V_g):
+                s_other = (
+                    student_log_probs[:, 1:]
+                    if g == 0
+                    else student_log_probs[:, :-1]
+                    if g == V_s - 1
+                    else torch.cat([student_log_probs[:, :g], student_log_probs[:, g + 1 :]], dim=1)
+                )
+                per_global.append(-(teacher_probs[:, g : g + 1] * s_other).sum(dim=-1).mean())
+            loss = torch.stack(per_global).mean()
 
             if self.training and update_center:
                 with torch.no_grad():

@@ -84,8 +84,8 @@ if HAS_TRITON:  # pragma: no cover - exercised by CUDA tests
         SAVE_LSE: tl.constexpr,
     ) -> None:
         """Fused online-softmax attention streaming shared prefix KV then branch KV."""
-        pid_m = tl.program_id(axis=0)
-        pid_bkh = tl.program_id(axis=1).to(tl.int64)
+        pid_bkh = tl.program_id(axis=0).to(tl.int64)
+        pid_m = tl.program_id(axis=1)
         h = pid_bkh % num_heads
         bk = pid_bkh // num_heads
         k = bk % num_branches
@@ -176,8 +176,8 @@ if HAS_TRITON:  # pragma: no cover - exercised by CUDA tests
         BLOCK_M: tl.constexpr,
     ) -> None:
         """Compute FP32 `delta = sum_d(out * do)` directly in SRAM."""
-        pid_m = tl.program_id(axis=0)
-        pid_bkh = tl.program_id(axis=1).to(tl.int64)
+        pid_bkh = tl.program_id(axis=0).to(tl.int64)
+        pid_m = tl.program_id(axis=1)
         h = pid_bkh % num_heads
         bk = pid_bkh // num_heads
         k = bk % num_branches
@@ -214,8 +214,8 @@ if HAS_TRITON:  # pragma: no cover - exercised by CUDA tests
         CAUSAL_BRANCHES: tl.constexpr,
     ) -> None:
         """Compute `dq_b` per `(m_block, b, k, h)` by streaming shared prefix KV then branch KV."""
-        pid_m = tl.program_id(axis=0)
-        pid_bkh = tl.program_id(axis=1).to(tl.int64)
+        pid_bkh = tl.program_id(axis=0).to(tl.int64)
+        pid_m = tl.program_id(axis=1)
         h = pid_bkh % num_heads
         bk = pid_bkh // num_heads
         k = bk % num_branches
@@ -303,8 +303,8 @@ if HAS_TRITON:  # pragma: no cover - exercised by CUDA tests
         CAUSAL_BRANCHES: tl.constexpr,
     ) -> None:
         """Compute own-branch `(dk_b, dv_b)` per `(n_block, b, k, h)` with zero cross-branch I/O."""
-        pid_n = tl.program_id(axis=0)
-        pid_bkh = tl.program_id(axis=1).to(tl.int64)
+        pid_bkh = tl.program_id(axis=0).to(tl.int64)
+        pid_n = tl.program_id(axis=1)
         h = pid_bkh % num_heads
         bk = pid_bkh // num_heads
         k = bk % num_branches
@@ -377,8 +377,8 @@ if HAS_TRITON:  # pragma: no cover - exercised by CUDA tests
         BLOCK_N: tl.constexpr,
     ) -> None:
         """Accumulate shared-prefix `(dk_p, dv_p)` across all `K` branches in SRAM (race-free)."""
-        pid_n = tl.program_id(axis=0)
-        pid_bh = tl.program_id(axis=1).to(tl.int64)
+        pid_bh = tl.program_id(axis=0).to(tl.int64)
+        pid_n = tl.program_id(axis=1)
         h = pid_bh % num_heads
         b = pid_bh // num_heads
 
@@ -463,7 +463,9 @@ if HAS_TRITON:  # pragma: no cover - exercised by CUDA tests
         qk_scale = (1.0 / math.sqrt(Dh)) * _LOG2E
         block_m, block_n = _fwd_tile_config(q_b.dtype, Dh, M)
 
-        grid = (triton.cdiv(M, block_m), B * K * H)
+        # Place B * K * H on gridDim.x (limit 2^31 - 1) rather than gridDim.y (limit 65535),
+        # since planners with many candidate branches easily exceed 65535 batch*branch*head lanes.
+        grid = (B * K * H, triton.cdiv(M, block_m))
         with torch.cuda.device(q_b.device):
             _branch_prefix_attn_fwd_kernel[grid](
                 q_b, k_p, v_p, k_b, v_b, out, lse_arg,
@@ -509,7 +511,7 @@ if HAS_TRITON:  # pragma: no cover - exercised by CUDA tests
 
         with torch.cuda.device(q_b.device):
             delta = torch.empty((B, K, H, M), device=q_b.device, dtype=torch.float32)
-            _branch_prefix_attn_bwd_delta_kernel[(triton.cdiv(M, delta_bm), B * K * H)](
+            _branch_prefix_attn_bwd_delta_kernel[(B * K * H, triton.cdiv(M, delta_bm))](
                 out, grad_o, delta, K, H, M,
                 *out.stride()[:4], *grad_o.stride()[:4],
                 HEAD_DIM=Dh, BLOCK_M=delta_bm, num_warps=4,
@@ -517,7 +519,7 @@ if HAS_TRITON:  # pragma: no cover - exercised by CUDA tests
 
             if need_qb:
                 dq_b = torch.empty((B, K, H, M, Dh), device=q_b.device, dtype=q_b.dtype)
-                _branch_prefix_attn_bwd_dq_kernel[(triton.cdiv(M, block_m), B * K * H)](
+                _branch_prefix_attn_bwd_dq_kernel[(B * K * H, triton.cdiv(M, block_m))](
                     q_b, k_p, v_p, k_b, v_b, grad_o, lse, delta, dq_b,
                     sm_scale, qk_scale, K, H, C, M,
                     *q_b.stride()[:4], *k_p.stride()[:3], *v_p.stride()[:3],
@@ -530,7 +532,7 @@ if HAS_TRITON:  # pragma: no cover - exercised by CUDA tests
             if need_kp or need_vp:
                 dk_p_buf = torch.empty((B, H, C, Dh), device=q_b.device, dtype=k_p.dtype)
                 dv_p_buf = torch.empty((B, H, C, Dh), device=q_b.device, dtype=v_p.dtype)
-                _branch_prefix_attn_bwd_dkp_dvp_kernel[(triton.cdiv(C, block_n), B * H)](
+                _branch_prefix_attn_bwd_dkp_dvp_kernel[(B * H, triton.cdiv(C, block_n))](
                     q_b, k_p, v_p, grad_o, lse, delta, dk_p_buf, dv_p_buf,
                     sm_scale, qk_scale, K, H, C, M,
                     *q_b.stride()[:4], *k_p.stride()[:3], *v_p.stride()[:3],
@@ -544,7 +546,7 @@ if HAS_TRITON:  # pragma: no cover - exercised by CUDA tests
             if need_kb or need_vb:
                 dk_b_buf = torch.empty((B, K, H, M, Dh), device=q_b.device, dtype=k_b.dtype)
                 dv_b_buf = torch.empty((B, K, H, M, Dh), device=q_b.device, dtype=v_b.dtype)
-                _branch_prefix_attn_bwd_dkb_dvb_kernel[(triton.cdiv(M, dkb_block_n), B * K * H)](
+                _branch_prefix_attn_bwd_dkb_dvb_kernel[(B * K * H, triton.cdiv(M, dkb_block_n))](
                     q_b, k_b, v_b, grad_o, lse, delta, dk_b_buf, dv_b_buf,
                     sm_scale, qk_scale, K, H, M,
                     *q_b.stride()[:4], *k_b.stride()[:4], *v_b.stride()[:4],
