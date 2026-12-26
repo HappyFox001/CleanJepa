@@ -12,12 +12,9 @@ encoder:
     use_cls_token: true
 
 predictor:
-  name: masked
   embed_dim: 384
   pred_dim: 192
-  depth: 4
   heads: 6
-  num_tokens: 196
   mlp_dim: 2048
 
 masking:
