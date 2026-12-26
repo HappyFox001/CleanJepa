@@ -88,7 +88,7 @@ class MPPISolver:
                     self.model, init_emb, past, candidates, goal_emb, self.max_batch, amp=self.amp,
                     rollout_fn=self._rollout_for(device),
                 )  # (B, S)
-                if self.control_cost:
+                if self.control_cost and self.noise_std > 0.0:
                     # Penalizes samples whose noise pushes along the current mean, as in IT-MPPI.
                     control = (mean.unsqueeze(1) * noise).sum(dim=(2, 3)) / self.noise_std**2
                     costs = costs + self.control_cost * control
