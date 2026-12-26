@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import builtins
 import importlib
 from pathlib import Path
 
@@ -196,26 +195,6 @@ def test_config_mismatches_empty_mapping_with_ignored_keys():
     assert config_mismatches({"encoder": {"extra": {}}}, {"encoder": {"extra": None}}) == {
         "encoder.extra": ({}, None)
     }
-
-
-def test_yaml_missing_gives_clear_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    yaml_path = tmp_path / "sample.yaml"
-    yaml_path.write_text("epochs: 5\n", encoding="utf-8")
-
-    real_import = builtins.__import__
-
-    def fake_import(name, *args, **kwargs):
-        if name == "yaml":
-            raise ImportError("No module named 'yaml'")
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", fake_import)
-    with pytest.raises(ImportError, match="PyYAML"):
-        load_config(TrainConfig, yaml_path)
-
-    # JSON remains usable with only the Python standard library.
-    json_path = save_config(TrainConfig(epochs=7), tmp_path / "sample.json")
-    assert load_config(TrainConfig, json_path).epochs == 7
 
 
 def test_shared_registry_and_config_mapping_helpers():

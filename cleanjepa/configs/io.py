@@ -1,8 +1,4 @@
-"""Serialization, YAML/JSON loading, CLI overrides, and diffing for typed configs.
-
-Core serialization uses only the Python standard library; YAML files import `pyyaml` lazily so
-`import cleanjepa` keeps its minimal `torch`-only dependency.
-"""
+"""Serialization, YAML/JSON loading, CLI overrides, and diffing for typed configs."""
 
 from __future__ import annotations
 
@@ -15,18 +11,9 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, TypeVar, Union, get_args, get_origin, get_type_hints
 
+import yaml
+
 T = TypeVar("T")
-
-
-def _import_yaml() -> Any:
-    try:
-        import yaml
-    except ImportError as exc:
-        raise ImportError(
-            "Loading or saving YAML configs requires PyYAML (`pip install pyyaml`), "
-            "or use a .json config file."
-        ) from exc
-    return yaml
 
 
 def _is_dataclass_type(tp: Any) -> bool:
@@ -270,7 +257,6 @@ def load_config_mapping(path: str | Path) -> dict[str, Any]:
     if suffix == ".json":
         raw = json.loads(text)
     elif suffix in (".yaml", ".yml"):
-        yaml = _import_yaml()
         raw = yaml.safe_load(text)
     else:
         raise ValueError(f"Unsupported config extension {suffix!r}; use .yaml, .yml, or .json")
@@ -296,7 +282,6 @@ def save_config(cfg: Any, path: str | Path) -> Path:
     if suffix == ".json":
         file_path.write_text(json.dumps(payload, indent=2, sort_keys=False) + "\n", encoding="utf-8")
     elif suffix in (".yaml", ".yml"):
-        yaml = _import_yaml()
         file_path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
     else:
         raise ValueError(f"Unsupported config extension {suffix!r}; use .yaml, .yml, or .json")
