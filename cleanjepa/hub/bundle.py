@@ -201,6 +201,8 @@ def _record_nondefault_model_attrs(model: nn.Module, cfg: dict[str, Any]) -> Non
         indep = getattr(model, "independent_targets", None)
         if indep and "independent_targets" not in flat:
             cfg["independent_targets"] = bool(indep)
+        if not getattr(model, "context_reads_target", True) and "context_reads_target" not in flat:
+            cfg["context_reads_target"] = False
     elif isinstance(model, ACPredictor):
         rope_layout = getattr(model, "rope_layout", "interleaved")
         if rope_layout != "interleaved" and "rope_layout" not in flat:

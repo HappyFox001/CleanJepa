@@ -995,6 +995,82 @@ def test_dino_loss_known_answer_gradients_and_center_update() -> None:
             built(student_out.detach(), teacher_out.detach(), stat_axes=bad_axes)
 
 
+@pytest.mark.parametrize(
+    ("num_global", "num_student"),
+    [(1, 2), (1, 4), (2, 2), (2, 5), (3, 3), (3, 5)],
+)
+def test_dino_loss_matches_explicit_cross_view_pairs(num_global: int, num_student: int) -> None:
+    import torch.nn.functional as F
+
+    from cleanjepa.regularizers import DINOLoss
+
+    gen = torch.Generator().manual_seed(17 + num_global * 10 + num_student)
+    student = torch.randn(3, num_student, 12, generator=gen, requires_grad=True)
+    teacher = torch.randn(3, num_global, 12, generator=gen)
+    center = torch.randn(1, 12, generator=gen) * 0.25
+
+    dino = DINOLoss(out_dim=12, teacher_temp=0.04, student_temp=0.1, center_momentum=0.9)
+    with torch.no_grad():
+        dino.center.copy_(center)
+
+    loss, _ = dino(student, teacher, update_center=False)
+    grad_got = torch.autograd.grad(loss, student)[0]
+
+    student_ref = student.detach().clone().requires_grad_(True)
+    t_probs = F.softmax((teacher - center) / 0.04, dim=-1)
+    s_logp = F.log_softmax(student_ref / 0.1, dim=-1)
+    pair_losses = [
+        -(t_probs[:, g] * s_logp[:, s]).sum(dim=-1).mean()
+        for g in range(num_global)
+        for s in range(num_student)
+        if g != s
+    ]
+    ref_loss = torch.stack(pair_losses).mean()
+    grad_ref = torch.autograd.grad(ref_loss, student_ref)[0]
+
+    torch.testing.assert_close(loss, ref_loss, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(grad_got, grad_ref, atol=1e-6, rtol=1e-5)
+    if num_global == 1:
+        assert torch.equal(grad_got[:, 0], torch.zeros_like(grad_got[:, 0]))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_dino_loss_cuda_exact_fp32_under_tf32() -> None:
+    import torch.nn.functional as F
+
+    from cleanjepa.regularizers import DINOLoss
+
+    device = torch.device("cuda")
+    torch.manual_seed(23)
+    student = torch.randn(8, 6, 64, device=device, dtype=torch.float32, requires_grad=True)
+    teacher = torch.randn(8, 2, 64, device=device, dtype=torch.float32)
+    dino = DINOLoss(out_dim=64, teacher_temp=0.04, student_temp=0.1).to(device)
+
+    prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        loss, _ = dino(student, teacher, update_center=False)
+        grad_got = torch.autograd.grad(loss, student)[0]
+
+        student_ref = student.detach().clone().requires_grad_(True)
+        t_probs = F.softmax((teacher - dino.center) / 0.04, dim=-1)
+        s_logp = F.log_softmax(student_ref / 0.1, dim=-1)
+        ref_loss = torch.stack(
+            [
+                -(t_probs[:, g] * s_logp[:, s]).sum(dim=-1).mean()
+                for g in range(2)
+                for s in range(6)
+                if g != s
+            ]
+        ).mean()
+        grad_ref = torch.autograd.grad(ref_loss, student_ref)[0]
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+
+    torch.testing.assert_close(loss, ref_loss, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(grad_got, grad_ref, atol=1e-6, rtol=1e-5)
+
+
 def test_mlp_projector_bn_free_cosine_head() -> None:
     import torch.nn.functional as F
 

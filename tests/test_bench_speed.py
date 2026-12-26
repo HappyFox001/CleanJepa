@@ -53,11 +53,21 @@ def test_benchmark_cuda_kernel_matches_report(method: str, capsys: pytest.Captur
         "--img-size", "32", "--patch-size", "8", "--embed-dim", "32", "--enc-heads", "4",
         "--enc-depth", "1", "--batch-size", "4", "--num-proj", "32", "--warmup", "0", "--steps", "1",
     ]
-    for flags, expected in [([], "torch"), (["--use-triton"], "triton")]:
-        with patch.object(kernel, "run", wraps=kernel.run) as launch:
-            bench.main(args + flags)
-        assert launch.called == bool(flags)
-        assert json.loads(capsys.readouterr().out)["regularizer_kernel"] == expected
+    prev_precision = torch.get_float32_matmul_precision()
+    prev_matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
+    prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32
+    prev_cudnn_benchmark = torch.backends.cudnn.benchmark
+    try:
+        for flags, expected in [([], "torch"), (["--use-triton"], "triton")]:
+            with patch.object(kernel, "run", wraps=kernel.run) as launch:
+                bench.main(args + flags)
+            assert launch.called == bool(flags)
+            assert json.loads(capsys.readouterr().out)["regularizer_kernel"] == expected
+    finally:
+        torch.set_float32_matmul_precision(prev_precision)
+        torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
+        torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
+        torch.backends.cudnn.benchmark = prev_cudnn_benchmark
 
 
 @pytest.mark.parametrize(("prefix_len", "depth"), [(6, 2), (0, 2), (6, 1), (0, 1)])
