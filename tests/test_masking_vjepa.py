@@ -90,7 +90,7 @@ def test_grouped_3d_variation_and_legacy_control() -> None:
 def test_vjepa_presets_and_two_group_masker() -> None:
     single = load_config(TrainConfig, REPO_ROOT / "configs" / "vjepa_vit_l.yaml")
     assert single.predictor.num_mask_tokens == 1 and single.masking.num_targets == 8
-    assert "groups" not in single.masking.extra
+    assert single.masking.groups is None
     assert isinstance(build_masker(single.masking, grid_size=(2, 6, 6))(2), tuple)
 
     cfg = load_config(TrainConfig, REPO_ROOT / "configs" / "vjepa_vit_l_groups.yaml")
@@ -99,7 +99,7 @@ def test_vjepa_presets_and_two_group_masker() -> None:
     assert cfg.predictor.heads == 16 and cfg.predictor.num_mask_tokens == 2
     assert cfg.save_dir == "runs/vjepa_vit_l_groups"
     keys = {"num_blocks", "spatial_scale", "temporal_scale", "aspect_ratio"}
-    groups = cfg.masking.extra["groups"]
+    groups = cfg.masking.groups
     assert [(g["num_blocks"], g["spatial_scale"], set(g)) for g in groups] == [
         (8, [0.15, 0.15], keys), (2, [0.7, 0.7], keys),
     ]

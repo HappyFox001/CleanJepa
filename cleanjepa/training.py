@@ -130,7 +130,7 @@ def validate_pretrain_resume(
     recorded, refuses to resume if the fingerprint differs (allowing relocated `data.path` values
     with identical contents while preserving legacy checkpoints without a recorded fingerprint).
     """
-    from cleanjepa.configs import config_mismatches
+    from cleanjepa.configs import MaskingConfig, config_mismatches, to_dict
 
     if ckpt.get("format") != expected_format:
         raise SystemExit(
@@ -142,6 +142,13 @@ def validate_pretrain_resume(
     sys_cfg = dict(saved.get("system", {}))
     sys_cfg.setdefault("fp8_recipe", "tensorwise")
     saved["system"] = sys_cfg
+    # Checkpoints saved before the masking settings had typed fields keep them in `masking.extra`,
+    # and a setting missing there too was trained with today's default.
+    masking = dict(saved.get("masking", {}))
+    extra = dict(masking.get("extra", {}))
+    typed = to_dict(MaskingConfig())
+    moved = {k: extra.pop(k) for k in list(extra) if k in typed and k not in masking}
+    saved["masking"] = {**typed, **masking, **moved, "extra": extra}
     mismatches = config_mismatches(saved, cfg, ignore=keys)
     if mismatches:
         details = ", ".join(f"{k}: {old!r} -> {new!r}" for k, (old, new) in mismatches.items())

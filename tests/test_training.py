@@ -573,6 +573,38 @@ def test_validate_pretrain_resume_dataset_fingerprint_and_legacy():
     )
 
 
+def test_validate_pretrain_resume_reads_masking_extra_of_older_checkpoints() -> None:
+    from cleanjepa.configs import MaskingConfig, TrainConfig, to_dict
+    from cleanjepa.training import PRETRAIN_RESUME_FREE_KEYS, validate_pretrain_resume
+
+    # The masking section as saved before `local_size`, `color_jitter`, etc. had typed fields.
+    old_masking = {
+        "name": "multiview", "num_targets": 4, "target_scale": [0.15, 0.2],
+        "context_scale": [0.85, 1.0], "aspect_ratio": [0.75, 1.5], "min_keep": 10,
+        "num_global_views": 2, "num_local_views": 6,
+        "extra": {"local_size": 96, "color_jitter": 0.4},
+    }  # fmt: skip
+    config = {**to_dict(TrainConfig()), "masking": old_masking}
+    ckpt = {"format": "f", "config": config, "epoch": 1, "global_step": 10}
+
+    def resume(**masking: object) -> tuple[int, int, int | None]:
+        cfg = TrainConfig(masking=MaskingConfig(name="multiview", **masking))
+        return validate_pretrain_resume(ckpt, cfg, "f", PRETRAIN_RESUME_FREE_KEYS)
+
+    assert resume(local_size=96, color_jitter=0.4) == (2, 10, None)
+    with pytest.raises(SystemExit, match=r"masking\.local_size: 96 -> 64"):
+        resume(local_size=64, color_jitter=0.4)
+    with pytest.raises(SystemExit, match=r"masking\.hflip_prob: 0\.5 -> 0\.0"):
+        resume(local_size=96, color_jitter=0.4, hflip_prob=0.0)
+    assert old_masking["extra"] == {"local_size": 96, "color_jitter": 0.4}
+
+    # A registered masker's own settings stay in `extra` and are still compared.
+    old_masking["extra"] = {"own": 1}
+    assert resume(extra={"own": 1}) == (2, 10, None)
+    with pytest.raises(SystemExit, match=r"masking\.extra\.own: 1 -> 2"):
+        resume(extra={"own": 2})
+
+
 def test_wrap_distributed_ddp_static_graph(monkeypatch: pytest.MonkeyPatch) -> None:
     from cleanjepa.training import wrap_distributed
 

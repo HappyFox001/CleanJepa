@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import builtins
 import importlib
+import re
 from pathlib import Path
 
 import pytest
@@ -167,6 +168,30 @@ def test_parse_config_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
         parse_config_cli(TrainConfig, ["--help"])
     assert exc_info.value.code == 0
     assert "--optim.lr" in capsys.readouterr().out
+
+
+def test_masking_settings_from_cli(capsys: pytest.CaptureFixture[str]):
+    groups = '[{"num_blocks": 2, "spatial_scale": [0.15, 0.2]}]'
+    cfg = parse_config_cli(
+        TrainConfig,
+        ["--masking.groups", groups, "--masking.local_size=96", "--masking.random_crop",
+         "--masking.global_scale", "[0.3, 0.9]", "--masking.local_scale", "0.1,0.2"],
+    )  # fmt: skip
+    assert cfg.masking.groups == [{"num_blocks": 2, "spatial_scale": [0.15, 0.2]}]
+    assert cfg.masking.local_size == 96 and cfg.masking.random_crop is True
+    assert (cfg.masking.global_scale, cfg.masking.local_scale) == ((0.3, 0.9), (0.1, 0.2))
+    assert from_dict(TrainConfig, to_dict(cfg)) == cfg
+
+    with pytest.raises(ValueError, match="masking.global_scal"):
+        parse_config_cli(TrainConfig, ["--masking.global_scal", "0.3,0.9"])
+    with pytest.raises(ValueError, match="masking.groups"):
+        parse_config_cli(TrainConfig, ["--masking.groups", "invalid"])
+
+    with pytest.raises(SystemExit):
+        parse_config_cli(TrainConfig, ["--help"])
+    help_text = capsys.readouterr().out
+    for line in ("local_scale .*0.05, 0.4", "color_jitter .*0.0", "groups .*None"):
+        assert re.search(rf"--masking\.{line}", help_text)
 
 
 def test_config_mismatches():

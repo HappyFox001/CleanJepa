@@ -100,7 +100,7 @@ def test_multiblock_2d_fixed_batch_shapes_compile_friendly() -> None:
             for b in range(8):
                 assert set(ctx[b].tolist()).isdisjoint(set(tgt_cat[b].tolist()))
 
-    # Also verified through build_masker via both overrides and MaskingConfig.extra
+    # Also verified through build_masker via both overrides and MaskingConfig fields
     m_over = build_masker(
         MaskingConfig(name="multiblock_2d"),
         grid_size=14,
@@ -108,13 +108,11 @@ def test_multiblock_2d_fixed_batch_shapes_compile_friendly() -> None:
         fixed_target_len=30,
     )
     assert m_over.fixed_context_len == 64 and m_over.fixed_target_len == 30
-    m_extra = build_masker(
-        MaskingConfig(
-            name="multiblock_2d",
-            extra={"grid_size": 14, "fixed_context_len": 48, "fixed_target_len": 24},
-        )
+    m_typed = build_masker(
+        MaskingConfig(name="multiblock_2d", fixed_context_len=48, fixed_target_len=24),
+        grid_size=14,
     )
-    ctx_e, tgt_e = m_extra(4, generator=torch.Generator().manual_seed(3))
+    ctx_e, tgt_e = m_typed(4, generator=torch.Generator().manual_seed(3))
     assert ctx_e.shape == (4, 48) and tgt_e.shape == (4, 4 * 24)
 
 
@@ -312,6 +310,51 @@ def test_masker_registry_and_config_compatibility(monkeypatch: pytest.MonkeyPatc
         register_masker("", lambda cfg: cfg)
     with pytest.raises(ValueError, match="Unknown masker"):
         build_masker({"masking": "nonexistent_masker"})
+
+
+def test_typed_masking_settings_reach_built_in_maskers() -> None:
+    m2d = build_masker(MaskingConfig(context_aspect_ratio=(0.5, 2.0)))
+    assert m2d.context_aspect_ratio == (0.5, 2.0)
+
+    m3d = build_masker(MaskingConfig(name="multiblock_3d", temporal_scale=(0.5, 0.75)))
+    assert m3d.temporal_scale == (0.5, 0.75) and m3d.groups is None
+    groups = [{"num_blocks": 3, "spatial_scale": [0.2, 0.3]}]
+    grouped = build_masker(MaskingConfig(name="multiblock_3d", groups=groups))
+    assert [(g.num_blocks, g.spatial_scale) for g in grouped.groups] == [(3, (0.2, 0.3))]
+
+    multiview = MaskingConfig(
+        name="multiview", local_size=16, global_scale=(0.3, 0.9), local_scale=(0.1, 0.2),
+        hflip_prob=0.25, color_jitter=0.4,
+    )  # fmt: skip
+    mv = build_masker(multiview, global_size=32)
+    assert (mv.global_size, mv.local_size) == ((32, 32), (16, 16))
+    assert (mv.global_scale, mv.local_scale) == ((0.3, 0.9), (0.1, 0.2))
+    assert (mv.hflip_prob, mv.color_jitter) == (0.25, 0.4)
+
+    # An untouched config trains like the masker's own defaults.
+    for name, cls, keys in (
+        ("multiblock_2d", MultiBlock2DMasker, ("context_aspect_ratio",)),
+        ("multiblock_3d", MultiBlock3DMasker, ("temporal_scale", "groups")),
+        ("multiview", MultiViewGenerator,
+         ("local_size", "global_scale", "local_scale", "hflip_prob", "color_jitter")),
+    ):  # fmt: skip
+        built, default = build_masker(MaskingConfig(name=name)), cls()
+        assert {k: getattr(built, k) for k in keys} == {k: getattr(default, k) for k in keys}
+
+
+def test_masking_extra_is_only_for_registered_maskers(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("multiblock_2d", "multiblock_3d", "multiview"):
+        cfg = MaskingConfig(name=name, extra={"global_scal": [0.3, 1.0]})
+        with pytest.raises(ValueError, match=r"masking\.extra\.global_scal\b.*global_scale"):
+            build_masker(cfg)
+
+    # A registered masker gets its own keys, also where a typed field has the same name.
+    monkeypatch.setitem(MASKERS, "custom_test_masker", dict)
+    built = build_masker(
+        MaskingConfig(name="custom_test_masker", min_keep=3, extra={"local_size": 48, "own": 1}),
+        grid_size=8,
+    )
+    assert (built["local_size"], built["own"], built["min_keep"], built["grid_size"]) == (48, 1, 3, 8)
 
 
 def test_color_jitter_batch_uint8_clamps_without_wraparound():

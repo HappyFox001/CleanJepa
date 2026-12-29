@@ -165,7 +165,7 @@ def main(argv=None):
         or not cfg.encoder.extra["use_cls_token"]
     ):
         raise ValueError("Use the DINO ViT preset with CLS pooling")
-    local_size = cfg.masking.extra.get("local_size", cfg.encoder.img_size)
+    local_size = cfg.masking.local_size or cfg.encoder.img_size
     if cfg.masking.num_local_views and local_size % cfg.encoder.patch_size:
         raise ValueError("Local crop size must be divisible by the ViT patch size")
     if cfg.resume or cfg.epochs < 2 or int(os.environ.get("WORLD_SIZE", 1)) != 1:

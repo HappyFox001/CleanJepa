@@ -24,11 +24,10 @@ masking:
   name: multiview
   num_global_views: 2
   num_local_views: 6
-  extra:
-    global_scale: [0.4, 1.0]
-    local_scale: [0.05, 0.4]
-    hflip_prob: 0.5
-    color_jitter: 0.4
+  global_scale: [0.4, 1.0]
+  local_scale: [0.05, 0.4]
+  hflip_prob: 0.5
+  color_jitter: 0.4
 
 objective:
   name: sigreg

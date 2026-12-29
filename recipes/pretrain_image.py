@@ -234,8 +234,10 @@ def resolve_config(cfg: TrainConfig) -> TrainConfig:
                 cfg.masking.target_scale,
                 cfg.masking.min_keep,
             )
-            cfg.masking.extra.setdefault("fixed_context_len", default_mc)
-            cfg.masking.extra.setdefault("fixed_target_len", default_mb)
+            if cfg.masking.fixed_context_len is None:
+                cfg.masking.fixed_context_len = default_mc
+            if cfg.masking.fixed_target_len is None:
+                cfg.masking.fixed_target_len = default_mb
         cfg.predictor.embed_dim = cfg.encoder.embed_dim
         cfg.predictor.extra.setdefault("independent_targets", False)
     else:

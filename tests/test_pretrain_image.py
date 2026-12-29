@@ -228,7 +228,7 @@ def test_presets_load_and_resolve_and_validate() -> None:
     assert dino_cfg.objective.extra["teacher_temp"] == pytest.approx(0.04)
     assert dino_cfg.objective.extra["student_temp"] == pytest.approx(0.1)
     assert dino_cfg.objective.extra["center_momentum"] == pytest.approx(0.9)
-    assert dino_cfg.masking.extra["local_size"] == 96
+    assert dino_cfg.masking.local_size == 96
 
     # Invalid combinations are rejected loudly.
     bad_ema = TrainConfig()
@@ -272,24 +272,24 @@ def test_compile_mode_auto_sets_safe_fixed_mask_lengths() -> None:
     eager_cfg = load_config(TrainConfig, REPO_ROOT / "configs" / "ijepa_vit_b.yaml")
     eager_cfg.system.compile = False
     mod.resolve_config(eager_cfg)
-    assert "fixed_context_len" not in eager_cfg.masking.extra
-    assert "fixed_target_len" not in eager_cfg.masking.extra
+    assert eager_cfg.masking.fixed_context_len is None
+    assert eager_cfg.masking.fixed_target_len is None
 
     comp_cfg = load_config(TrainConfig, REPO_ROOT / "configs" / "ijepa_vit_b.yaml")
     comp_cfg.system.compile = True
     mod.resolve_config(comp_cfg)
-    mc = comp_cfg.masking.extra["fixed_context_len"]
-    mb = comp_cfg.masking.extra["fixed_target_len"]
+    mc = comp_cfg.masking.fixed_context_len
+    mb = comp_cfg.masking.fixed_target_len
     assert mc == 69 and mb == 29 and mc + 4 * mb <= 196
 
     # Explicit user overrides are preserved under compile=True.
     custom_cfg = load_config(TrainConfig, REPO_ROOT / "configs" / "ijepa_vit_b.yaml")
     custom_cfg.system.compile = True
-    custom_cfg.masking.extra["fixed_context_len"] = 64
-    custom_cfg.masking.extra["fixed_target_len"] = 30
+    custom_cfg.masking.fixed_context_len = 64
+    custom_cfg.masking.fixed_target_len = 30
     mod.resolve_config(custom_cfg)
-    assert custom_cfg.masking.extra["fixed_context_len"] == 64
-    assert custom_cfg.masking.extra["fixed_target_len"] == 30
+    assert custom_cfg.masking.fixed_context_len == 64
+    assert custom_cfg.masking.fixed_target_len == 30
 
 
 def test_pretrain_image_ijepa_fixed_mask_lengths_end_to_end(tmp_path: Path) -> None:
@@ -298,16 +298,16 @@ def test_pretrain_image_ijepa_fixed_mask_lengths_end_to_end(tmp_path: Path) -> N
     args = _tiny_ijepa_args(save_dir, epochs=1)
     args.extend(
         [
-            "--set",
-            "masking.extra.fixed_context_len=6",
-            "--set",
-            "masking.extra.fixed_target_len=2",
+            "--masking.fixed_context_len",
+            "6",
+            "--masking.fixed_target_len",
+            "2",
         ]
     )
     mod.main(args)
     ckpt = torch.load(save_dir / "epoch_01.pt", map_location="cpu")
-    assert ckpt["config"]["masking"]["extra"]["fixed_context_len"] == 6
-    assert ckpt["config"]["masking"]["extra"]["fixed_target_len"] == 2
+    assert ckpt["config"]["masking"]["fixed_context_len"] == 6
+    assert ckpt["config"]["masking"]["fixed_target_len"] == 2
     rows = _read_jsonl(save_dir / "metrics.jsonl")
     train_rows = [r for r in rows if "loss" in r]
     assert train_rows and all(math.isfinite(float(r["loss"])) for r in train_rows)
@@ -868,8 +868,8 @@ def _tiny_dino_args(save_dir: Path, **extra_overrides: object) -> list[str]:
         "2",
         "--masking.num_local_views",
         "2",
-        "--set",
-        "masking.extra.local_size=16",
+        "--masking.local_size",
+        "16",
         "--optim.warmup_epochs",
         "1",
         "--system.amp",
@@ -1243,7 +1243,7 @@ def test_pretrain_image_dino_end_to_end_and_exact_resume(tmp_path: Path) -> None
     assert full_ckpt["config"]["objective"]["extra"]["cosine_out"] is True
     assert not any("running_mean" in k for k in full_ckpt["projector"])
     assert "net.2.bias" not in full_ckpt["projector"]
-    assert full_ckpt["config"]["masking"]["extra"]["local_size"] == 16
+    assert full_ckpt["config"]["masking"]["local_size"] == 16
     assert full_ckpt["global_step"] == resumed_ckpt["global_step"]
     assert {
         "encoder",
@@ -1433,14 +1433,14 @@ def test_pretrain_image_multires_dino_and_lejepa_end_to_end(tmp_path: Path, meth
         args = _tiny_dino_args(save_dir, epochs=1)
     else:
         args = _tiny_multiview_args("lejepa_vit_s.yaml", save_dir, epochs=1) + [
-            "--set",
-            "masking.extra.local_size=16",
+            "--masking.local_size",
+            "16",
         ]
 
     mod.main(args)
     ckpt = torch.load(save_dir / "epoch_01.pt", map_location="cpu")
     assert ckpt["config"]["encoder"]["img_size"] == 32
-    assert ckpt["config"]["masking"]["extra"]["local_size"] == 16
+    assert ckpt["config"]["masking"]["local_size"] == 16
     assert ("target" in ckpt) == (method == "dino")
 
     rows = _read_jsonl(save_dir / "metrics.jsonl")

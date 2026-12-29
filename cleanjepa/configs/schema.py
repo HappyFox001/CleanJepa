@@ -55,7 +55,11 @@ class PredictorConfig:
 
 @dataclass
 class MaskingConfig:
-    """Configuration for masking or multi-view generation in representation JEPA."""
+    """Configuration for masking or multi-view generation in representation JEPA.
+
+    Built-in maskers read the typed fields. `extra` holds the settings of a masker added with
+    `register_masker`, and `build_masker` rejects it for a built-in one.
+    """
 
     name: str = "multiblock_2d"
     num_targets: int = 4
@@ -65,6 +69,20 @@ class MaskingConfig:
     min_keep: int = 10
     num_global_views: int = 2
     num_local_views: int = 6
+    # Multi-block: constant mask lengths (None = variable, or chosen by the recipe under compile).
+    fixed_context_len: int | None = None
+    fixed_target_len: int | None = None
+    context_aspect_ratio: tuple[float, float] = (1.0, 1.0)  # multiblock_2d
+    # multiblock_3d: `groups` lists one mapping per mask group and replaces the block settings.
+    temporal_scale: tuple[float, float] = (1.0, 1.0)
+    groups: list[dict[str, Any]] | None = None
+    random_crop: bool = False  # Crop and flip training clips before masking (video recipe).
+    # multiview
+    local_size: int | None = None  # None = the global view size.
+    global_scale: tuple[float, float] = (0.4, 1.0)
+    local_scale: tuple[float, float] = (0.05, 0.4)
+    hflip_prob: float = 0.5
+    color_jitter: float = 0.0
     extra: dict[str, Any] = field(default_factory=dict)
 
 

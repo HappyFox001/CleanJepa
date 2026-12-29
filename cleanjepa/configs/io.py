@@ -71,6 +71,14 @@ def _parse_scalar(value: str) -> Any:
         return value
 
 
+def _parse_items(value: str) -> list[Any]:
+    """Parse a sequence given as a JSON list (`[0.1, 0.2]`) or as comma-separated items."""
+    parsed = _parse_scalar(value)
+    if isinstance(parsed, list):
+        return parsed
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
 def _coerce_value(value: Any, tp: Any, path: str) -> Any:
     inner_tp, is_optional = _unwrap_optional(tp)
     if value is None or (isinstance(value, str) and value.strip().lower() in ("null", "none") and is_optional):
@@ -93,7 +101,7 @@ def _coerce_value(value: Any, tp: Any, path: str) -> Any:
 
     if origin is tuple:
         if isinstance(value, str):
-            raw_items: Sequence[Any] = [item.strip() for item in value.split(",") if item.strip()]
+            raw_items: Sequence[Any] = _parse_items(value)
         elif isinstance(value, (list, tuple)):
             raw_items = value
         else:
@@ -110,7 +118,7 @@ def _coerce_value(value: Any, tp: Any, path: str) -> Any:
     if origin is list:
         elem_tp = args[0] if args else Any
         if isinstance(value, str):
-            raw_items = [item.strip() for item in value.split(",") if item.strip()] if value.strip() else []
+            raw_items = _parse_items(value)
         elif isinstance(value, (list, tuple)):
             raw_items = value
         else:

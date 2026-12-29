@@ -24,7 +24,7 @@ flat, explicit PyTorch training loop:
 
 Differences from the official code (`facebookresearch/jepa` / `facebookresearch/vjepa2`):
   - `configs/vjepa_vit_l.yaml` and `configs/vjepa_vit_s_wsd.yaml` sample one `MultiBlock3DMasker`
-    mask group per step; setting `masking.extra.groups` enables multi-group masking (one full
+    mask group per step; setting `masking.groups` enables multi-group masking (one full
     teacher pass, per-group context/predictor with `mask_group=g`, equal-weighted per-group L1).
   - Supports 3D sin-cos position embeddings (`pos_embed_type=sincos`, optional `uniform_power`)
     and `norm_eps=1e-6`.
@@ -203,24 +203,19 @@ def resolve_config(cfg: TrainConfig) -> TrainConfig:
 
     cfg.predictor.embed_dim = cfg.encoder.embed_dim
 
-    groups = cfg.masking.extra.get("groups")
+    groups = cfg.masking.groups
     if groups is not None:
-        if not isinstance(groups, (list, tuple)) or not groups:
+        if not groups:
+            raise ValueError("masking.groups must list at least one mask group, got [].")
+        if cfg.masking.fixed_context_len is not None or cfg.masking.fixed_target_len is not None:
             raise ValueError(
-                f"masking.extra.groups must be a non-empty list of mappings, got {groups!r}."
-            )
-        if (
-            cfg.masking.extra.get("fixed_context_len") is not None
-            or cfg.masking.extra.get("fixed_target_len") is not None
-        ):
-            raise ValueError(
-                "masking.extra.fixed_context_len and fixed_target_len cannot be used with "
-                "masking.extra.groups."
+                "masking.fixed_context_len and masking.fixed_target_len cannot be used with "
+                "masking.groups."
             )
         if cfg.predictor.name == "masked" and cfg.predictor.num_mask_tokens < len(groups):
             raise ValueError(
                 f"predictor.num_mask_tokens ({cfg.predictor.num_mask_tokens}) must be >= "
-                f"len(masking.extra.groups) ({len(groups)})."
+                f"len(masking.groups) ({len(groups)})."
             )
     elif cfg.system.compile:
         default_mc, default_mt = default_fixed_mask_lens_3d(
@@ -229,8 +224,10 @@ def resolve_config(cfg: TrainConfig) -> TrainConfig:
             cfg.masking.target_scale,
             cfg.masking.min_keep,
         )
-        cfg.masking.extra.setdefault("fixed_context_len", default_mc)
-        cfg.masking.extra.setdefault("fixed_target_len", default_mt)
+        if cfg.masking.fixed_context_len is None:
+            cfg.masking.fixed_context_len = default_mc
+        if cfg.masking.fixed_target_len is None:
+            cfg.masking.fixed_target_len = default_mt
 
     if cfg.objective.name != "ema":
         use_projector = bool(cfg.objective.extra.get("use_projector", True))
@@ -712,7 +709,6 @@ def main(argv: Sequence[str] | None = None) -> None:
             "world_size": world_size,
             "dataset_fingerprint": data_fp,
         }
-        random_crop = bool(cfg.masking.extra.get("random_crop", False))
 
         for epoch in range(start_epoch, cfg.epochs + 1):
             epoch_seed = seed_epoch(cfg.system.seed, epoch, shuffle_rng)
@@ -756,7 +752,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                         masker=masker,
                         mask_gen=mask_gen,
                         img_size=cfg.encoder.img_size,
-                        random_crop=random_crop,
+                        random_crop=cfg.masking.random_crop,
                         device=device,
                         amp_dtype=amp_dtype,
                         use_amp=use_amp,

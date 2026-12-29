@@ -28,17 +28,16 @@ predictor:
 
 masking:
   name: multiblock_3d
-  extra:
-    random_crop: true
-    groups:
-      - num_blocks: 8
-        spatial_scale: [0.15, 0.15]
-        temporal_scale: [1.0, 1.0]
-        aspect_ratio: [0.75, 1.5]
-      - num_blocks: 2
-        spatial_scale: [0.7, 0.7]
-        temporal_scale: [1.0, 1.0]
-        aspect_ratio: [0.75, 1.5]
+  random_crop: true
+  groups:
+    - num_blocks: 8
+      spatial_scale: [0.15, 0.15]
+      temporal_scale: [1.0, 1.0]
+      aspect_ratio: [0.75, 1.5]
+    - num_blocks: 2
+      spatial_scale: [0.7, 0.7]
+      temporal_scale: [1.0, 1.0]
+      aspect_ratio: [0.75, 1.5]
 
 objective:
   name: ema

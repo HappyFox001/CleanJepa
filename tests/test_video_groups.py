@@ -15,7 +15,7 @@ from test_pretrain_video import _tiny_video_args
 from torch import nn
 
 from cleanjepa import EMAEncoder, MaskedPredictor, MLPProjector, SIGReg, VideoViTEncoder
-from cleanjepa.configs import TrainConfig, load_config
+from cleanjepa.configs import TrainConfig, load_config, set_values
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TINY_GROUPS: list[dict[str, Any]] = [
@@ -58,23 +58,22 @@ def _count(m: nn.Module, buf: list[int], idx: int) -> Any:
 def test_resolve_config_groups_and_compile_policy() -> None:
     mod, preset = _load_recipe("pretrain_video"), REPO_ROOT / "configs" / "vjepa_vit_l.yaml"
     cfg = load_config(TrainConfig, preset)
-    cfg.masking.extra["groups"] = copy.deepcopy(TINY_GROUPS)
+    cfg.masking.groups = copy.deepcopy(TINY_GROUPS)
     with pytest.raises(ValueError, match="num_mask_tokens"):
         mod.resolve_config(cfg)
     cfg.predictor.num_mask_tokens, cfg.system.compile = 2, True
     mod.resolve_config(cfg)
-    assert not {"fixed_context_len", "fixed_target_len"} & set(cfg.masking.extra)
+    assert cfg.masking.fixed_context_len is None and cfg.masking.fixed_target_len is None
     for patch, err in (
-        ({"groups": copy.deepcopy(TINY_GROUPS), "fixed_context_len": 8}, "fixed_context_len"),
-        ({"groups": copy.deepcopy(TINY_GROUPS), "fixed_target_len": 8}, "fixed_context_len"),
-        ({"groups": []}, "masking.extra.groups"),
-        ({"groups": "invalid"}, "masking.extra.groups"),
+        ({"masking.groups": TINY_GROUPS, "masking.fixed_context_len": 8}, "fixed_context_len"),
+        ({"masking.groups": TINY_GROUPS, "masking.fixed_target_len": 8}, "fixed_context_len"),
+        ({"masking.groups": []}, "masking.groups"),
+        ({"masking.groups": "invalid"}, "masking.groups"),
     ):
         bad = load_config(TrainConfig, preset)
         bad.predictor.num_mask_tokens = 2
-        bad.masking.extra.update(patch)
         with pytest.raises(ValueError, match=err):
-            mod.resolve_config(bad)
+            mod.resolve_config(set_values(bad, patch))
 
 
 def test_two_group_reference_gradients_calls_weighting_and_mask_tokens() -> None:
@@ -155,7 +154,7 @@ def test_two_group_reference_gradients_calls_weighting_and_mask_tokens() -> None
 
 def test_two_group_main_resume(tmp_path: Path) -> None:
     mod, g_json = _load_recipe("pretrain_video"), json.dumps(TINY_GROUPS)
-    base = ("--predictor.num_mask_tokens", "2", "--set", f"masking.extra.groups={g_json}")
+    base = ("--predictor.num_mask_tokens", "2", "--masking.groups", g_json)
     full_dir, res_dir = tmp_path / "full", tmp_path / "resumed"
     ckpt1 = str(full_dir / "epoch_01.pt")
     mod.main(_tiny_video_args("vjepa_vit_l.yaml", full_dir, *base))
@@ -164,13 +163,13 @@ def test_two_group_main_resume(tmp_path: Path) -> None:
     res2 = torch.load(res_dir / "epoch_02.pt", map_location="cpu")
     mt = ckpt2["predictor"]["mask_token"]
     assert ckpt2["config"]["predictor"]["num_mask_tokens"] == 2
-    assert ckpt2["config"]["masking"]["extra"]["groups"] == TINY_GROUPS
+    assert ckpt2["config"]["masking"]["groups"] == TINY_GROUPS
     assert mt.shape == (2, 1, 16) and mt[0].abs().max() > 0 and mt[1].abs().max() > 0
     assert not torch.allclose(mt[0], mt[1], atol=1e-6)
     assert ckpt2["global_step"] == res2["global_step"]
     for part in ("encoder", "predictor", "target"):
         for k in ckpt2[part]:
             assert torch.allclose(ckpt2[part][k], res2[part][k], atol=1e-6, rtol=0.0)
-    bad = (*base, "--resume", ckpt1, "--set", f"masking.extra.groups={json.dumps(TINY_GROUPS[:1])}")
+    bad = (*base, "--resume", ckpt1, "--masking.groups", json.dumps(TINY_GROUPS[:1]))
     with pytest.raises(SystemExit, match="mismatch"):
         mod.main(_tiny_video_args("vjepa_vit_l.yaml", tmp_path / "bad", *bad))

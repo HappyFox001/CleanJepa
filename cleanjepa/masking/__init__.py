@@ -37,9 +37,9 @@ def _as_masker_mapping(
         mapped: dict[str, Any] = dict(cfg)
     elif dataclasses.is_dataclass(cfg) and not isinstance(cfg, type):
         raw: dict[str, Any] = {f.name: getattr(cfg, f.name) for f in dataclasses.fields(cfg)}
-        extra = raw.pop("extra", {}) or {}
-        mapped = {**extra, **raw}
-        mapped["masking"] = mapped.get("name", "multiblock_2d")
+        extra = raw.pop("extra")
+        # A registered masker may name its own setting like a typed field, so `extra` wins.
+        mapped = {**raw, **extra, "masking": cfg.name}
     else:
         raise TypeError(f"Expected Mapping or MaskingConfig, got {type(cfg).__name__}")
     mapped.update(overrides)
@@ -83,13 +83,21 @@ def build_masker(
         The constructed masker or multi-view generator instance.
 
     Raises:
-        ValueError: Unknown masker name or missing required config key.
+        ValueError: Unknown masker name, missing required config key, or `MaskingConfig.extra`
+            keys given to a built-in masker.
     """
     mapping = _as_masker_mapping(cfg, overrides)
     name = str(mapping.get("masking", mapping.get("name", "multiblock_2d")))
     builder = MASKERS.get(name)
     if builder is None:
         raise ValueError(f"Unknown masker {name!r}; registered maskers are {sorted(MASKERS)}.")
+    if name in _BUILTIN_MASKERS and isinstance(cfg, MaskingConfig) and cfg.extra:
+        given = ", ".join(f"masking.extra.{key}" for key in sorted(cfg.extra))
+        valid = ", ".join(sorted(f.name for f in dataclasses.fields(cfg) if f.name != "extra"))
+        raise ValueError(
+            f"Built-in masker {name!r} takes no extra settings, got {given}. Set them directly on "
+            f"masking (valid keys: {valid}); pass grid_size and global_size to build_masker."
+        )
     try:
         return builder(mapping)
     except KeyError as error:
@@ -181,6 +189,7 @@ def _build_multiview(cfg: Mapping[str, object]) -> MultiViewGenerator:
 register_masker("multiblock_2d", _build_multiblock_2d)
 register_masker("multiblock_3d", _build_multiblock_3d)
 register_masker("multiview", _build_multiview)
+_BUILTIN_MASKERS = frozenset(MASKERS)
 
 __all__ = [
     "MASKERS",

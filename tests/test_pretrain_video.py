@@ -64,8 +64,7 @@ def _tiny_video_args(
         "4",
         "--masking.min_keep",
         "2",
-        "--set",
-        "masking.extra.random_crop=false",
+        "--no-masking.random_crop",
         "--optim.warmup_epochs",
         "1",
         "--system.amp",
@@ -183,12 +182,12 @@ def test_video_presets_and_compile_fixed_mask_lengths() -> None:
         assert cfg.predictor.num_tokens == 1568
         assert cfg.predictor.extra["pos_embed_type"] == "sincos"
         assert cfg.predictor.extra["grid_size"] == [8, 14, 14]
-        assert "fixed_context_len" not in cfg.masking.extra
+        assert cfg.masking.fixed_context_len is None
 
         cfg.system.compile = True
         mod.resolve_config(cfg)
-        mc = cfg.masking.extra["fixed_context_len"]
-        mt = cfg.masking.extra["fixed_target_len"]
+        mc = cfg.masking.fixed_context_len
+        mt = cfg.masking.fixed_target_len
         assert mc >= 10 and mt >= 10 and mc + mt <= 1568
 
     # Check LeJEPA Muon+WSD image preset.
@@ -208,8 +207,7 @@ def test_pretrain_video_vjepa_ema_muon_wsd_end_to_end(tmp_path: Path) -> None:
         _tiny_video_args(
             "vjepa_vit_s_wsd.yaml",
             save_dir,
-            "--set",
-            "masking.extra.random_crop=true",
+            "--masking.random_crop",
             keep_last=1,
         )
     )
