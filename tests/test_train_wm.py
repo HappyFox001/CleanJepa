@@ -1128,6 +1128,17 @@ def test_config_errors_are_parser_errors(monkeypatch, tmp_path):
             train_wm.parse_args()
 
 
+@pytest.mark.parametrize("flag,value", [("--confi", "wm_lewm.yaml"), ("--pres", "toy")])
+def test_abbreviated_config_and_preset_flags_are_rejected(monkeypatch, flag, value):
+    # _split_config_args matches --config/--preset by exact spelling before argparse runs,
+    # so an abbreviated flag used to land in args without ever reaching the typed config:
+    # training ran on defaults while the recorded args claimed a config/preset was given.
+    train_wm = _load_recipe("train_wm")
+    monkeypatch.setattr(sys, "argv", ["train_wm.py", "--data", "x.h5", flag, value])
+    with pytest.raises(SystemExit):
+        train_wm.parse_args()
+
+
 @pytest.mark.parametrize(
     "name, reg", [("wm_lewm.yaml", "sigreg"), ("wm_lpwm.yaml", "rdmreg"), ("wm_vicreg.yaml", "vicreg")]
 )
