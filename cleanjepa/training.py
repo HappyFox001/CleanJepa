@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import Any
@@ -503,6 +503,28 @@ def seed_epoch(seed: int, epoch: int, *generators: torch.Generator) -> int:
     for generator in generators:
         generator.manual_seed(epoch_seed)
     return epoch_seed
+
+
+def stream_batches(loader: Iterable[Any], steps: int) -> Iterator[Any]:
+    """Yield exactly `steps` batches of a streaming loader, starting it again when it runs out.
+
+    The ranks of a distributed run hold different shards and run out at different steps. A rank that
+    stopped early would leave the others waiting in their next collective call.
+
+    Args:
+        loader: Loader over an `IterableDataset`, which has no length.
+        steps: Number of batches of one epoch.
+    """
+    done = 0
+    while done < steps:
+        start = done
+        for batch in loader:
+            yield batch
+            done += 1
+            if done == steps:
+                return
+        if done == start:
+            raise ValueError("The stream ended before its first full batch; reduce the batch size.")
 
 
 def warmup_cosine(total_steps: int, warmup_steps: int) -> Callable[[int], float]:

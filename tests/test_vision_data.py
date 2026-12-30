@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import io
+import itertools
+import random
 import subprocess
 import sys
 import types
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 import torch
 from torch.utils.data import DataLoader, Dataset, IterableDataset
@@ -24,6 +27,7 @@ from cleanjepa.data import (
     build_image_dataset,
 )
 from cleanjepa.data import vision as vision_mod
+from cleanjepa.data.multimodal import build_multimodal_dataset
 from cleanjepa.masking.multiview import (
     MultiViewGenerator,
     color_jitter_batch,
@@ -224,7 +228,7 @@ def test_webdataset_loader_pipeline_and_lazy_import(monkeypatch: pytest.MonkeyPa
         def __init__(self, urls: Any, resampled: bool = False) -> None:
             calls.append(("init", (urls, resampled)))
 
-        def shuffle(self, buf: int) -> FakeWDS:
+        def shuffle(self, buf: int, rng: Any = None) -> FakeWDS:
             calls.append(("shuffle", buf))
             return self
 
@@ -254,6 +258,104 @@ def test_webdataset_loader_pipeline_and_lazy_import(monkeypatch: pytest.MonkeyPa
         ("decode", "pil"),
         ("to_tuple", ("jpg;png;jpeg;webp", "cls")),
     ]
+
+
+class _FakeStream:
+    """The `datasets.IterableDataset` calls that streaming uses, over lists of rows per shard."""
+
+    def __init__(self, shards: list[list[dict[str, Any]]]) -> None:
+        self.shards = shards
+
+    def shuffle(self, seed: int, buffer_size: int, max_buffer_input_shards: int) -> _FakeStream:
+        assert buffer_size >= 1 and max_buffer_input_shards == 1
+        return _FakeStream(random.Random(seed).sample(self.shards, len(self.shards)))
+
+    def __iter__(self) -> Any:
+        return itertools.chain.from_iterable(self.shards)
+
+
+@pytest.fixture(params=["fake", "datasets"])
+def hf_stream(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """A streaming split of 8 shards with 4 rows each, labeled 0..31 in the stored order."""
+    shards = [[{"image": np.zeros((3, 2, 2), np.uint8), "text": "a", "label": 4 * s + i}
+               for i in range(4)] for s in range(8)]  # fmt: skip
+    if request.param == "datasets":
+        datasets = pytest.importorskip("datasets")
+        return datasets.IterableDataset.from_generator(
+            lambda shards: itertools.chain.from_iterable(shards), gen_kwargs={"shards": shards}
+        )
+    fake = types.ModuleType("datasets.distributed")
+    fake.split_dataset_by_node = lambda ds, rank, world: _FakeStream(ds.shards[rank::world])  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "datasets.distributed", fake)
+    return _FakeStream(shards)
+
+
+@pytest.mark.parametrize("build", [build_image_dataset, build_multimodal_dataset])
+def test_hf_streaming_epochs_reshuffle_and_ranks_split_the_shards(
+    build: Any, hf_stream: Any
+) -> None:
+    ds = build({"source": "hf", "streaming": True, "dataset": hf_stream}, img_size=2)
+
+    def labels(*epoch_rank_world: int) -> list[int]:
+        if epoch_rank_world:
+            ds.set_epoch(*epoch_rank_world)
+        return [int(row[-1]) for row in ds]
+
+    assert labels() == list(range(32))  # Evaluation reads the stored order.
+    epoch_1, epoch_2 = labels(1), labels(2)
+    assert sorted(epoch_1) == sorted(epoch_2) == list(range(32))
+    assert set(epoch_1[:8]) != set(epoch_2[:8])  # Short epochs read different samples.
+    assert labels(1) == epoch_1  # A resumed run reads the same order.
+
+    rank_0, rank_1 = labels(1, 0, 2), labels(1, 1, 2)
+    assert len(rank_0) == len(rank_1) == 16
+    assert sorted(rank_0 + rank_1) == list(range(32))
+
+
+def test_webdataset_epochs_reshuffle_and_ranks_split_the_shards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeWDS:
+        def __init__(self, urls: Any, resampled: bool = False, nodesplitter: Any = None) -> None:
+            self.urls, self.nodesplitter = urls, nodesplitter
+
+        def shuffle(self, buf: int, rng: Any = None) -> FakeWDS:
+            self.rng = rng
+            return self
+
+        def decode(self, mode: str) -> FakeWDS:
+            return self
+
+        def to_tuple(self, *keys: str) -> FakeWDS:
+            return self
+
+    fake_wds = types.ModuleType("webdataset")
+    fake_wds.WebDataset = FakeWDS  # type: ignore[attr-defined]
+    fake_wds.shardlists = types.SimpleNamespace(  # type: ignore[attr-defined]
+        expand_urls=lambda urls: [urls.replace("{0..7}", str(i)) for i in range(8)]
+    )
+    monkeypatch.setitem(sys.modules, "webdataset", fake_wds)
+    shards = [f"s-{i}.tar" for i in range(8)]
+
+    def order(urls: Any, *epoch_rank_world: int, **kwargs: Any) -> list[str]:
+        ds = WebDatasetImageDataset(urls, **kwargs)
+        ds.set_epoch(*epoch_rank_world)
+        # The default node splitter raises on more than one rank.
+        assert list(ds._pipeline.nodesplitter(["s"])) == ["s"]
+        return ds._pipeline.urls
+
+    epoch_1 = order("s-{0..7}.tar", 1)
+    assert sorted(epoch_1) == shards and epoch_1 != order("s-{0..7}.tar", 2)
+    assert order(shards, 1) == epoch_1 and shards == sorted(shards)
+    assert order(shards, 1, 0, 2) == epoch_1[0::2] and order(shards, 1, 1, 2) == epoch_1[1::2]
+    assert order(shards, 1, 1, 2, resampled=True) == epoch_1
+
+    ds = WebDatasetImageDataset(shards, shuffle_buffer=4)
+    draws = []
+    for _ in range(2):
+        ds.set_epoch(1)
+        draws.append(ds._pipeline.rng.random())
+    assert draws[0] == draws[1]  # The sample shuffle is repeatable for a resumed run.
 
 
 def test_synthetic_dataset_and_build_image_dataset_factory(

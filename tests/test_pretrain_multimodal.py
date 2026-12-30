@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 import torch
-from helpers import _load_recipe, _record_checkpointing
+from helpers import ShortStream, _load_recipe, _record_checkpointing
 
 from cleanjepa import (
     MultimodalJEPA,
@@ -374,6 +374,32 @@ def test_pretrain_multimodal_exact_resume(tmp_path: Path, mode: str) -> None:
         assert r_f["step"] == r_r["step"]
         assert float(r_f["loss"]) == pytest.approx(float(r_r["loss"]), abs=1e-6)
         assert float(r_f["pred_loss"]) == pytest.approx(float(r_r["pred_loss"]), abs=1e-6)
+
+
+def test_pretrain_multimodal_streaming_fills_epochs_and_resumes_exactly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_recipe("pretrain_multimodal")
+    build = mod.build_multimodal_dataset
+    streams: list[ShortStream] = []
+
+    def build_stream(*args: object, **kwargs: object) -> ShortStream:
+        streams.append(ShortStream(build(*args, **kwargs), length=20))
+        return streams[-1]
+
+    monkeypatch.setattr(mod, "build_multimodal_dataset", build_stream)
+    full_dir, resumed_dir = tmp_path / "full", tmp_path / "resumed"
+    steps = ("--steps_per_epoch", "5")  # One pass has 2 batches of 8.
+    mod.main(_tiny_vljepa_args(full_dir, *steps))
+    mod.main(_tiny_vljepa_args(resumed_dir, *steps, resume=str(full_dir / "epoch_01.pt")))
+
+    assert [stream.epochs for stream in streams] == [[1, 2], [2]]
+    full, resumed = (
+        torch.load(d / "epoch_02.pt", map_location="cpu") for d in (full_dir, resumed_dir)
+    )
+    assert full["global_step"] == resumed["global_step"] == 10
+    for key, value in full["model"].items():
+        assert torch.allclose(value, resumed["model"][key], atol=1e-6, rtol=0.0), key
 
 
 def test_pretrain_multimodal_resume_rejects_mismatch(tmp_path: Path) -> None:

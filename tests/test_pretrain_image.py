@@ -8,7 +8,12 @@ from pathlib import Path
 
 import pytest
 import torch
-from helpers import _check_training_diagnostics, _load_recipe, _record_checkpointing
+from helpers import (
+    ShortStream,
+    _check_training_diagnostics,
+    _load_recipe,
+    _record_checkpointing,
+)
 
 from cleanjepa import from_pretrained
 from cleanjepa.configs import OptimConfig, TrainConfig, load_config
@@ -487,6 +492,38 @@ def test_pretrain_image_exact_resume(tmp_path: Path, mode: str) -> None:
         assert r_full["step"] == r_res["step"]
         assert float(r_full["loss"]) == pytest.approx(float(r_res["loss"]), abs=1e-6)
         assert float(r_full["pred_loss"]) == pytest.approx(float(r_res["pred_loss"]), abs=1e-6)
+
+
+def test_pretrain_image_streaming_fills_epochs_and_resumes_exactly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_recipe("pretrain_image")
+    build = mod.build_image_dataset
+    streams: list[ShortStream] = []
+
+    def build_stream(*args: object, **kwargs: object) -> ShortStream:
+        streams.append(ShortStream(build(*args, **kwargs), length=20))
+        return streams[-1]
+
+    monkeypatch.setattr(mod, "build_image_dataset", build_stream)
+    full_dir, resumed_dir = tmp_path / "full", tmp_path / "resumed"
+    steps = ("--steps_per_epoch", "5")  # One pass has 2 batches of 8.
+    mod.main([*_tiny_multiview_args("lejepa_vit_s.yaml", full_dir), *steps])
+    mod.main(
+        [
+            *_tiny_multiview_args("lejepa_vit_s.yaml", resumed_dir),
+            *steps,
+            *("--resume", str(full_dir / "epoch_01.pt")),
+        ]
+    )
+
+    assert [stream.epochs for stream in streams] == [[1, 2], [2]]
+    full, resumed = (
+        torch.load(d / "epoch_02.pt", map_location="cpu") for d in (full_dir, resumed_dir)
+    )
+    assert full["global_step"] == resumed["global_step"] == 10
+    for key, value in full["encoder"].items():
+        assert torch.allclose(value, resumed["encoder"][key], atol=1e-6, rtol=0.0), key
 
 
 def test_pretrain_image_resume_rejects_mismatched_config(tmp_path: Path) -> None:
