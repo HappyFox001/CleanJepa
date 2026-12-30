@@ -64,7 +64,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
@@ -122,6 +122,7 @@ from cleanjepa.training import (
     prune_checkpoints,
     resolve_amp,
     seed_epoch,
+    stream_batches,
     unwrap_model,
     update_ema,
     validate_pretrain_config,
@@ -831,15 +832,17 @@ def main(argv: Sequence[str] | None = None) -> None:
             epoch_seed = seed_epoch(cfg.system.seed, epoch, shuffle_rng)
             if train_sampler is not None:
                 train_sampler.set_epoch(epoch_seed)
+            batches: Iterable[Any] = train_loader
+            if is_iterable:
+                train_ds.set_epoch(epoch_seed, rank, world_size)
+                batches = stream_batches(train_loader, steps_per_epoch)
             model.train()
 
             step_in_epoch = 0
             t_window = time.perf_counter()
             samples_window = 0
 
-            for batch in train_loader:
-                if is_iterable and step_in_epoch >= steps_per_epoch:
-                    break
+            for batch in batches:
                 images, input_ids, attention_mask, _ = batch
                 px = gpu_normalize_pixels(
                     images.to(device, non_blocking=pin_memory),

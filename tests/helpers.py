@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 import torch
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, IterableDataset
 
 from cleanjepa import CEMSolver, GradientPlanner, MPPISolver, ViTEncoder
 from cleanjepa.worlds.toy import STEP_SIZE, render, step
@@ -22,6 +22,23 @@ def _load_recipe(name):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+class ShortStream(IterableDataset):
+    """The first `length` rows of `dataset` in an order set by `set_epoch`, read as a stream."""
+
+    def __init__(self, dataset, length):
+        self.dataset = dataset
+        self.length = length
+        self.epochs = []
+
+    def set_epoch(self, epoch, rank, world_size):
+        self.epochs.append(epoch)
+
+    def __iter__(self):
+        order = torch.Generator().manual_seed(self.epochs[-1])
+        for i in torch.randperm(self.length, generator=order).tolist():
+            yield self.dataset[i]
 
 
 TINY_TRAIN_ARGS = [
