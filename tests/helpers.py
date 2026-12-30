@@ -10,6 +10,7 @@ import torch
 from torch.utils.data import Dataset
 
 from cleanjepa import CEMSolver, GradientPlanner, MPPISolver, ViTEncoder
+from cleanjepa.systems import scaling
 from cleanjepa.worlds.toy import STEP_SIZE, render, step
 
 
@@ -23,6 +24,18 @@ def _load_recipe(name):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _record_checkpointing(monkeypatch):
+    """Return a list that collects `every_n` of each `apply_activation_checkpointing` call."""
+    calls, apply = [], scaling.apply_activation_checkpointing
+
+    def record(module, *, every_n):
+        calls.append(every_n)
+        return apply(module, every_n=every_n)
+
+    monkeypatch.setattr(scaling, "apply_activation_checkpointing", record)
+    return calls
 
 
 TINY_TRAIN_ARGS = [

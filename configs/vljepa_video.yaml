@@ -13,8 +13,6 @@ encoder:
   embed_dim: 384
   depth: 12
   heads: 6
-  extra:
-    grad_checkpointing: false
 
 predictor:
   name: masked
@@ -24,16 +22,15 @@ predictor:
   heads: 4
   num_tokens: 392
   mlp_dim: 1024
-  extra:
-    latent_dim: 256
-    text_vocab_size: 8192
-    text_max_seq_len: 32
-    text_embed_dim: 256
-    text_depth: 4
-    text_heads: 4
-    text_pad_token_id: 0
-    bidirectional: true
-    norm_eps: 1.0e-6
+  latent_dim: 256
+  text_vocab_size: 8192
+  text_max_seq_len: 32
+  text_embed_dim: 256
+  text_depth: 4
+  text_heads: 4
+  text_pad_token_id: 0
+  bidirectional: true
+  norm_eps: 1.0e-6
 
 masking:
   name: multiblock_2d
@@ -76,6 +73,7 @@ system:
   compile: false
   seed: 0
   device: auto
+  grad_checkpointing: false
 
 epochs: 50
 save_dir: runs/vljepa_video

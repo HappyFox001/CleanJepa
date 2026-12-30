@@ -162,7 +162,7 @@ def main(argv=None):
     if (
         cfg.objective.name != "dino"
         or cfg.encoder.name != "vit"
-        or not cfg.encoder.extra["use_cls_token"]
+        or not cfg.encoder.use_cls_token
     ):
         raise ValueError("Use the DINO ViT preset with CLS pooling")
     local_size = cfg.masking.local_size or cfg.encoder.img_size

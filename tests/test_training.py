@@ -243,6 +243,10 @@ def test_wrap_distributed_unwrap_and_export_pretrained_bundle(tmp_path):
         enc, device=torch.device("cpu"), distributed=False, grad_checkpointing=True
     )
     assert wrapped is enc and count_checkpointed_blocks(enc) == 2
+    wrap_distributed(
+        enc, device=torch.device("cpu"), grad_checkpointing=True, grad_checkpointing_every_n=2
+    )
+    assert count_checkpointed_blocks(enc) == 1
 
     # Unwrap simulated torch.compile `_orig_mod` wrapper.
     class _CompiledProxy(torch.nn.Module):
@@ -356,7 +360,7 @@ def test_wrap_distributed_unwrap_and_export_pretrained_bundle(tmp_path):
         embed_dim=32,
         depth=2,
         heads=4,
-        extra={"use_cls_token": False, "pos_embed_type": "sincos", "norm_eps": 1e-6},
+        use_cls_token=False, pos_embed_type="sincos", norm_eps=1e-06,
     )
     out_r1 = export_pretrained_bundle(
         _CompiledProxy(enc), tmp_path, cfg, kind="encoder", rank=1
@@ -686,6 +690,66 @@ def test_validate_pretrain_resume_reads_objective_extra_of_older_checkpoints() -
         with pytest.raises(SystemExit, match=message):
             resume(**changed)
     assert config["objective"]["extra"] == old_extra
+
+
+def test_validate_pretrain_resume_reads_model_extra_of_older_checkpoints() -> None:
+    from cleanjepa.configs import EncoderConfig, PredictorConfig, TrainConfig, to_dict
+    from cleanjepa.training import PRETRAIN_RESUME_FREE_KEYS, validate_pretrain_resume
+
+    # The sections as saved before the encoder, predictor, and system settings had typed fields.
+    config = to_dict(TrainConfig())
+    config["system"] = {k: config["system"][k] for k in ("amp", "compile", "seed", "device")}
+    old_encoder = {
+        "pos_embed_type": "sincos", "norm_eps": 1e-6, "use_cls_token": False,
+        "grad_checkpointing": True, "grad_checkpointing_every_n": 2, "dist_strategy": "fsdp2",
+    }  # fmt: skip
+    config["encoder"] = {"name": "vit", "embed_dim": 192, "extra": dict(old_encoder)}
+    config["predictor"] = {
+        "name": "masked", "grid_size": 14, "extra": {"pos_embed_type": "sincos", "norm_eps": 1e-6},
+    }  # fmt: skip
+    ckpt = {"format": "f", "config": config, "epoch": 1, "global_step": 10}
+
+    def resume(encoder: dict[str, object], predictor: dict[str, object]) -> tuple[int, ...]:
+        cfg = TrainConfig(
+            encoder=EncoderConfig(
+                **{"pos_embed_type": "sincos", "norm_eps": 1e-6, "use_cls_token": False, **encoder}
+            ),
+            predictor=PredictorConfig(
+                **{"pos_embed_type": "sincos", "norm_eps": 1e-6, **predictor}
+            ),
+        )
+        return validate_pretrain_resume(ckpt, cfg, "f", PRETRAIN_RESUME_FREE_KEYS)
+
+    # Checkpointing and the distributed strategy may change on resume.
+    assert resume({}, {}) == (2, 10, None)
+    for encoder, predictor, message in (
+        ({"norm_eps": 1e-5}, {}, r"encoder\.norm_eps: 1e-06 -> 1e-05"),
+        ({"num_register_tokens": 4}, {}, r"encoder\.num_register_tokens: 0 -> 4"),
+        ({}, {"independent_targets": True}, r"predictor\.independent_targets: False -> True"),
+        ({}, {"grid_size": [4, 7, 7]}, r"predictor\.grid_size: None -> \[4, 7, 7\]"),
+    ):
+        with pytest.raises(SystemExit, match=message):
+            resume(encoder, predictor)
+    assert config["encoder"]["extra"] == old_encoder
+
+    # A registered encoder keeps its keys in `extra`, also where a typed field has the same name.
+    config["encoder"] = {"name": "custom", "extra": {"norm_eps": 1e-3}}
+    custom = TrainConfig(
+        encoder=EncoderConfig(name="custom", extra={"norm_eps": 1e-3}),
+        predictor=PredictorConfig(pos_embed_type="sincos", norm_eps=1e-6),
+    )
+    assert validate_pretrain_resume(ckpt, custom, "f", PRETRAIN_RESUME_FREE_KEYS) == (2, 10, None)
+
+
+def test_validate_pretrain_config_rejects_bad_system_and_predictor_settings() -> None:
+    from cleanjepa.configs import PredictorConfig, SystemConfig, TrainConfig
+    from cleanjepa.training import validate_pretrain_config
+
+    validate_pretrain_config(TrainConfig(predictor=PredictorConfig(name="own", extra={"a": 1})))
+    with pytest.raises(ValueError, match="system.dist_strategy 'zero3'"):
+        validate_pretrain_config(TrainConfig(system=SystemConfig(dist_strategy="zero3")))
+    with pytest.raises(ValueError, match=r"predictor\.extra\.text_dept\b.*text_depth"):
+        validate_pretrain_config(TrainConfig(predictor=PredictorConfig(extra={"text_dept": 1})))
 
 
 def test_resolve_projector_fills_only_missing_settings() -> None:

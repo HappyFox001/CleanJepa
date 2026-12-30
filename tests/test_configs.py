@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import builtins
+import dataclasses
 import importlib
 import re
 from pathlib import Path
@@ -24,6 +25,7 @@ from cleanjepa.configs import (
     parse_config_cli,
     save_config,
     to_dict,
+    typed_section,
 )
 from cleanjepa.models import (
     ENCODERS,
@@ -252,6 +254,34 @@ def test_objective_settings_from_cli(capsys: pytest.CaptureFixture[str]):
         assert re.search(rf"--{line}", help_text)
 
 
+def test_model_settings_from_cli(capsys: pytest.CaptureFixture[str]):
+    cfg = parse_config_cli(
+        TrainConfig,
+        ["--encoder.pos_embed_type", "rope", "--encoder.use_cls_token=false",
+         "--predictor.norm_eps", "1e-6", "--predictor.grid_size", "[4, 2, 2]",
+         "--system.grad_checkpointing", "--system.dist_strategy", "fsdp2"],
+    )  # fmt: skip
+    assert (cfg.encoder.pos_embed_type, cfg.encoder.use_cls_token) == ("rope", False)
+    assert (cfg.predictor.norm_eps, cfg.predictor.grid_size) == (1e-6, [4, 2, 2])
+    assert (cfg.system.grad_checkpointing, cfg.system.dist_strategy) == (True, "fsdp2")
+    assert from_dict(TrainConfig, to_dict(cfg)) == cfg
+    for text, value in (("8", 8), ("none", None)):
+        assert apply_overrides(cfg, [f"predictor.grid_size={text}"]).predictor.grid_size == value
+
+    with pytest.raises(ValueError, match="encoder.pos_embed_typ"):
+        parse_config_cli(TrainConfig, ["--encoder.pos_embed_typ", "rope"])
+
+    with pytest.raises(SystemExit):
+        parse_config_cli(TrainConfig, ["--help"])
+    help_text = capsys.readouterr().out
+    for key, default in (
+        ("encoder.rope_theta", "10000.0"),
+        ("predictor.text_depth", "4"),
+        ("system.dist_strategy", "ddp"),
+    ):
+        assert re.search(rf"--{key} .*{default}", help_text)
+
+
 def test_config_mismatches():
     saved = to_dict(TrainConfig(epochs=20, save_dir="runs/a"))
     current = TrainConfig(epochs=20, save_dir="runs/b", resume="runs/a/epoch_5.pt")
@@ -266,15 +296,15 @@ def test_config_mismatches():
 
 def test_config_mismatches_empty_mapping_with_ignored_keys():
     base = TrainConfig(epochs=20)
-    with_extra = apply_overrides(base, ["encoder.extra.grad_checkpointing=true"])
-    ignore = {"encoder.extra.grad_checkpointing"}
+    with_extra = apply_overrides(base, ["encoder.extra.own_flag=true"])
+    ignore = {"encoder.extra.own_flag"}
 
     assert config_mismatches(to_dict(base), with_extra, ignore=ignore) == {}
     assert config_mismatches(to_dict(with_extra), base, ignore=ignore) == {}
 
-    changed = apply_overrides(base, ["encoder.extra.pos_embed_type=rope"])
+    changed = apply_overrides(base, ["encoder.extra.own_mode=rope"])
     assert config_mismatches(to_dict(base), changed, ignore=ignore) == {
-        "encoder.extra.pos_embed_type": (None, "rope")
+        "encoder.extra.own_mode": (None, "rope")
     }
     assert config_mismatches({"encoder": {"extra": {}}}, {"encoder": {"extra": None}}) == {
         "encoder.extra": ({}, None)
@@ -384,6 +414,103 @@ def test_objective_registry(monkeypatch: pytest.MonkeyPatch):
     assert isinstance(build_objective({"objective": "dummy-obj"}), nn.Identity)
     with pytest.raises(ValueError, match="already registered"):
         register_objective("dummy-obj", lambda cfg: nn.Identity())
+
+
+@pytest.mark.parametrize(
+    "build, config, settings",
+    [
+        (build_encoder, EncoderConfig(name="vit", img_size=16, patch_size=8),
+         {"use_cls_token": False, "pos_embed_type": "sincos", "norm_eps": 1e-3,
+          "num_register_tokens": 2}),
+        (build_encoder, EncoderConfig(name="video_vit", num_frames=4, img_size=16, patch_size=8),
+         {"pos_embed_type": "rope", "norm_eps": 1e-3, "num_register_tokens": 2,
+          "uniform_power": True, "rope_theta": 500.0, "use_triton_rope": True}),
+        (build_predictor, PredictorConfig(name="masked", num_tokens=16),
+         {"pos_embed_type": "sincos", "norm_eps": 1e-3, "grid_size": (4, 2, 2),
+          "uniform_power": True, "independent_targets": True, "context_reads_target": False}),
+        (build_predictor, PredictorConfig(name="ac", action_dim=2, grid_size=2),
+         {"rope_layout": "block"}),
+        (build_predictor, PredictorConfig(name="cross_modal"),
+         {"target_dim": 16, "num_query_tokens": 2}),
+    ],
+    ids=["vit", "video_vit", "masked", "ac", "cross_modal"],
+)  # fmt: skip
+def test_typed_model_settings_reach_built_in_models(build, config, settings: dict[str, object]):
+    # Without the settings, a config builds what the model's own defaults do.
+    small = dataclasses.replace(config, embed_dim=48, depth=1, heads=4)
+    if isinstance(small, PredictorConfig):
+        small.pred_dim = 24
+    untouched = build(small)
+    for key, value in settings.items():
+        assert getattr(untouched, key) != value
+        assert getattr(build(dataclasses.replace(small, **{key: value})), key) == value
+
+
+def test_unset_model_settings_keep_each_models_default():
+    vit = build_encoder(EncoderConfig(img_size=16, patch_size=8, embed_dim=16, depth=1, heads=2))
+    assert vit.use_cls_token is True and vit.pos_embed_type == "learned"
+    small = PredictorConfig(embed_dim=16, pred_dim=16, depth=1, heads=2, action_dim=2, num_tokens=4)
+    masked = build_predictor(small)
+    assert masked.norm_eps == 1e-5
+    assert masked.pos_embed_type == "learned" and masked.uniform_power is False
+    cross = build_predictor(dataclasses.replace(small, name="cross_modal"))
+    assert {m.eps for m in cross.modules() if isinstance(m, nn.LayerNorm)} == {1e-6}
+    assert cross.target_dim == 16
+    wide = build_predictor(dataclasses.replace(small, name="ac", grid_size=2, mlp_ratio=2.0))
+    assert wide.blocks[0].fc1.out_features == 32
+    with pytest.raises(ValueError, match="'ac' needs config key 'grid_size'"):
+        build_predictor(dataclasses.replace(small, name="ac"))
+
+
+def test_model_extra_is_only_for_registered_components(monkeypatch: pytest.MonkeyPatch):
+    for name in ("vit", "video_vit", "dinov2"):
+        with pytest.raises(ValueError, match=r"encoder\.extra\.norm_ep\b.*norm_eps"):
+            build_encoder(EncoderConfig(name=name, extra={"norm_ep": 1e-6}))
+    for name in ("masked", "ar", "token", "ac", "cross_modal"):
+        with pytest.raises(ValueError, match=r"predictor\.extra\.norm_ep\b.*norm_eps"):
+            build_predictor(PredictorConfig(name=name, extra={"norm_ep": 1e-6}))
+
+    # A registered component gets its own keys, also where a typed field has the same name, and
+    # reads the same values from a saved config.
+    monkeypatch.setitem(ENCODERS, "custom_test_encoder", dict)
+    monkeypatch.setitem(PREDICTORS, "custom_test_predictor", dict)
+    extra = {"norm_eps": 1e-3, "own": None}
+    for build, cfg in (
+        (build_encoder, EncoderConfig(name="custom_test_encoder", depth=3, extra=extra)),
+        (build_predictor, PredictorConfig(name="custom_test_predictor", depth=3, extra=extra)),
+    ):
+        for built in (build(cfg), build(to_dict(cfg))):
+            assert (built["norm_eps"], built["own"], built["depth"]) == (1e-3, None, 3)
+
+
+def test_saved_model_sections_in_the_older_layout():
+    # Files saved before these settings had typed fields keep them in `extra`.
+    vit = {"name": "vit", "heads": 4, "extra": {"heads": 8, "norm_eps": 1e-6, "typo": 1}}
+    typed = typed_section(vit, EncoderConfig)
+    assert typed == {"name": "vit", "heads": 4, "norm_eps": 1e-6, "extra": {"typo": 1}}
+    assert vit["extra"] == {"heads": 8, "norm_eps": 1e-6, "typo": 1}
+
+    # 14 was the default grid of the `ac` predictor. A masked one read `extra.grid_size`.
+    for name, grid, extra, expected in (
+        ("masked", 14, {}, None),
+        ("masked", 14, {"grid_size": [8, 14, 14]}, [8, 14, 14]),
+        ("masked", 6, {}, 6),
+        ("ac", 14, {}, 14),
+    ):
+        saved = {"name": name, "grid_size": grid, "extra": extra}
+        assert typed_section(saved, PredictorConfig)["grid_size"] == expected
+    flat_name = {"predictor": "ac", "grid_size": 14, "extra": {}}
+    assert typed_section(flat_name, PredictorConfig)["grid_size"] == 14
+    # The builders read such a section too: the typed `heads` wins, and 16 tokens are a 4x4 grid.
+    small = {"embed_dim": 16, "depth": 1}
+    built = build_encoder({**vit, **small, "img_size": 16, "patch_size": 8})
+    assert built.blocks[0].heads == 4 and built.norm_eps == 1e-6
+    masked = {"name": "masked", **small, "pred_dim": 16, "heads": 2, "num_tokens": 16}
+    built = build_predictor({**masked, "grid_size": 14, "extra": {"pos_embed_type": "sincos"}})
+    assert built.pos_embed_type == "sincos" and built.grid_size is None
+
+    today = to_dict(PredictorConfig(name="masked", grid_size=14))
+    assert typed_section(today, PredictorConfig) == today
 
 
 @pytest.mark.parametrize(

@@ -7,10 +7,9 @@ encoder:
   embed_dim: 768
   depth: 12
   heads: 12
-  extra:
-    use_cls_token: false
-    pos_embed_type: sincos
-    norm_eps: 1.0e-6
+  use_cls_token: false
+  pos_embed_type: sincos
+  norm_eps: 1.0e-6
 
 predictor:
   name: masked
@@ -21,10 +20,9 @@ predictor:
   num_tokens: 196
   num_mask_tokens: 1
   zero_init_mask_tokens: false
-  extra:
-    pos_embed_type: sincos
-    norm_eps: 1.0e-6
-    independent_targets: true
+  pos_embed_type: sincos
+  norm_eps: 1.0e-6
+  independent_targets: true
 
 masking:
   name: multiblock_2d

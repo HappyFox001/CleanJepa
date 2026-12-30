@@ -13,6 +13,7 @@ from torch.utils.data import Dataset
 
 from cleanjepa.checkpoint import load_world_model
 from cleanjepa.models import build_encoder
+from cleanjepa.models.encoders import encoder_settings
 from cleanjepa.training import strip_compile_prefix
 
 
@@ -283,10 +284,7 @@ def load_encoder_checkpoint(
             enc_cfg = dict(enc_sub) if isinstance(enc_sub, Mapping) else dict(inner_cfg)
         else:
             enc_cfg = {}
-        extra = enc_cfg.pop("extra", None)
-        if isinstance(extra, Mapping):
-            enc_cfg = {**extra, **enc_cfg}
-        return encoder, enc_cfg
+        return encoder, encoder_settings(enc_cfg)
 
     payload = torch.load(path, map_location=device)
     if not isinstance(payload, Mapping):
@@ -298,10 +296,7 @@ def load_encoder_checkpoint(
     ):
         raw_cfg = payload["config"]
         enc_sub = raw_cfg.get("encoder") if isinstance(raw_cfg, Mapping) else None
-        enc_cfg = dict(enc_sub) if isinstance(enc_sub, Mapping) else dict(raw_cfg)
-        extra = enc_cfg.pop("extra", None)
-        if isinstance(extra, Mapping):
-            enc_cfg = {**extra, **enc_cfg}
+        enc_cfg = encoder_settings(enc_sub if isinstance(enc_sub, Mapping) else raw_cfg)
         state = strip_compile_prefix(_select_encoder_state(payload, which))
         if fmt == "cleanjepa.pretrain_video/v1" or "tubelet_embed.weight" in state:
             enc_cfg.setdefault("encoder", "video_vit")

@@ -1072,20 +1072,20 @@ def test_norm_eps_propagates_and_registries_forward_parity_kwargs():
     vit_ijepa = build_encoder(
         EncoderConfig(
             name="vit", img_size=28, patch_size=7, embed_dim=32, depth=2, heads=4,
-            extra={"use_cls_token": False, "pos_embed_type": "sincos", "norm_eps": 1e-6},
+            use_cls_token=False, pos_embed_type="sincos", norm_eps=1e-06,
         )
     )
     vid_vjepa = build_encoder(
         EncoderConfig(
             name="video_vit", num_frames=4, tubelet_size=2, img_size=28, patch_size=7,
             embed_dim=32, depth=2, heads=4,
-            extra={"pos_embed_type": "sincos", "norm_eps": 1e-6, "uniform_power": True},
+            pos_embed_type="sincos", norm_eps=1e-06, uniform_power=True,
         )
     )
     pred_ijepa = build_predictor(
         PredictorConfig(
             name="masked", num_tokens=16, embed_dim=32, pred_dim=24, depth=2, heads=3,
-            extra={"pos_embed_type": "sincos", "norm_eps": 1e-6, "independent_targets": True},
+            pos_embed_type="sincos", norm_eps=1e-06, independent_targets=True,
         )
     )
     assert isinstance(vit_ijepa, ViTEncoder) and not vit_ijepa.use_cls_token
@@ -1270,7 +1270,7 @@ def test_rope_3d_analytical_and_video_vit_variable_shape():
             embed_dim=48,
             depth=1,
             heads=4,
-            extra={"pos_embed_type": "rope", "rope_theta": 5000.0, "norm_eps": 1e-6},
+            pos_embed_type="rope", rope_theta=5000.0, norm_eps=1e-06,
         )
     )
     assert isinstance(built, VideoViTEncoder)
@@ -1404,7 +1404,7 @@ def test_encoder_registry_builds_register_tokens():
     vit = build_encoder(
         EncoderConfig(
             name="vit", img_size=16, patch_size=8, embed_dim=32, depth=1, heads=4,
-            extra={"num_register_tokens": 4},
+            num_register_tokens=4,
         )
     )
     assert isinstance(vit, ViTEncoder) and vit.register_tokens.shape == (1, 4, 32)
@@ -1412,7 +1412,7 @@ def test_encoder_registry_builds_register_tokens():
         EncoderConfig(
             name="video_vit", num_frames=4, tubelet_size=2, img_size=16, patch_size=8,
             embed_dim=48, depth=1, heads=4,
-            extra={"pos_embed_type": "rope", "num_register_tokens": 2},
+            pos_embed_type="rope", num_register_tokens=2,
         )
     )
     assert isinstance(video, VideoViTEncoder) and video.register_tokens.shape == (1, 2, 48)

@@ -191,14 +191,12 @@ def resolve_config(cfg: TrainConfig) -> TrainConfig:
         num_tokens = t_grid * h_grid * w_grid
         if cfg.predictor.name == "masked":
             cfg.predictor.num_tokens = num_tokens
-            if cfg.encoder.extra.get("pos_embed_type") == "sincos":
-                cfg.predictor.extra.setdefault("pos_embed_type", "sincos")
-            if cfg.predictor.extra.get("pos_embed_type") == "sincos":
-                cfg.predictor.extra["grid_size"] = [t_grid, h_grid, w_grid]
-                if "uniform_power" in cfg.encoder.extra:
-                    cfg.predictor.extra.setdefault(
-                        "uniform_power", cfg.encoder.extra["uniform_power"]
-                    )
+            if cfg.encoder.pos_embed_type == "sincos" and cfg.predictor.pos_embed_type is None:
+                cfg.predictor.pos_embed_type = "sincos"
+            if cfg.predictor.pos_embed_type == "sincos":
+                cfg.predictor.grid_size = [t_grid, h_grid, w_grid]
+                if cfg.encoder.uniform_power and cfg.predictor.uniform_power is None:
+                    cfg.predictor.uniform_power = True
     else:
         num_tokens = cfg.predictor.num_tokens
 
@@ -495,8 +493,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         enable_fast_math()
         device = dist_device if distributed else pick_device(cfg.system.device)
         use_amp, amp_dtype, use_scaler = resolve_amp(cfg.system.amp, device)
-        strategy = str(cfg.encoder.extra.get("dist_strategy", "ddp")).lower()
-        grad_checkpointing = bool(cfg.encoder.extra.get("grad_checkpointing", False))
+        strategy = cfg.system.dist_strategy
 
         if distributed and cfg.data.batch_size % world_size != 0:
             raise SystemExit(
@@ -630,7 +627,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             distributed=distributed,
             strategy=strategy,
             mp_dtype=mp_dtype,
-            grad_checkpointing=grad_checkpointing,
+            grad_checkpointing=cfg.system.grad_checkpointing,
+            grad_checkpointing_every_n=cfg.system.grad_checkpointing_every_n,
             static_graph=True,
             fp8=use_fp8,
             fp8_recipe=cfg.system.fp8_recipe,
@@ -641,7 +639,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             distributed=distributed,
             strategy=strategy,
             mp_dtype=mp_dtype,
-            grad_checkpointing=grad_checkpointing,
+            grad_checkpointing=cfg.system.grad_checkpointing,
+            grad_checkpointing_every_n=cfg.system.grad_checkpointing_every_n,
             static_graph=True,
             fp8=use_fp8,
             fp8_recipe=cfg.system.fp8_recipe,

@@ -12,7 +12,11 @@ from typing import Any
 
 @dataclass
 class EncoderConfig:
-    """Configuration for a modality encoder registered in `cleanjepa.models.ENCODERS`."""
+    """Configuration for a modality encoder registered in `cleanjepa.models.ENCODERS`.
+
+    Built-in encoders read the typed fields. `extra` holds the settings of an encoder added with
+    `register_encoder`, and `build_encoder` rejects it for a built-in one.
+    """
 
     name: str = "vit"
     img_size: int = 224
@@ -26,13 +30,26 @@ class EncoderConfig:
     num_frames: int = 16
     tubelet_size: int = 2
     dinov2_model: str = "dinov2_vits14"
+    # vit, video_vit
+    pos_embed_type: str = "learned"
+    norm_eps: float = 1e-5
+    num_register_tokens: int = 0
+    use_cls_token: bool | None = None  # vit (None = chosen by the image recipe, else True)
+    # video_vit
+    uniform_power: bool = False
+    rope_theta: float = 10000.0
+    use_triton_rope: bool = False
     modules: list[str] = field(default_factory=list)
     extra: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
 class PredictorConfig:
-    """Configuration for a latent predictor registered in `cleanjepa.models.PREDICTORS`."""
+    """Configuration for a latent predictor registered in `cleanjepa.models.PREDICTORS`.
+
+    Built-in predictors read the typed fields. `extra` holds the settings of a predictor added with
+    `register_predictor`, and `build_predictor` rejects it for a built-in one.
+    """
 
     name: str = "masked"
     embed_dim: int = 192
@@ -45,11 +62,31 @@ class PredictorConfig:
     history_size: int = 3
     action_dim: int = 0
     state_dim: int = 0
-    grid_size: int = 14
+    grid_size: int | list[int] | None = None  # masked (None = square), ac: G, [H, W], or [T, H, W]
     factorized: bool = False
     mlp_dim: int = 2048
     dim_head: int = 64
     dropout: float = 0.1
+    norm_eps: float | None = None  # masked, cross_modal (None = the predictor's default)
+    # masked: the video recipe replaces None with the encoder's sincos settings, else it is off.
+    pos_embed_type: str | None = None
+    uniform_power: bool | None = None
+    independent_targets: bool = False
+    context_reads_target: bool = True
+    mlp_ratio: float = 4.0  # ac, cross_modal
+    rope_layout: str = "interleaved"  # ac
+    # cross_modal (target_dim None = the context width)
+    target_dim: int | None = None
+    num_query_tokens: int = 1
+    # Text encoder and shared latent of the multimodal recipe (None = chosen from the model sizes).
+    latent_dim: int | None = None
+    text_embed_dim: int | None = None
+    text_vocab_size: int = 8192
+    text_max_seq_len: int = 32
+    text_depth: int = 4
+    text_heads: int = 4
+    text_pad_token_id: int = 0
+    bidirectional: bool = True
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -211,11 +248,14 @@ class DataConfig:
 
 @dataclass
 class SystemConfig:
-    """Hardware, precision, compilation, and seeding configuration."""
+    """Hardware, precision, compilation, distribution, and seeding configuration."""
 
     amp: str = "none"
     fp8_recipe: str = "tensorwise"
     compile: bool = False
+    grad_checkpointing: bool = False
+    grad_checkpointing_every_n: int = 1
+    dist_strategy: str = "ddp"  # ddp or fsdp2, under torchrun
     seed: int = 0
     device: str = "auto"
 

@@ -31,6 +31,7 @@ from typing import Any
 
 from torch import nn
 
+from cleanjepa.configs.io import flat_section, reject_extra, typed_section
 from cleanjepa.configs.schema import EncoderConfig
 from cleanjepa.models.dinov2 import FrozenDINOv2Encoder
 from cleanjepa.models.video_vit import VideoViTEncoder
@@ -41,19 +42,17 @@ EncoderBuilder = Callable[[Mapping[str, object]], nn.Module]
 ENCODERS: dict[str, EncoderBuilder] = {}
 
 
-def _as_encoder_mapping(cfg: Mapping[str, object] | EncoderConfig) -> Mapping[str, object]:
+def encoder_settings(cfg: Mapping[str, object] | EncoderConfig) -> dict[str, Any]:
+    """Flatten an encoder config, or the encoder section of a saved one, for its builder."""
     if isinstance(cfg, Mapping):
-        extra = cfg.get("extra")
-        if isinstance(extra, Mapping):
-            merged = dict(extra)
-            merged.update({k: v for k, v in cfg.items() if k != "extra"})
-            return merged
-        return cfg
+        if "extra" not in cfg:
+            return dict(cfg)
+        if cfg.get("encoder", cfg.get("name", "vit")) in _BUILTIN_ENCODERS:
+            cfg = typed_section(cfg, EncoderConfig)
+        return flat_section(cfg)
     if dataclasses.is_dataclass(cfg) and not isinstance(cfg, type):
-        raw: dict[str, Any] = {f.name: getattr(cfg, f.name) for f in dataclasses.fields(cfg)}
-        extra = raw.pop("extra", {}) or {}
-        mapped: dict[str, Any] = {**extra, **raw}
-        mapped["encoder"] = mapped.get("name", "vit")
+        mapped = flat_section({f.name: getattr(cfg, f.name) for f in dataclasses.fields(cfg)})
+        mapped["encoder"] = cfg.name
         mapped.setdefault("enc_depth", mapped.get("depth"))
         mapped.setdefault("enc_heads", mapped.get("heads"))
         mapped.setdefault("encoder_module", mapped.get("modules", []))
@@ -102,9 +101,10 @@ def build_encoder(cfg: Mapping[str, object] | EncoderConfig) -> nn.Module:
         The encoder module, not yet moved to a device or wrapped in DDP.
 
     Raises:
-        ValueError: the name is not registered, or the builder's config keys are missing.
+        ValueError: the name is not registered, the builder's config keys are missing, or
+            `EncoderConfig.extra` keys are given to a built-in encoder.
     """
-    mapping = _as_encoder_mapping(cfg)
+    mapping = encoder_settings(cfg)
     name = str(mapping.get("encoder", mapping.get("name", "vit")))
     builder = ENCODERS.get(name)
     if builder is None:
@@ -114,6 +114,8 @@ def build_encoder(cfg: Mapping[str, object] | EncoderConfig) -> nn.Module:
             flags = " ".join(f"--encoder-module {module}" for module in modules)
             hint = f"it was trained with {flags}; pass the same flag or import that module first"
         raise ValueError(f"Unknown encoder {name!r}; registered encoders are {sorted(ENCODERS)}: {hint}.")
+    if name in _BUILTIN_ENCODERS and isinstance(cfg, EncoderConfig):
+        reject_extra("encoder", cfg)
     try:
         return builder(mapping)
     except KeyError as error:
@@ -179,3 +181,4 @@ def _build_dinov2(cfg: Mapping[str, object]) -> nn.Module:
 register_encoder("vit", _build_vit)
 register_encoder("video_vit", _build_video_vit)
 register_encoder("dinov2", _build_dinov2)
+_BUILTIN_ENCODERS = frozenset(ENCODERS)

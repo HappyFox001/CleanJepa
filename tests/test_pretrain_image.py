@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 import torch
-from helpers import _check_training_diagnostics, _load_recipe
+from helpers import _check_training_diagnostics, _load_recipe, _record_checkpointing
 
 from cleanjepa import from_pretrained
 from cleanjepa.configs import OptimConfig, TrainConfig, load_config
@@ -186,18 +186,25 @@ def test_presets_load_and_resolve_and_validate() -> None:
     )
     assert ijepa_cfg.masking.name == "multiblock_2d"
     assert ijepa_cfg.objective.name == "ema"
-    assert ijepa_cfg.encoder.extra["use_cls_token"] is False
-    assert ijepa_cfg.encoder.extra["pos_embed_type"] == "sincos"
-    assert ijepa_cfg.encoder.extra["norm_eps"] == pytest.approx(1e-6)
-    assert ijepa_cfg.predictor.extra["independent_targets"] is True
+    assert ijepa_cfg.encoder.use_cls_token is False
+    assert ijepa_cfg.encoder.pos_embed_type == "sincos"
+    assert ijepa_cfg.encoder.norm_eps == pytest.approx(1e-6)
+    assert ijepa_cfg.predictor.independent_targets is True
 
     lejepa_cfg = mod.resolve_config(
         load_config(TrainConfig, REPO_ROOT / "configs" / "lejepa_vit_s.yaml")
     )
     assert lejepa_cfg.masking.name == "multiview"
     assert lejepa_cfg.objective.name == "sigreg"
-    assert lejepa_cfg.encoder.extra["use_cls_token"] is True
+    assert lejepa_cfg.encoder.use_cls_token is True
     assert lejepa_cfg.objective.use_projector is True
+
+    # Without a setting of its own, I-JEPA drops the CLS token and multi-view keeps it.
+    for preset, default in (("ijepa_vit_b.yaml", False), ("lejepa_vit_s.yaml", True)):
+        for own, expected in ((None, default), (not default, not default)):
+            cfg = load_config(TrainConfig, REPO_ROOT / "configs" / preset)
+            cfg.encoder.use_cls_token = own
+            assert mod.resolve_config(cfg).encoder.use_cls_token is expected
 
     rdm_cfg = mod.resolve_config(
         load_config(TrainConfig, REPO_ROOT / "configs" / "rdmreg_vit_s.yaml")
@@ -220,7 +227,7 @@ def test_presets_load_and_resolve_and_validate() -> None:
     )
     assert dino_cfg.masking.name == "multiview"
     assert dino_cfg.objective.name == "dino"
-    assert dino_cfg.encoder.extra["use_cls_token"] is True
+    assert dino_cfg.encoder.use_cls_token is True
     assert dino_cfg.objective.use_projector is True
     assert dino_cfg.objective.proj_dim == 2048
     assert dino_cfg.objective.use_bn is False
@@ -605,15 +612,20 @@ def test_bench_speed_image_pretrain_smoke(
     assert "peak_memory_mb" in result and "provenance" in result
 
 
-def test_pretrain_image_grad_checkpointing_parity(tmp_path: Path) -> None:
+def test_pretrain_image_grad_checkpointing_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     mod = _load_recipe("pretrain_image")
+    checkpointed = _record_checkpointing(monkeypatch)
     plain_dir = tmp_path / "plain"
     ckpt_dir = tmp_path / "grad_ckpt"
 
     mod.main(_tiny_ijepa_args(plain_dir, epochs=1))
     ckpt_args = _tiny_ijepa_args(ckpt_dir, epochs=1)
-    ckpt_args.extend(["--set", "encoder.extra.grad_checkpointing=true"])
+    ckpt_args.extend(["--system.grad_checkpointing", "--system.grad_checkpointing_every_n", "2"])
+    assert checkpointed == []
     mod.main(ckpt_args)
+    assert checkpointed == [2, 2]  # encoder, predictor
 
     plain_state = torch.load(plain_dir / "epoch_01.pt", map_location="cpu")["encoder"]
     ckpt_state = torch.load(ckpt_dir / "epoch_01.pt", map_location="cpu")["encoder"]

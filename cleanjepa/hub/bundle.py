@@ -145,68 +145,27 @@ def _infer_kind(model: nn.Module, config: Any, kind: str | None) -> str:
     )
 
 
-def _flatten_extra(cfg: Mapping[str, Any]) -> dict[str, Any]:
-    """Merge an optional nested `extra` dict into top-level keys without overwriting explicit keys."""
-    out = dict(cfg)
-    extra = out.get("extra")
-    if isinstance(extra, Mapping):
-        merged = dict(extra)
-        merged.update({k: v for k, v in out.items() if k != "extra"})
-        return merged
-    return out
+# Settings that change what a model computes but cannot be read back from its weights.
+_RECORDED_ATTRS: tuple[tuple[type[nn.Module], tuple[str, ...]], ...] = (
+    (ViTEncoder, ("use_cls_token", "pos_embed_type", "norm_eps", "num_register_tokens")),
+    (
+        VideoViTEncoder,
+        ("pos_embed_type", "norm_eps", "num_register_tokens", "uniform_power", "rope_theta"),
+    ),
+    (
+        MaskedPredictor,
+        ("pos_embed_type", "norm_eps", "grid_size", "uniform_power", "independent_targets",
+         "context_reads_target"),
+    ),
+    (ACPredictor, ("rope_layout",)),
+)  # fmt: skip
 
 
-def _record_nondefault_model_attrs(model: nn.Module, cfg: dict[str, Any]) -> None:
-    """Persist non-default architecture flags from `model` if missing from `cfg`."""
-    flat = _flatten_extra(cfg)
-    if isinstance(model, (ViTEncoder, VideoViTEncoder)):
-        num_regs = getattr(model, "num_register_tokens", 0)
-        if num_regs and "num_register_tokens" not in flat:
-            cfg["num_register_tokens"] = int(num_regs)
-    if isinstance(model, ViTEncoder):
-        if not model.use_cls_token and "use_cls_token" not in flat:
-            cfg["use_cls_token"] = False
-        pos_type = getattr(model, "pos_embed_type", None)
-        if pos_type is not None and pos_type != "learned" and "pos_embed_type" not in flat:
-            cfg["pos_embed_type"] = pos_type
-        norm_eps = getattr(model, "norm_eps", getattr(model.norm, "eps", 1e-5))
-        if norm_eps != 1e-5 and "norm_eps" not in flat:
-            cfg["norm_eps"] = float(norm_eps)
-    elif isinstance(model, VideoViTEncoder):
-        pos_type = getattr(model, "pos_embed_type", None)
-        if pos_type is not None and pos_type != "learned" and "pos_embed_type" not in flat:
-            cfg["pos_embed_type"] = pos_type
-        norm_eps = getattr(model, "norm_eps", getattr(model.norm, "eps", 1e-5))
-        if norm_eps != 1e-5 and "norm_eps" not in flat:
-            cfg["norm_eps"] = float(norm_eps)
-        uniform_power = getattr(model, "uniform_power", False)
-        if uniform_power and "uniform_power" not in flat:
-            cfg["uniform_power"] = True
-        rope_theta = getattr(model, "rope_theta", 10000.0)
-        if rope_theta != 10000.0 and "rope_theta" not in flat:
-            cfg["rope_theta"] = float(rope_theta)
-    elif isinstance(model, MaskedPredictor):
-        pos_type = getattr(model, "pos_embed_type", None)
-        if pos_type is not None and pos_type != "learned" and "pos_embed_type" not in flat:
-            cfg["pos_embed_type"] = pos_type
-        norm_eps = getattr(model, "norm_eps", getattr(model.norm, "eps", 1e-5))
-        if norm_eps != 1e-5 and "norm_eps" not in flat:
-            cfg["norm_eps"] = float(norm_eps)
-        grid_size = getattr(model, "grid_size", None)
-        if grid_size is not None and "grid_size" not in flat:
-            cfg["grid_size"] = list(grid_size) if isinstance(grid_size, tuple) else grid_size
-        uniform_power = getattr(model, "uniform_power", False)
-        if uniform_power and "uniform_power" not in flat:
-            cfg["uniform_power"] = True
-        indep = getattr(model, "independent_targets", None)
-        if indep and "independent_targets" not in flat:
-            cfg["independent_targets"] = bool(indep)
-        if not getattr(model, "context_reads_target", True) and "context_reads_target" not in flat:
-            cfg["context_reads_target"] = False
-    elif isinstance(model, ACPredictor):
-        rope_layout = getattr(model, "rope_layout", "interleaved")
-        if rope_layout != "interleaved" and "rope_layout" not in flat:
-            cfg["rope_layout"] = str(rope_layout)
+def _record_model_attrs(model: nn.Module, cfg: dict[str, Any]) -> None:
+    """Write the settings `model` was built with to `cfg`, whatever the caller's config says."""
+    for cls, names in _RECORDED_ATTRS:
+        if isinstance(model, cls):
+            cfg.update({name: _plain_json(getattr(model, name)) for name in names})
 
 
 def _infer_model_config(model: nn.Module) -> dict[str, Any]:
@@ -229,7 +188,7 @@ def _infer_model_config(model: nn.Module) -> dict[str, Any]:
             "heads": heads,
             "mlp_ratio": mlp_ratio,
         }
-        _record_nondefault_model_attrs(inner, cfg)
+        _record_model_attrs(inner, cfg)
         return cfg
     if isinstance(inner, VideoViTEncoder):
         mlp_ratio = (
@@ -249,7 +208,7 @@ def _infer_model_config(model: nn.Module) -> dict[str, Any]:
             "heads": int(inner.heads),
             "mlp_ratio": mlp_ratio,
         }
-        _record_nondefault_model_attrs(inner, cfg)
+        _record_model_attrs(inner, cfg)
         return cfg
     if isinstance(inner, MaskedPredictor):
         heads = int(inner.blocks[0].heads) if inner.blocks else 1
@@ -262,7 +221,7 @@ def _infer_model_config(model: nn.Module) -> dict[str, Any]:
             "heads": heads,
             "num_mask_tokens": int(inner.mask_token.shape[0]),
         }
-        _record_nondefault_model_attrs(inner, cfg)
+        _record_model_attrs(inner, cfg)
         return cfg
     if isinstance(inner, ACPredictor):
         pred_dim = int(inner.predictor_embed.out_features)
@@ -283,7 +242,7 @@ def _infer_model_config(model: nn.Module) -> dict[str, Any]:
             "heads": heads,
             "mlp_ratio": mlp_ratio,
         }
-        _record_nondefault_model_attrs(inner, cfg)
+        _record_model_attrs(inner, cfg)
         return cfg
     if isinstance(inner, ARPredictor):
         first = inner.layers[0] if inner.layers else None
@@ -343,7 +302,7 @@ def _resolve_config_for_save(model: nn.Module, config: Any, kind: str) -> dict[s
                 raw["name"] = "dinov2"
             elif isinstance(model, ViTEncoder):
                 raw["name"] = "vit"
-        _record_nondefault_model_attrs(model, raw)
+        _record_model_attrs(model, raw)
     elif kind == "predictor":
         if "predictor" not in raw and "name" not in raw:
             if isinstance(model, MaskedPredictor):
@@ -354,7 +313,7 @@ def _resolve_config_for_save(model: nn.Module, config: Any, kind: str) -> dict[s
                 raw["name"] = "token"
             elif isinstance(model, ACPredictor):
                 raw["name"] = "ac"
-        _record_nondefault_model_attrs(model, raw)
+        _record_model_attrs(model, raw)
     elif kind == "world_model":
         encoder = getattr(model, "encoder", None)
         if hasattr(encoder, "img_size"):
@@ -373,9 +332,9 @@ def _resolve_config_for_save(model: nn.Module, config: Any, kind: str) -> dict[s
             else getattr(model, "predictor", None)
         )
         if isinstance(enc, nn.Module) and isinstance(raw.get("encoder"), dict):
-            _record_nondefault_model_attrs(enc, raw["encoder"])
+            _record_model_attrs(enc, raw["encoder"])
         if isinstance(pred, nn.Module) and isinstance(raw.get("predictor"), dict):
-            _record_nondefault_model_attrs(pred, raw["predictor"])
+            _record_model_attrs(pred, raw["predictor"])
     return raw
 
 

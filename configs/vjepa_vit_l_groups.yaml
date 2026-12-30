@@ -9,10 +9,9 @@ encoder:
   embed_dim: 1024
   depth: 24
   heads: 16
-  extra:
-    pos_embed_type: sincos
-    uniform_power: true
-    norm_eps: 1.0e-6
+  pos_embed_type: sincos
+  uniform_power: true
+  norm_eps: 1.0e-6
 
 predictor:
   name: masked
@@ -23,8 +22,7 @@ predictor:
   num_tokens: 1568
   num_mask_tokens: 2
   zero_init_mask_tokens: true
-  extra:
-    norm_eps: 1.0e-6
+  norm_eps: 1.0e-6
 
 masking:
   name: multiblock_3d

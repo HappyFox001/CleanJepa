@@ -13,6 +13,7 @@ from cleanjepa.configs.io import (
     save_config,
     set_values,
     to_dict,
+    typed_section,
 )
 from cleanjepa.configs.schema import (
     DataConfig,
@@ -92,4 +93,5 @@ __all__ = [
     "save_config",
     "set_values",
     "to_dict",
+    "typed_section",
 ]

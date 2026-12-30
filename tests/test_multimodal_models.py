@@ -143,7 +143,7 @@ def test_cross_modal_predictor_mask_isolation_queries_and_registry():
             pred_dim=32,
             depth=2,
             heads=4,
-            extra={"target_dim": 16, "num_query_tokens": 2, "norm_eps": 1e-6},
+            target_dim=16, num_query_tokens=2, norm_eps=1e-06,
         )
     )
     assert isinstance(built, CrossModalPredictor)
@@ -276,10 +276,9 @@ def test_multimodal_jepa_image_and_video_bidirectional_and_bf16():
 
 
 def test_multimodal_external_text_encoders_and_cross_modal_builder() -> None:
-    from cleanjepa.models.multimodal import _build_cross_modal
-
-    # _build_cross_modal must not require embed_dim when context_dim is supplied.
-    cm = _build_cross_modal({"context_dim": 16, "target_dim": 12, "pred_dim": 16, "depth": 1, "heads": 2})
+    # The cross_modal builder must not require embed_dim when context_dim is supplied.
+    sizes = {"context_dim": 16, "target_dim": 12, "pred_dim": 16, "depth": 1, "heads": 2}
+    cm = build_predictor({"predictor": "cross_modal", **sizes})
     assert cm.in_proj.in_features == 16 and cm.out_proj.out_features == 12
 
     vis = ViTEncoder(img_size=16, patch_size=8, embed_dim=16, depth=1, heads=2)
