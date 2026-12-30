@@ -12,6 +12,7 @@ import dataclasses
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from cleanjepa.configs.io import reject_extra
 from cleanjepa.configs.schema import MaskingConfig
 from cleanjepa.masking.multiblock import MultiBlock2DMasker, MultiBlock3DMasker
 from cleanjepa.masking.multiview import MultiViewGenerator
@@ -91,13 +92,8 @@ def build_masker(
     builder = MASKERS.get(name)
     if builder is None:
         raise ValueError(f"Unknown masker {name!r}; registered maskers are {sorted(MASKERS)}.")
-    if name in _BUILTIN_MASKERS and isinstance(cfg, MaskingConfig) and cfg.extra:
-        given = ", ".join(f"masking.extra.{key}" for key in sorted(cfg.extra))
-        valid = ", ".join(sorted(f.name for f in dataclasses.fields(cfg) if f.name != "extra"))
-        raise ValueError(
-            f"Built-in masker {name!r} takes no extra settings, got {given}. Set them directly on "
-            f"masking (valid keys: {valid}); pass grid_size and global_size to build_masker."
-        )
+    if name in _BUILTIN_MASKERS and isinstance(cfg, MaskingConfig):
+        reject_extra("masking", cfg)
     try:
         return builder(mapping)
     except KeyError as error:

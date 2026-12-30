@@ -44,6 +44,7 @@ from cleanjepa.models import (
 from cleanjepa.regularizers import (
     OBJECTIVES,
     SADL,
+    DINOLoss,
     DSReg,
     EMAEncoder,
     RDMReg,
@@ -222,6 +223,35 @@ def test_masking_settings_from_cli(capsys: pytest.CaptureFixture[str]):
         assert re.search(rf"--masking\.{line}", help_text)
 
 
+def test_objective_settings_from_cli(capsys: pytest.CaptureFixture[str]):
+    inner = '{"objective": "vicreg", "std_weight": 2.0}'
+    cfg = parse_config_cli(
+        TrainConfig,
+        ["--objective.proj_dim", "64", "--objective.use_bn=false", "--objective.eps", "1e-5",
+         "--objective.output_regularizer", inner, "--set", "objective.teacher_temp=0.07",
+         "--optim.wsd_decay_frac", "0.0", "--optim.wsd_cooldown", "--steps_per_epoch", "50"],
+    )  # fmt: skip
+    assert (cfg.objective.proj_dim, cfg.objective.use_bn, cfg.objective.eps) == (64, False, 1e-5)
+    assert cfg.objective.output_regularizer == {"objective": "vicreg", "std_weight": 2.0}
+    dotted = ["objective.output_regularizer.objective=vicreg", "objective.output_regularizer.std_weight=2.0"]
+    assert apply_overrides(TrainConfig(), dotted).objective.output_regularizer == cfg.objective.output_regularizer
+    with pytest.raises(ValueError, match="objective.output_regularizer"):
+        parse_config_cli(TrainConfig, ["--objective.output_regularizer", "vicreg"])
+    assert cfg.objective.teacher_temp == 0.07
+    assert (cfg.optim.wsd_decay_frac, cfg.optim.wsd_cooldown) == (0.0, True)
+    assert cfg.steps_per_epoch == 50 and cfg.objective.extra == {}
+    assert from_dict(TrainConfig, to_dict(cfg)) == cfg
+
+    with pytest.raises(ValueError, match="objective.teacher_tmp"):
+        parse_config_cli(TrainConfig, ["--set", "objective.teacher_tmp=0.07"])
+
+    with pytest.raises(SystemExit):
+        parse_config_cli(TrainConfig, ["--help"])
+    help_text = capsys.readouterr().out
+    for line in ("objective.teacher_temp .*0.04", "objective.eps .*None", "optim.wsd_decay_type .*cosine"):
+        assert re.search(rf"--{line}", help_text)
+
+
 def test_config_mismatches():
     saved = to_dict(TrainConfig(epochs=20, save_dir="runs/a"))
     current = TrainConfig(epochs=20, save_dir="runs/b", resume="runs/a/epoch_5.pt")
@@ -331,11 +361,11 @@ def test_objective_registry(monkeypatch: pytest.MonkeyPatch):
     assert isinstance(build_objective(ObjectiveConfig(name="rdmreg", p=2.0, num_proj=32)), RDMReg)
     assert isinstance(build_objective(ObjectiveConfig(name="vicreg", std_weight=10.0)), VICReg)
     assert isinstance(build_objective(ObjectiveConfig(name="dsreg", dim=8)), DSReg)
-    visreg = build_objective(ObjectiveConfig(name="visreg", num_proj=64, extra={"shape_weight": 2.0, "eps": 0.0}))
+    visreg = build_objective(ObjectiveConfig(name="visreg", num_proj=64, shape_weight=2.0, eps=0.0))
     assert isinstance(visreg, VISReg)
     assert (visreg.num_proj, visreg.shape_weight, visreg.scale_weight, visreg.eps) == (64, 2.0, 1.0, 0.0)
     assert build_objective({"objective": "visreg"}).num_proj == 2048
-    svreg = build_objective(ObjectiveConfig(name="svreg", num_proj=64, extra={"correction": 0, "pool_time": True}))
+    svreg = build_objective(ObjectiveConfig(name="svreg", num_proj=64, correction=0, pool_time=True))
     assert isinstance(svreg, SVReg)
     assert (svreg.num_proj, svreg.correction, svreg.pool_time, svreg.eps, svreg.target_std) == (64, 0, True, 1e-4, 1.0)
     assert build_objective({"objective": "svreg"}).num_proj == 1024
@@ -354,6 +384,55 @@ def test_objective_registry(monkeypatch: pytest.MonkeyPatch):
     assert isinstance(build_objective({"objective": "dummy-obj"}), nn.Identity)
     with pytest.raises(ValueError, match="already registered"):
         register_objective("dummy-obj", lambda cfg: nn.Identity())
+
+
+@pytest.mark.parametrize(
+    "name, settings",
+    [
+        ("sigreg", {"use_triton": True}),
+        ("rdmreg", {"use_triton": True, "proj_chunk_size": 8}),
+        ("vicreg", {"eps": 1e-3, "std_correction": 0}),
+        ("visreg", {"eps": 1e-3, "scale_weight": 2.0, "shape_weight": 3.0, "center_weight": 4.0}),
+        ("svreg", {"eps": 1e-3, "correction": 0, "pool_time": True}),
+        ("dsreg", {"eps": 1e-3, "k": 4, "ridge": 0.1, "anchors": 8, "momentum": 0.5}),
+        ("sadl", {"eps": 1e-3, "ridge": 0.1, "snr": 2.0, "demand_alpha": 0.25}),
+        ("dino", {"teacher_temp": 0.07, "student_temp": 0.2, "center_momentum": 0.5}),
+    ],
+)
+def test_typed_objective_settings_reach_built_in_objectives(name: str, settings: dict[str, object]):
+    # DINO has no default prototype count; a recipe fills `proj_dim`.
+    built = build_objective(ObjectiveConfig(name=name, proj_dim=16, **settings))
+    assert {k: getattr(built, k) for k in settings} == settings
+
+    # An untouched config trains like the objective's own defaults.
+    untouched = build_objective(ObjectiveConfig(name=name, proj_dim=16))
+    own = {"dsreg": lambda: DSReg(192), "sadl": lambda: SADL(SIGReg()), "dino": lambda: DINOLoss(16)}
+    default = own.get(name, type(built))()
+    assert {k: getattr(untouched, k) for k in settings} == {k: getattr(default, k) for k in settings}
+
+
+def test_sadl_output_regularizer_from_config():
+    inner = {"objective": "vicreg", "std_weight": 2.0}
+    built = build_objective(ObjectiveConfig(name="sadl", output_regularizer=inner))
+    assert isinstance(built.output_regularizer, VICReg)
+    assert built.output_regularizer.std_weight == 2.0
+    # Without one, SIGReg takes the settings of the same section.
+    built = build_objective(ObjectiveConfig(name="sadl", num_proj=16))
+    assert isinstance(built.output_regularizer, SIGReg) and built.output_regularizer.num_proj == 16
+
+
+def test_objective_extra_is_only_for_registered_objectives(monkeypatch: pytest.MonkeyPatch):
+    for name in list_objectives():
+        cfg = ObjectiveConfig(name=name, proj_dim=16, extra={"teacher_tmp": 0.07})
+        with pytest.raises(ValueError, match=r"objective\.extra\.teacher_tmp\b.*teacher_temp"):
+            build_objective(cfg, online_encoder=nn.Linear(4, 4))
+
+    # A registered objective gets its own keys, also where a typed field has the same name.
+    monkeypatch.setitem(OBJECTIVES, "custom_test_objective", dict)
+    built = build_objective(
+        ObjectiveConfig(name="custom_test_objective", num_proj=8, extra={"momentum": 0.5, "own": 1})
+    )
+    assert (built["momentum"], built["own"], built["num_proj"]) == (0.5, 1, 8)
 
 
 def test_configs_package_does_not_import_torch():

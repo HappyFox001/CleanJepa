@@ -24,15 +24,14 @@ objective:
   name: dino
   ema_start: 0.996
   ema_end: 1.0
-  extra:
-    use_projector: true
-    proj_dim: 2048
-    proj_hidden_dim: 2048
-    use_bn: false
-    cosine_out: true
-    teacher_temp: 0.04
-    student_temp: 0.1
-    center_momentum: 0.9
+  use_projector: true
+  proj_dim: 2048
+  proj_hidden_dim: 2048
+  use_bn: false
+  cosine_out: true
+  teacher_temp: 0.04
+  student_temp: 0.1
+  center_momentum: 0.9
 
 optim:
   optimizer: adamw

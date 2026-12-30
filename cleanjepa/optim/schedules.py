@@ -197,18 +197,6 @@ def linear_warmup_weight(
         return target_weight
     return start_weight + (target_weight - start_weight) * (step / warmup_steps)
 
-def _extract_schedule_dict(cfg: OptimConfig | Mapping[str, object]) -> dict[str, Any]:
-    if isinstance(cfg, OptimConfig):
-        return {
-            "schedule": cfg.schedule,
-            "lr": cfg.lr,
-            "min_lr": cfg.min_lr,
-            "warmup_epochs": cfg.warmup_epochs,
-        }
-    if isinstance(cfg, Mapping):
-        return dict(cfg)
-    raise TypeError(f"Expected OptimConfig or Mapping, got {type(cfg).__name__}")
-
 
 def build_lr_schedule(
     cfg: OptimConfig | Mapping[str, object],
@@ -218,8 +206,8 @@ def build_lr_schedule(
     warmup_steps: int | None = None,
     stable_steps: int | None = None,
     decay_steps: int | None = None,
-    decay_frac: float = 0.2,
-    decay_type: str = "cosine",
+    decay_frac: float | None = None,
+    decay_type: str | None = None,
 ) -> Callable[[int], float]:
     """Build a `step -> lr` callable from an `OptimConfig` or mapping.
 
@@ -229,7 +217,7 @@ def build_lr_schedule(
       - `warmup_steps` resolves from explicit arg -> `cfg["warmup_steps"]` ->
         `cfg["warmup_epochs"] * steps_per_epoch` -> `0`.
       - `decay_steps` resolves from explicit arg -> `cfg["decay_steps"]` ->
-        `cfg["cooldown_epochs"] * steps_per_epoch` -> `round(decay_frac * total_steps)`.
+        `cfg["cooldown_epochs"] * steps_per_epoch` -> `round(wsd_decay_frac * total_steps)`.
       - `stable_steps` resolves from explicit arg -> `cfg["stable_steps"]` ->
         `max(0, total_steps - warmup_steps - decay_steps)`.
 
@@ -240,16 +228,17 @@ def build_lr_schedule(
         warmup_steps: Optional explicit warmup step count overriding `cfg`.
         stable_steps: Optional explicit WSD stable-plateau step count overriding `cfg`.
         decay_steps: Optional explicit WSD cooldown step count overriding `cfg`.
-        decay_frac: Default fraction of `total_steps` allocated to WSD decay when neither
-            `decay_steps` nor `cooldown_epochs` is specified (default 0.2).
-        decay_type: WSD decay shape (`"cosine"`, `"linear"`, or `"sqrt"`).
+        decay_frac: Optional fraction of `total_steps` allocated to WSD decay when neither
+            `decay_steps` nor `cooldown_epochs` is specified, overriding `cfg["wsd_decay_frac"]`.
+        decay_type: Optional WSD decay shape (`"cosine"`, `"linear"`, or `"sqrt"`), overriding
+            `cfg["wsd_decay_type"]`.
 
     Returns:
         Pure function mapping a 0-based integer `step` to its learning rate.
     """
     if total_steps < 1:
         raise ValueError(f"total_steps must be >= 1, got {total_steps}")
-    raw = _extract_schedule_dict(cfg)
+    raw: Mapping[str, Any] = cfg if isinstance(cfg, Mapping) else vars(cfg)
     schedule = str(raw.get("schedule", "cosine")).lower()
     base_lr = float(raw.get("lr", 1e-3))
     min_lr = float(raw.get("min_lr", 0.0))
@@ -283,7 +272,7 @@ def build_lr_schedule(
         )
 
     if schedule == "wsd":
-        d_type = str(raw.get("decay_type", decay_type))
+        d_type = str(raw.get("wsd_decay_type", "cosine") if decay_type is None else decay_type)
         if d_type not in ("cosine", "linear", "sqrt"):
             raise ValueError(
                 f"Unknown decay_type={d_type!r}; expected 'cosine', 'linear', or 'sqrt'."
@@ -295,7 +284,7 @@ def build_lr_schedule(
         elif steps_per_epoch is not None and raw.get("cooldown_epochs") is not None:
             d_steps = max(0, int(raw["cooldown_epochs"]) * int(steps_per_epoch))
         else:
-            eff_frac = float(raw.get("decay_frac", decay_frac))
+            eff_frac = float(raw.get("wsd_decay_frac", 0.2) if decay_frac is None else decay_frac)
             if not 0.0 <= eff_frac <= 1.0:
                 raise ValueError(f"decay_frac must be in [0, 1], got {eff_frac}")
             d_steps = int(round(eff_frac * total_steps))

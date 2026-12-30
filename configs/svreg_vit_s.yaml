@@ -34,14 +34,13 @@ objective:
   # SVReg paper sweeps lambda from 0.3 to 1000 and selects 1-100 per task; 1.0 is the floor start.
   weight: 1.0
   num_proj: 1024
-  extra:
-    use_projector: true
-    proj_dim: 192
-    proj_hidden_dim: 2048
-    target_std: 1.0
-    eps: 1.0e-4
-    correction: 1
-    pool_time: false
+  use_projector: true
+  proj_dim: 192
+  proj_hidden_dim: 2048
+  target_std: 1.0
+  eps: 1.0e-4
+  correction: 1
+  pool_time: false
 
 optim:
   optimizer: adamw

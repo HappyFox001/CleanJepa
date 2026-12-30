@@ -126,6 +126,8 @@ def _coerce_value(value: Any, tp: Any, path: str) -> Any:
         return [_coerce_value(item, elem_tp, f"{path}[{i}]") for i, item in enumerate(raw_items)]
 
     if origin is dict:
+        if isinstance(value, str):
+            value = _parse_scalar(value)
         if not isinstance(value, Mapping):
             raise ValueError(f"Expected dict for {path!r}, got {type(value).__name__}")
         val_tp = args[1] if len(args) == 2 else Any
@@ -199,6 +201,17 @@ def from_dict(cls: type[T], data: Mapping[str, Any]) -> T:
     if not isinstance(data, Mapping):
         raise ValueError(f"Config root must be a mapping, got {type(data).__name__}")
     return _from_mapping(cls, data)
+
+
+def reject_extra(section: str, cfg: Any) -> None:
+    """Refuse `extra` keys on a built-in component, which reads only the typed fields of its config."""
+    if cfg.extra:
+        given = ", ".join(f"{section}.extra.{key}" for key in sorted(cfg.extra))
+        valid = ", ".join(sorted(f.name for f in dataclasses.fields(cfg) if f.name != "extra"))
+        raise ValueError(
+            f"{section}.name={cfg.name!r} is built in and takes no extra settings, got {given}. "
+            f"Valid {section} keys: {valid}. --help lists the settings of every section."
+        )
 
 
 def _set_dotted(cfg: Any, dotted_key: str, raw_value: Any) -> None:

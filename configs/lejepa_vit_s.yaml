@@ -34,10 +34,9 @@ objective:
   num_proj: 1024
   token_mode: framemean
   quadrature: trapezoid
-  extra:
-    use_projector: true
-    proj_dim: 192
-    proj_hidden_dim: 2048
+  use_projector: true
+  proj_dim: 192
+  proj_hidden_dim: 2048
 
 optim:
   optimizer: adamw

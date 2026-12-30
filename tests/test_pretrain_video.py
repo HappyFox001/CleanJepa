@@ -244,18 +244,20 @@ def test_pretrain_video_anti_collapse_no_ema(tmp_path: Path, objective_name: str
     mod = _load_recipe("pretrain_video")
     save_dir = tmp_path / f"vjepa_{objective_name}"
     weight = "0.05" if objective_name == "sigreg" else "0.5"
+    use_bn = objective_name == "sigreg"
     mod.main(
         _tiny_video_args(
             "vjepa_vit_l.yaml",
             save_dir,
             "--set",
-            "objective.extra.proj_dim=16",
+            "objective.proj_dim=16",
             "--set",
-            "objective.extra.proj_hidden_dim=32",
+            "objective.proj_hidden_dim=32",
             **{
                 "objective.name": objective_name,
                 "objective.weight": weight,
                 "objective.num_proj": "32",
+                "objective.use_bn": str(use_bn),
             },
         )
     )
@@ -264,6 +266,7 @@ def test_pretrain_video_anti_collapse_no_ema(tmp_path: Path, objective_name: str
     assert ckpt["format"] == mod.CHECKPOINT_FORMAT
     assert ckpt["config"]["objective"]["name"] == objective_name
     assert "encoder" in ckpt and "predictor" in ckpt and "projector" in ckpt
+    assert any("running_mean" in k for k in ckpt["projector"]) is use_bn
     assert "target" not in ckpt
 
     loaded = from_pretrained(save_dir / "pretrained")
@@ -332,7 +335,7 @@ def test_pretrain_video_wsd_two_stage_cooldown(tmp_path: Path) -> None:
             "vjepa_vit_s_wsd.yaml",
             stage1_dir,
             "--set",
-            "objective.extra.wsd_decay_frac=0.0",
+            "optim.wsd_decay_frac=0.0",
             **{"optim.lr": "1e-3", "optim.min_lr": "1e-5", "epochs": "2"},
         )
     )
@@ -346,9 +349,9 @@ def test_pretrain_video_wsd_two_stage_cooldown(tmp_path: Path) -> None:
             "vjepa_vit_s_wsd.yaml",
             stage2_dir,
             "--set",
-            "objective.extra.wsd_cooldown=true",
+            "optim.wsd_cooldown=true",
             "--set",
-            "objective.extra.wsd_decay_type=cosine",
+            "optim.wsd_decay_type=cosine",
             **{
                 "optim.lr": "1e-3",
                 "optim.min_lr": "1e-5",
@@ -376,7 +379,7 @@ def test_pretrain_video_wsd_two_stage_cooldown(tmp_path: Path) -> None:
                 "vjepa_vit_s_wsd.yaml",
                 tmp_path / "bad_ep",
                 "--set",
-                "objective.extra.wsd_cooldown=true",
+                "optim.wsd_cooldown=true",
                 **{"optim.lr": "1e-3", "epochs": "2", "resume": str(stage1_dir / "epoch_02.pt")},
             )
         )
@@ -386,7 +389,7 @@ def test_pretrain_video_wsd_two_stage_cooldown(tmp_path: Path) -> None:
                 "vjepa_vit_s_wsd.yaml",
                 tmp_path / "bad_lr",
                 "--set",
-                "objective.extra.wsd_cooldown=true",
+                "optim.wsd_cooldown=true",
                 **{"optim.lr": "2e-3", "epochs": "3", "resume": str(stage1_dir / "epoch_02.pt")},
             )
         )
@@ -419,9 +422,9 @@ def test_pretrain_image_lejepa_muon_wsd_end_to_end(tmp_path: Path) -> None:
         "--predictor.mlp_dim",
         "64",
         "--set",
-        "objective.extra.proj_dim=32",
+        "objective.proj_dim=32",
         "--set",
-        "objective.extra.proj_hidden_dim=64",
+        "objective.proj_hidden_dim=64",
         "--masking.num_global_views",
         "2",
         "--masking.num_local_views",

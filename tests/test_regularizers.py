@@ -880,7 +880,7 @@ def test_sigreg_use_triton_matches_reference_forward_and_backward(quadrature, sh
             quadrature=quadrature,
             num_proj=32,
             token_mode="per_position",
-            extra={"use_triton": True},
+            use_triton=True,
         )
     )
     assert isinstance(reg_tri, SIGReg) and reg_tri.use_triton is True

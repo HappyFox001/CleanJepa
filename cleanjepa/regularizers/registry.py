@@ -20,6 +20,7 @@ from typing import Any
 
 from torch import nn
 
+from cleanjepa.configs.io import reject_extra
 from cleanjepa.configs.schema import ObjectiveConfig
 from cleanjepa.regularizers.dino import DINOLoss
 from cleanjepa.regularizers.dsreg import DSReg
@@ -43,9 +44,9 @@ def _as_objective_mapping(
         mapped: dict[str, Any] = dict(cfg)
     elif dataclasses.is_dataclass(cfg) and not isinstance(cfg, type):
         raw: dict[str, Any] = {f.name: getattr(cfg, f.name) for f in dataclasses.fields(cfg)}
-        extra = raw.pop("extra", {}) or {}
-        mapped = {**extra, **raw}
-        mapped["objective"] = mapped.get("name", "ema")
+        extra = raw.pop("extra")
+        # A registered objective may name its own setting like a typed field, so `extra` wins.
+        mapped = {**raw, **extra, "objective": cfg.name}
     else:
         raise TypeError(f"Expected Mapping or ObjectiveConfig, got {type(cfg).__name__}")
     if online_encoder is not None:
@@ -80,16 +81,27 @@ def build_objective(
     Args:
         cfg: Resolved objective config mapping or `ObjectiveConfig`.
         online_encoder: Required when building `"ema"` (`EMAEncoder`).
+
+    Raises:
+        ValueError: Unknown objective name, missing required config key, or `ObjectiveConfig.extra`
+            keys given to a built-in objective.
     """
     mapping = _as_objective_mapping(cfg, online_encoder=online_encoder)
     name = str(mapping.get("objective", mapping.get("name", "sigreg")))
     builder = OBJECTIVES.get(name)
     if builder is None:
         raise ValueError(f"Unknown objective {name!r}; registered objectives are {sorted(OBJECTIVES)}.")
+    if name in _BUILTIN_OBJECTIVES and isinstance(cfg, ObjectiveConfig):
+        reject_extra("objective", cfg)
     try:
         return builder(mapping)
     except KeyError as error:
         raise ValueError(f"objective {name!r} needs config key {error.args[0]!r}") from error
+
+
+def _eps(cfg: Mapping[str, object]) -> dict[str, float]:
+    """`eps` if it is set. Otherwise the objective keeps its own default, which differs per class."""
+    return {} if cfg.get("eps") is None else {"eps": float(cfg["eps"])}
 
 
 def _build_sigreg(cfg: Mapping[str, object]) -> nn.Module:
@@ -121,8 +133,8 @@ def _build_vicreg(cfg: Mapping[str, object]) -> nn.Module:
         std_weight=float(cfg.get("std_weight", 25.0)),
         cov_weight=float(cfg.get("cov_weight", 1.0)),
         target_std=float(cfg.get("target_std", 1.0)),
-        eps=float(cfg.get("eps", 1e-4)),
         std_correction=int(cfg.get("std_correction", 1)),
+        **_eps(cfg),
     )
 
 
@@ -132,7 +144,7 @@ def _build_visreg(cfg: Mapping[str, object]) -> nn.Module:
         scale_weight=float(cfg.get("scale_weight", 1.0)),
         shape_weight=float(cfg.get("shape_weight", 1.0)),
         center_weight=float(cfg.get("center_weight", 1.0)),
-        eps=float(cfg.get("eps", 1e-6)),
+        **_eps(cfg),
     )
 
 
@@ -140,9 +152,9 @@ def _build_svreg(cfg: Mapping[str, object]) -> nn.Module:
     return SVReg(
         num_proj=int(cfg.get("num_proj", 1024)),
         target_std=float(cfg.get("target_std", 1.0)),
-        eps=float(cfg.get("eps", 1e-4)),
         correction=int(cfg.get("correction", 1)),
         pool_time=bool(cfg.get("pool_time", False)),
+        **_eps(cfg),
     )
 
 
@@ -153,13 +165,13 @@ def _build_dsreg(cfg: Mapping[str, object]) -> nn.Module:
         ridge=float(cfg.get("ridge", 1e-3)),
         anchors=int(cfg.get("anchors", 256)),
         momentum=float(cfg.get("momentum", 0.99)),
-        eps=float(cfg.get("eps", 1e-6)),
+        **_eps(cfg),
     )
 
 
 def _build_sadl(cfg: Mapping[str, object]) -> nn.Module:
     inner = cfg.get("output_regularizer")
-    if inner is None:
+    if inner is None or inner == {}:
         inner_mod: nn.Module = _build_sigreg(cfg)
     elif isinstance(inner, nn.Module):
         inner_mod = inner
@@ -172,7 +184,7 @@ def _build_sadl(cfg: Mapping[str, object]) -> nn.Module:
         ridge=float(cfg.get("ridge", 1e-3)),
         snr=float(cfg.get("snr", 9.0)),
         demand_alpha=float(cfg.get("demand_alpha", 0.5)),
-        eps=float(cfg.get("eps", 1e-6)),
+        **_eps(cfg),
     )
 
 
@@ -184,11 +196,10 @@ def _build_ema(cfg: Mapping[str, object]) -> nn.Module:
 
 
 def _build_dino(cfg: Mapping[str, object]) -> nn.Module:
-    raw_dim = cfg.get("out_dim", cfg.get("proj_dim"))
-    if raw_dim is None:
-        raise KeyError("out_dim")
+    if cfg.get("proj_dim") is None:
+        raise KeyError("proj_dim")
     return DINOLoss(
-        out_dim=int(raw_dim),
+        out_dim=int(cfg["proj_dim"]),
         teacher_temp=float(cfg.get("teacher_temp", 0.04)),
         student_temp=float(cfg.get("student_temp", 0.1)),
         center_momentum=float(cfg.get("center_momentum", 0.9)),
@@ -204,3 +215,4 @@ register_objective("dsreg", _build_dsreg)
 register_objective("sadl", _build_sadl)
 register_objective("ema", _build_ema)
 register_objective("dino", _build_dino)
+_BUILTIN_OBJECTIVES = frozenset(OBJECTIVES)

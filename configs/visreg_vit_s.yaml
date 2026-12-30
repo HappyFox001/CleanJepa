@@ -34,13 +34,12 @@ objective:
   # The paper's lambda = 0.9 maps to weight = lambda / (1 - lambda) = 9 under pred + weight * reg.
   weight: 9.0
   num_proj: 2048
-  extra:
-    use_projector: true
-    proj_dim: 192
-    proj_hidden_dim: 2048
-    scale_weight: 1.0
-    shape_weight: 1.0
-    center_weight: 1.0
+  use_projector: true
+  proj_dim: 192
+  proj_hidden_dim: 2048
+  scale_weight: 1.0
+  shape_weight: 1.0
+  center_weight: 1.0
 
 optim:
   optimizer: adamw
