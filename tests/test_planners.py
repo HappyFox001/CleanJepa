@@ -271,6 +271,17 @@ def test_mppi_control_cost_is_optional():
     assert not torch.equal(plan(), plan(noise_std=0.0))
 
 
+def test_mppi_zero_noise_with_control_cost_keeps_the_zero_plan_finite():
+    model = _ActionModel()
+    history = torch.zeros(1, 2, 1, 1, 2)
+    goal = torch.ones(1, 1, 1, 1, 2)
+    planner = MPPISolver(model, horizon=1, num_samples=4, n_steps=1, noise_std=0.0, control_cost=1.0)
+
+    plan = planner.plan(history, goal, action_dim=2)
+
+    torch.testing.assert_close(plan, torch.zeros(1, 1, 2), rtol=0, atol=0)
+
+
 def test_build_planner_forwards_mppi_noise_std():
     planner = build_planner("mppi", _AdditiveModel(), horizon=1, num_samples=8, n_steps=2, noise_std=0.25)
     assert planner.noise_std == 0.25

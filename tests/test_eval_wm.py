@@ -2,6 +2,7 @@
 recipes/eval_plan.py (planning evaluation in Grid9 and swm; the toy world is in test_toy.py)."""
 
 import json
+import pickle
 import sys
 import types
 
@@ -155,6 +156,28 @@ def test_hdf5_eval_dataset_serves_exact_rows(tmp_path):
         f["state"] = np.zeros((3, 7), np.float32)
     with pytest.raises(ValueError, match="contiguous"):
         HDF5EvalDataset(str(bad))
+
+
+def test_hdf5_eval_dataset_reopens_handle_after_pickle_and_pid_change(tmp_path, monkeypatch):
+    pytest.importorskip("h5py")
+    pytest.importorskip("hdf5plugin")
+    np = pytest.importorskip("numpy")
+    path = _write_eval_h5(tmp_path / "eval.h5")
+    ds = HDF5EvalDataset(path)
+    handle = ds._open()
+
+    # A copy sent to a spawned worker must not reuse the parent's open handle.
+    clone = pickle.loads(pickle.dumps(ds))
+    assert clone._file is None
+    assert clone._open() is not handle
+    chunk = clone.load_chunk(np.array([7]), np.array([0]), np.array([1]))[0]
+    assert chunk["pixels"].shape == (1, 3, 8, 8)
+
+    # A forked process must reopen instead of touching the inherited h5py handle.
+    with monkeypatch.context() as patch:
+        patch.setattr("cleanjepa.worlds.swm.os.getpid", lambda: 123456)
+        assert ds._open() is not handle
+    assert ds.load_chunk(np.array([3]), np.array([0]), np.array([1]))[0]["pixels"].shape == (1, 3, 8, 8)
 
 
 class _StubPlanner:
@@ -717,6 +740,30 @@ def test_grid9_oracle_reaches_every_goal_in_the_fewest_moves(level):
     assert not still["success"].any() and torch.equal(still["final_l1"], gap.float())
 
 
+@pytest.mark.parametrize("level", ["l1", "l4", "l5"])
+def test_grid9_execute_gives_every_plan_the_same_dynamics_draws(level):
+    tasks = Grid9PlanningWorld(level, 50, seed=0)
+    plan = torch.stack([tasks.random_actions(torch.Generator().manual_seed(i)) for i in range(8)], dim=1)
+    frames, distance = tasks.execute(torch.stack([plan, torch.zeros_like(plan), plan], dim=1))
+    assert torch.equal(distance[:, 0], distance[:, 2]) and torch.equal(frames[:, 0], frames[:, 2])
+    assert not torch.equal(distance[:, 0], distance[:, 1])
+    moves = iter(plan.unbind(dim=1))
+    out = tasks.rollout(_WorldPolicy(tasks, lambda _: next(moves)), budget=8)
+    missed = ~out["success"]  # `rollout` stops at the goal; the other tasks run the whole plan.
+    assert missed.any() and torch.equal(out["final_l1"][missed], distance[missed, 0])
+
+
+@pytest.mark.parametrize("argv", [
+    ["--env", "pusht", "--data", "x.h5", "--ckpt", "x.pt", "--rank-candidates", "8"],
+    ["--env", "grid9-l1", "--rank-candidates", "8"],
+    ["--env", "grid9-l1", "--ckpt", "x.pt", "--rank-candidates", "1"],
+])  # fmt: skip
+def test_rank_candidates_rejects_runs_it_cannot_score(argv, capsys):
+    with pytest.raises(SystemExit):
+        _load_recipe("eval_plan").parse_args(argv)
+    assert "--rank-candidates needs" in capsys.readouterr().err
+
+
 def _recorded_walks(tasks, spare=0):
     """One recorded walk per L0 task from its start to its goal, rows first.
 
@@ -1129,10 +1176,12 @@ def test_eval_plan_grid9_writes_a_result(tmp_path):
     warm_out = tmp_path / "warm.json"
     eval_plan.main(["--env", "grid9-l1", "--ckpt", str(path), "--num-eval", "4", "--num-samples", "8",
                     "--n-steps", "2", "--budget", "3", "--device", "cpu", "--warm-start", "--amp", "bf16",
-                    "--out", str(warm_out)])  # fmt: skip
+                    "--rank-candidates", "8", "--out", str(warm_out)])  # fmt: skip
     warm = json.loads(warm_out.read_text())
     assert warm["config"]["warm_start"] is True and warm["config"]["amp"] == "bf16"
     assert warm["metrics"]["success_rate"] in {0.0, 0.25, 0.5, 0.75, 1.0}
+    assert warm["config"]["rank_candidates"] == 8
+    assert all(0.0 <= warm["metrics"][k] <= 1.0 for k in ("rank/predicted", "rank/realized"))
 
     mppi_out = tmp_path / "mppi.json"
     eval_plan.main(["--env", "grid9-l1", "--ckpt", str(path), "--planner", "mppi", "--num-eval", "4",

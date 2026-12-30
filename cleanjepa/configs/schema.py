@@ -167,7 +167,12 @@ class OptimConfig:
 
 @dataclass
 class DataConfig:
-    """Dataset source and loader configuration."""
+    """Dataset source and loader configuration.
+
+    Synthetic counts default to the selected modality's values. An empty label
+    key selects the source default ("cls" for WebDataset, "label" otherwise),
+    while null disables label lookup. Only custom loaders may consume extra.
+    """
 
     source: str = "hdf5"
     path: str = ""
@@ -176,6 +181,32 @@ class DataConfig:
     frameskip: int = 1
     split: str = "train"
     extra: dict[str, Any] = field(default_factory=dict)
+
+    # Synthetic datasets
+    num_samples: int | None = None
+    num_classes: int | None = None
+    seed: int = 0
+
+    # Columns and media paths
+    image_key: str | None = None
+    label_key: str | None = ""
+    text_key: str = "text"
+    video_key: str = "video"
+    image_root: str | None = None
+    video_root: str | None = None
+    return_labels: bool = True
+
+    # Hugging Face and WebDataset
+    name: str | None = None
+    streaming: bool = False
+    urls: list[str] | None = None
+    shuffle_buffer: int = 0
+    resampled: bool = False
+
+    # Video decoding and sampling
+    backend: str = "auto"
+    sampling: str = "uniform"
+    episodes: list[int] | None = None
 
 
 @dataclass

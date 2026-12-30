@@ -114,6 +114,7 @@ from cleanjepa.evaluation import (
     latent_geometry,
     noise_invariance,
     prediction_residuals,
+    ranking_concordance,
     rollout_drift,
     rollout_mse,
 )
@@ -406,6 +407,7 @@ __all__ = [
     "latent_geometry",
     "noise_invariance",
     "prediction_residuals",
+    "ranking_concordance",
     "rollout_drift",
     "rollout_mse",
     # Hub & pretrained weights

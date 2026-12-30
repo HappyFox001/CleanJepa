@@ -135,6 +135,34 @@ def test_config_rejects_unknown_keys(tmp_path: Path):
         load_config(TrainConfig, bad_json)
 
 
+def test_data_options_from_cli_and_yaml(tmp_path: Path):
+    from cleanjepa.configs import format_config_help
+
+    cfg = parse_config_cli(TrainConfig, [
+        "--data.source", "synthetic",
+        "--data.num_samples", "7",
+        "--set", "data.num_classes=3",
+        "--data.episodes", "1,4",
+        "--data.return_labels", "false",
+        "--data.label_key", "null",
+    ])
+    assert (cfg.data.num_samples, cfg.data.num_classes) == (7, 3)
+    assert cfg.data.episodes == [1, 4]
+    assert cfg.data.return_labels is False
+    assert cfg.data.label_key is None
+    path = tmp_path / "data.yaml"
+    save_config(cfg, path)
+    assert load_config(TrainConfig, path) == cfg
+    help_text = format_config_help(TrainConfig)
+    for key in ("num_samples", "streaming", "shuffle_buffer", "video_key", "sampling"):
+        assert f"--data.{key} " in help_text
+    with pytest.raises(ValueError, match=r"data\.num_sampels"):
+        parse_config_cli(TrainConfig, ["--data.num_sampels", "7"])
+
+    custom = parse_config_cli(TrainConfig, ["--data.source", "custom", "--data.extra.window", "7"])
+    assert custom.data.extra == {"window": 7}
+
+
 def test_parse_config_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
     base = save_config(TrainConfig(epochs=50), tmp_path / "base.json")
     cfg = parse_config_cli(

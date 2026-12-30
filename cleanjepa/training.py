@@ -158,7 +158,7 @@ def _typed_saved_config(saved: Mapping[str, Any]) -> dict[str, Any]:
         wsd = {k: extra.pop(k, v) for k, v in defaults["optim"].items() if k.startswith("wsd_")}
         saved["optim"] = {**saved.get("optim", {}), **wsd}
         saved["objective"] = {**objective, "extra": extra}
-    for name in ("masking", "objective"):
+    for name in ("data", "masking", "objective"):
         section = dict(saved.get(name, {}))
         extra = dict(section.get("extra", {}))
         moved = {k: extra.pop(k) for k in list(extra) if k in defaults[name] and k not in section}

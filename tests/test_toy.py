@@ -146,13 +146,16 @@ def test_toy_pipeline_train_plan(monkeypatch, tmp_path):
     for planner in ("cem", "mppi", "grad"):
         out = tmp_path / f"plan_{planner}.json"
         eval_plan.main(["--env", "toy", "--ckpt", str(exported), "--planner", planner, "--num-eval", "4", "--num-samples",
-                        "8", "--n-steps", "2", "--budget", "3", "--device", "cpu", "--out", str(out)])  # fmt: skip
+                        "8", "--n-steps", "2", "--budget", "3", "--device", "cpu", "--out", str(out),
+                        "--rank-candidates", "4"])  # fmt: skip
         result = json.loads(out.read_text())
         metrics = result["metrics"]
         assert result["schema"] == "cleanjepa.result/v1" and result["kind"] == "plan_toy"
         assert result["config"]["planner"] == planner and result["config"]["model"]["img_size"] == 16
         assert result["config"]["device"] == "cpu"
-        assert set(metrics) == {"success_rate", "random/success_rate", "final_dist", "plan_ms"}
+        ranks = {"rank/predicted", "rank/realized"}
+        assert set(metrics) == {"success_rate", "random/success_rate", "final_dist", "plan_ms"} | ranks
+        assert all(0.0 <= metrics[k] <= 1.0 for k in ranks)
         assert metrics["success_rate"] in {0.0, 0.25, 0.5, 0.75, 1.0} and metrics["plan_ms"] > 0
         assert all(math.isfinite(v) for v in metrics.values())
         # What the 4 tasks leave open: each rate comes with its outcomes per task and their interval.
@@ -163,6 +166,69 @@ def test_toy_pipeline_train_plan(monkeypatch, tmp_path):
             "ci95": {name: list(wilson(sum(solved[name]), 4)) for name in names},
             "paired_p": {"random/success_rate": paired_p(solved["success_rate"], solved["random/success_rate"])},
         }
+
+
+def test_execute_runs_every_plan_from_the_start_state():
+    world = ToyPlanningWorld(num_tasks=5, reach_steps=2, seed=1)
+    pos, oracle = world.start, []
+    for _ in range(2):
+        oracle.append(oracle_action(pos, world.goal))
+        pos = step(pos, oracle[-1])
+    plans = torch.stack([torch.zeros(5, 2, 2), torch.stack(oracle, dim=1), torch.zeros(5, 2, 2)], dim=1)
+    world.pos = torch.rand(5, 2)  # Where an earlier rollout left the world does not matter.
+    frames, distance = world.execute(plans)
+    away = (world.start - world.goal).norm(dim=-1)
+    assert torch.allclose(distance, torch.stack([away, torch.zeros(5), away], dim=1), atol=1e-6)
+    assert torch.equal(frames[:, 0], render(world.start, dtype=torch.uint8))
+    assert torch.equal(frames[:, 1], render(pos, dtype=torch.uint8)) and torch.equal(frames[:, 2], frames[:, 0])
+
+
+class _PositionModel(torch.nn.Module):
+    """A world model whose latent is the square's true position, with optional faults."""
+
+    history_size = 3
+
+    def __init__(self, mean, std, blind_encoder=False, reversed_actions=False):
+        super().__init__()
+        self.mean, self.std = mean, std
+        self.blind_encoder, self.reversed_actions = blind_encoder, reversed_actions
+
+    def encode_pixels(self, pixels):  # (B, T, 3, H, W) -> (B, T, 2)
+        square = pixels.mean(dim=2) > 0
+        axis = torch.arange(square.size(-1)) - 1.5  # The square is 4 pixels wide.
+        count = square.sum(dim=(-2, -1))
+        pos = torch.stack([(square.sum(-2) * axis).sum(-1), (square.sum(-1) * axis).sum(-1)], dim=-1)
+        pos = pos / count[..., None] / (square.size(-1) - 4)
+        return torch.zeros_like(pos) if self.blind_encoder else pos
+
+    def rollout(self, init_emb, action_seq):
+        states, raw = list(init_emb.unbind(dim=1)), action_seq * self.std + self.mean
+        assert raw[:, : self.history_size - 1].abs().max() < 1e-6  # At rest between the history's copies.
+        for action in raw[:, self.history_size - 1 :].unbind(dim=1):
+            action = -action if self.reversed_actions else action
+            states.append(states[-1] if self.blind_encoder else step(states[-1], action))
+        return torch.stack(states, dim=1)
+
+    def goal_cost(self, pred_emb, goal_emb):
+        return (pred_emb[:, :, -1] - goal_emb).square().sum(dim=-1)
+
+
+def test_rank_candidates_tells_an_encoder_fault_from_a_predictor_fault():
+    eval_plan = _load_recipe("eval_plan")
+    args = eval_plan.parse_args(["--env", "toy", "--ckpt", "x", "--rank-candidates", "16", "--size", "64"])
+    stats = {"mean": torch.tensor([0.3, -0.2]), "std": torch.tensor([0.5, 2.0])}
+
+    def rank(**fault):
+        world = ToyPlanningWorld(num_tasks=20, size=64, seed=0)
+        model = _PositionModel(stats["mean"], stats["std"], **fault)
+        out = eval_plan.rank_candidates(args, model, 64, stats, world, torch.device("cpu"))
+        return out["rank/predicted"], out["rank/realized"]
+
+    predicted, realized = rank()
+    assert predicted > 0.95 and realized > 0.95  # A frame shows the position to within half a pixel.
+    wrong, unchanged = rank(reversed_actions=True)
+    assert wrong < 0.4 and unchanged == realized
+    assert rank(blind_encoder=True) == (0.5, 0.5)
 
 
 def test_mpc_policy_maps_normalized_plans_back_to_actions():

@@ -530,11 +530,22 @@ def _as_data_mapping(
         mapped: dict[str, Any] = dict(cfg)
     elif dataclasses.is_dataclass(cfg) and not isinstance(cfg, type):
         mapped = {f.name: getattr(cfg, f.name) for f in dataclasses.fields(cfg)}
-        extra = mapped.pop("extra", None)
-        if isinstance(extra, Mapping):
-            mapped = {**extra, **mapped}
     else:
         raise TypeError(f"Expected Mapping or DataConfig, got {type(cfg).__name__}")
+    extra = mapped.pop("extra", None)
+    if extra:
+        invalid = ", ".join(f"data.extra.{key}" for key in sorted(extra))
+        valid = ", ".join(f"data.{f.name}" for f in dataclasses.fields(DataConfig) if f.name != "extra")
+        raise ValueError(
+            f"Unsupported settings for built-in datasets: {invalid}. Valid fields: {valid}."
+        )
+
+    # Leave modality-dependent defaults to the factory, also for serialized configs.
+    for key in ("num_samples", "num_classes", "image_key", "urls"):
+        if mapped.get(key) is None:
+            mapped.pop(key, None)
+    if mapped.get("label_key") == "":
+        mapped.pop("label_key")
     mapped.update(overrides)
     return mapped
 

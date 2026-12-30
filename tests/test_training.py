@@ -513,6 +513,29 @@ def test_make_grad_scaler_and_autocast_context_compat(monkeypatch):
         pass
 
 
+def test_resume_legacy_data_options_without_masking_changes():
+    from cleanjepa.configs import DataConfig, TrainConfig, to_dict
+    from cleanjepa.training import PRETRAIN_RESUME_FREE_KEYS, validate_pretrain_resume
+
+    fmt = "cleanjepa.pretrain_image/v1"
+    cfg = TrainConfig(data=DataConfig(source="synthetic", num_samples=12, seed=5))
+    saved = to_dict(cfg)
+    old_fields = {"source", "path", "batch_size", "num_workers", "frameskip", "split"}
+    saved["data"] = {k: saved["data"][k] for k in old_fields}
+    saved["data"]["extra"] = {"num_samples": 12, "seed": 5}
+    ckpt = {"format": fmt, "config": saved, "epoch": 1, "global_step": 10}
+    assert validate_pretrain_resume(ckpt, cfg, fmt, PRETRAIN_RESUME_FREE_KEYS) == (2, 10, None)
+    assert saved["data"]["extra"] == {"num_samples": 12, "seed": 5}
+    assert "seed" not in saved["data"]
+    cfg.data.num_samples = 13
+    with pytest.raises(SystemExit, match=r"data\.num_samples: 12 -> 13"):
+        validate_pretrain_resume(ckpt, cfg, fmt, PRETRAIN_RESUME_FREE_KEYS)
+    cfg.data.num_samples = 12
+    saved["data"]["extra"]["custom"] = 1
+    with pytest.raises(SystemExit, match=r"data\.extra\.custom"):
+        validate_pretrain_resume(ckpt, cfg, fmt, PRETRAIN_RESUME_FREE_KEYS)
+
+
 def test_validate_pretrain_resume_dataset_fingerprint_and_legacy():
     from cleanjepa.configs import TrainConfig, to_dict
     from cleanjepa.training import PRETRAIN_RESUME_FREE_KEYS, validate_pretrain_resume
