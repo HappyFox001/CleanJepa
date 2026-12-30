@@ -42,13 +42,12 @@ from torch import nn
 from torch.utils.data import DataLoader, Dataset
 
 from cleanjepa import (
-    VideoViTEncoder,
-    ViTEncoder,
-    build_encoder,
     import_encoder_modules,
     latent_diagnostics,
     pick_device,
 )
+from cleanjepa.configs import PredictorConfig, from_dict, typed_section
+from cleanjepa.models.multimodal import build_multimodal_model
 from cleanjepa.results import make_result, write_result
 from cleanjepa.retrieval import (
     encode_text_features,
@@ -59,59 +58,11 @@ from cleanjepa.retrieval import (
 from cleanjepa.training import json_safe, strip_compile_prefix
 
 
-def _build_multimodal_from_config(
-    cfg: Mapping[str, Any], tok_cfg: Mapping[str, Any] | None = None
-) -> nn.Module:
+def _build_multimodal_from_config(cfg: Mapping[str, Any]) -> nn.Module:
     """Rebuild `MultimodalJEPA` from a `cleanjepa.pretrain_multimodal/v1` config dict."""
-    from cleanjepa.models.multimodal import MultimodalJEPA, TextTransformerEncoder
-
-    enc_cfg = dict(cfg.get("encoder", {}))
-    pred_cfg = dict(cfg.get("predictor", {}))
-    pred_extra = dict(pred_cfg.get("extra", {}) or {})
-    obj_cfg = dict(cfg.get("objective", {}))
-    tok_meta = dict(tok_cfg or {})
-
-    vision_encoder = build_encoder(enc_cfg)
-    vocab_size = int(
-        pred_extra.get("text_vocab_size", tok_meta.get("vocab_size", 8192))
-    )
-    max_seq_len = int(
-        pred_extra.get("text_max_seq_len", tok_meta.get("max_length", 32))
-    )
-    text_embed_dim = int(pred_extra.get("text_embed_dim", pred_cfg.get("embed_dim", 256)))
-    text_depth = int(pred_extra.get("text_depth", 4))
-    text_heads = int(pred_extra.get("text_heads", 4))
-    pad_token_id = int(pred_extra.get("text_pad_token_id", tok_meta.get("pad_token_id", 0)))
-    norm_eps = float(pred_extra.get("norm_eps", 1e-6))
-
-    text_encoder = TextTransformerEncoder(
-        vocab_size=vocab_size,
-        max_seq_len=max_seq_len,
-        embed_dim=text_embed_dim,
-        depth=text_depth,
-        heads=text_heads,
-        norm_eps=norm_eps,
-        pad_token_id=pad_token_id,
-    )
-
-    latent_dim = int(pred_extra.get("latent_dim", pred_cfg.get("embed_dim", text_embed_dim)))
-    pred_dim = int(pred_cfg.get("pred_dim", latent_dim))
-    pred_depth = int(pred_cfg.get("depth", 4))
-    pred_heads = int(pred_cfg.get("heads", 4))
-    projector_hidden = int(pred_extra.get("projector_hidden", pred_cfg.get("mlp_dim", 1024)))
-    relu_out = bool(pred_extra.get("relu_out", str(obj_cfg.get("name", "")) == "rdmreg"))
-
-    return MultimodalJEPA(
-        vision_encoder=vision_encoder,
-        text_encoder=text_encoder,
-        latent_dim=latent_dim,
-        pred_dim=pred_dim,
-        pred_depth=pred_depth,
-        pred_heads=pred_heads,
-        projector_hidden=projector_hidden,
-        relu_out=relu_out,
-        norm_eps=norm_eps,
-    )
+    predictor = from_dict(PredictorConfig, typed_section(cfg["predictor"], PredictorConfig))
+    relu_out = cfg["objective"]["name"] == "rdmreg"
+    return build_multimodal_model(cfg["encoder"], predictor, relu_out=relu_out)
 
 
 def _build_tokenizer(tok_cfg: Mapping[str, Any] | None, vocab_size: int, max_length: int) -> Any:
@@ -169,7 +120,7 @@ def load_multimodal_checkpoint(
     else:
         state = payload["model"] if "model" in payload else payload["target"]
 
-    model = _build_multimodal_from_config(cfg, tok_cfg).to(device)
+    model = _build_multimodal_from_config(cfg).to(device)
     model.load_state_dict(strip_compile_prefix(state))
     model.eval()
     return model, cfg, tok_cfg
@@ -178,7 +129,6 @@ def load_multimodal_checkpoint(
 def make_random_baseline_model(
     model: nn.Module,
     model_cfg: Mapping[str, Any] | None,
-    tok_cfg: Mapping[str, Any] | None,
     device: torch.device,
     seed: int,
 ) -> nn.Module:
@@ -188,7 +138,7 @@ def make_random_baseline_model(
         torch.manual_seed(seed)
         if model_cfg and "encoder" in model_cfg:
             try:
-                rand_model = _build_multimodal_from_config(model_cfg, tok_cfg).to(device)
+                rand_model = _build_multimodal_from_config(model_cfg).to(device)
                 rand_model.eval()
                 return rand_model
             except (ImportError, KeyError, ValueError, TypeError):
@@ -212,81 +162,36 @@ def _build_synthetic_model(
     args: argparse.Namespace, device: torch.device
 ) -> tuple[nn.Module, dict[str, Any]]:
     """Build a tiny `MultimodalJEPA` for `--synthetic` runs without `--ckpt`."""
-    from cleanjepa.models.multimodal import MultimodalJEPA, TextTransformerEncoder
-
+    encoder: dict[str, Any] = {
+        "name": "vit",
+        "img_size": args.img_size,
+        "patch_size": args.patch_size,
+        "embed_dim": args.embed_dim,
+        "depth": args.depth,
+        "heads": args.heads,
+    }
     if args.synthetic_video:
-        vis_enc = VideoViTEncoder(
-            num_frames=args.num_frames,
-            img_size=args.img_size,
-            patch_size=args.patch_size,
-            tubelet_size=args.tubelet_size,
-            embed_dim=args.embed_dim,
-            depth=args.depth,
-            heads=args.heads,
+        encoder.update(
+            name="video_vit", num_frames=args.num_frames, tubelet_size=args.tubelet_size
         )
-        enc_cfg: dict[str, Any] = {
-            "name": "video_vit",
-            "num_frames": args.num_frames,
-            "tubelet_size": args.tubelet_size,
-            "img_size": args.img_size,
-            "patch_size": args.patch_size,
-            "embed_dim": args.embed_dim,
-            "depth": args.depth,
-            "heads": args.heads,
-        }
-    else:
-        vis_enc = ViTEncoder(
-            img_size=args.img_size,
-            patch_size=args.patch_size,
-            embed_dim=args.embed_dim,
-            depth=args.depth,
-            heads=args.heads,
-            use_cls_token=True,
-        )
-        enc_cfg = {
-            "name": "vit",
-            "img_size": args.img_size,
-            "patch_size": args.patch_size,
-            "embed_dim": args.embed_dim,
-            "depth": args.depth,
-            "heads": args.heads,
-            "use_cls_token": True,
-        }
-    txt_enc = TextTransformerEncoder(
-        vocab_size=args.vocab_size,
-        max_seq_len=args.max_length,
-        embed_dim=args.embed_dim,
-        depth=args.depth,
-        heads=args.heads,
-    )
-    model: nn.Module = MultimodalJEPA(
-        vision_encoder=vis_enc,
-        text_encoder=txt_enc,
-        latent_dim=args.embed_dim,
-        pred_dim=args.embed_dim,
-        pred_depth=args.depth,
-        pred_heads=args.heads,
-        projector_hidden=args.embed_dim * 2,
-    ).to(device)
     cfg: dict[str, Any] = {
-        "encoder": enc_cfg,
+        "encoder": encoder,
         "predictor": {
             "pred_dim": args.embed_dim,
             "depth": args.depth,
             "heads": args.heads,
             "mlp_dim": args.embed_dim * 2,
-            "extra": {
-                "latent_dim": args.embed_dim,
-                "text_vocab_size": args.vocab_size,
-                "text_max_seq_len": args.max_length,
-                "text_embed_dim": args.embed_dim,
-                "text_depth": args.depth,
-                "text_heads": args.heads,
-            },
+            "norm_eps": 1e-6,
+            "latent_dim": args.embed_dim,
+            "text_vocab_size": args.vocab_size,
+            "text_max_seq_len": args.max_length,
+            "text_embed_dim": args.embed_dim,
+            "text_depth": args.depth,
+            "text_heads": args.heads,
         },
+        "objective": {"name": "ema"},
     }
-    model.eval()
-    return model, cfg
+    return _build_multimodal_from_config(cfg).to(device).eval(), cfg
 
 
 def _build_eval_dataset(
@@ -617,7 +522,7 @@ def main(argv: list[str] | None = None) -> dict[str, object]:
 
     model_metrics = _evaluate_one_model(model, loader, device, args, prompts, tokenizer)
     rand_model = make_random_baseline_model(
-        model, model_cfg, tok_cfg, device=device, seed=args.seed + 1
+        model, model_cfg, device=device, seed=args.seed + 1
     )
     rand_metrics = _evaluate_one_model(rand_model, loader, device, args, prompts, tokenizer)
 

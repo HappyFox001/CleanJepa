@@ -5,6 +5,7 @@ Built-in predictors:
   - `ar`: `ARPredictor` (causal autoregressive CLS predictor with AdaLN-zero conditioning)
   - `token`: `TokenPredictor` (joint or factorized spatiotemporal patch-token predictor)
   - `ac`: `ACPredictor` (V-JEPA 2-AC block-causal 3D RoPE action-conditioned predictor)
+  - `cross_modal`: `CrossModalPredictor` (VL-JEPA context-to-target modality predictor)
 """
 
 from __future__ import annotations
@@ -15,9 +16,11 @@ from typing import Any
 
 from torch import nn
 
+from cleanjepa.configs.io import flat_section, reject_extra, typed_section
 from cleanjepa.configs.schema import PredictorConfig
 from cleanjepa.models.ac_predictor import ACPredictor
 from cleanjepa.models.masked_predictor import MaskedPredictor
+from cleanjepa.models.multimodal import CrossModalPredictor
 from cleanjepa.models.predictor import ARPredictor, TokenPredictor
 
 PredictorBuilder = Callable[[Mapping[str, object]], nn.Module]
@@ -25,40 +28,17 @@ PredictorBuilder = Callable[[Mapping[str, object]], nn.Module]
 PREDICTORS: dict[str, PredictorBuilder] = {}
 
 
-def _as_predictor_mapping(cfg: Mapping[str, object] | PredictorConfig) -> Mapping[str, object]:
+def predictor_settings(cfg: Mapping[str, object] | PredictorConfig) -> dict[str, Any]:
+    """Flatten a predictor config, or the predictor section of a saved one, for its builder."""
     if isinstance(cfg, Mapping):
-        extra = cfg.get("extra")
-        if isinstance(extra, Mapping):
-            merged: dict[str, Any] = dict(extra)
-            merged.update({k: v for k, v in cfg.items() if k != "extra"})
-            if str(merged.get("predictor", merged.get("name", "masked"))) == "masked":
-                if "grid_size" in extra:
-                    merged["grid_size"] = extra["grid_size"]
-                elif (
-                    merged.get("grid_size") == PredictorConfig.grid_size
-                    and "num_tokens" in merged
-                    and PredictorConfig.grid_size * PredictorConfig.grid_size
-                    != int(merged["num_tokens"])
-                ):
-                    merged["grid_size"] = None
-            return merged
-        return cfg
+        if "extra" not in cfg:
+            return dict(cfg)
+        if cfg.get("predictor", cfg.get("name", "masked")) in _BUILTIN_PREDICTORS:
+            cfg = typed_section(cfg, PredictorConfig)
+        return flat_section(cfg)
     if dataclasses.is_dataclass(cfg) and not isinstance(cfg, type):
-        raw: dict[str, Any] = {f.name: getattr(cfg, f.name) for f in dataclasses.fields(cfg)}
-        extra = raw.pop("extra", {}) or {}
-        mapped: dict[str, Any] = {**extra, **raw}
-        mapped["predictor"] = mapped.get("name", "masked")
-        if mapped["predictor"] == "masked":
-            if "grid_size" in extra:
-                mapped["grid_size"] = extra["grid_size"]
-            elif (
-                isinstance(cfg, PredictorConfig)
-                and cfg.grid_size == PredictorConfig.grid_size
-                and cfg.grid_size * cfg.grid_size != cfg.num_tokens
-            ):
-                # PredictorConfig.grid_size defaults to 14 for ACPredictor; avoid rejecting shrunk
-                # MaskedPredictor configs that did not set grid_size explicitly.
-                mapped["grid_size"] = None
+        mapped = flat_section({f.name: getattr(cfg, f.name) for f in dataclasses.fields(cfg)})
+        mapped["predictor"] = cfg.name
         return mapped
     raise TypeError(f"Expected Mapping or PredictorConfig, got {type(cfg).__name__}")
 
@@ -81,12 +61,19 @@ def list_predictors() -> list[str]:
 
 
 def build_predictor(cfg: Mapping[str, object] | PredictorConfig) -> nn.Module:
-    """Build the predictor named by `cfg["predictor"]` / `PredictorConfig.name` (default "masked")."""
-    mapping = _as_predictor_mapping(cfg)
+    """Build the predictor named by `cfg["predictor"]` / `PredictorConfig.name` (default "masked").
+
+    Raises:
+        ValueError: the name is not registered, the builder's config keys are missing, or
+            `PredictorConfig.extra` keys are given to a built-in predictor.
+    """
+    mapping = predictor_settings(cfg)
     name = str(mapping.get("predictor", mapping.get("name", "masked")))
     builder = PREDICTORS.get(name)
     if builder is None:
         raise ValueError(f"Unknown predictor {name!r}; registered predictors are {sorted(PREDICTORS)}.")
+    if name in _BUILTIN_PREDICTORS and isinstance(cfg, PredictorConfig):
+        reject_extra("predictor", cfg)
     try:
         return builder(mapping)
     except KeyError as error:
@@ -164,7 +151,30 @@ def _build_ac(cfg: Mapping[str, object]) -> nn.Module:
     )
 
 
+def _build_cross_modal(cfg: Mapping[str, object]) -> nn.Module:
+    raw_ctx = cfg.get("context_dim")
+    if raw_ctx is None:
+        raw_ctx = cfg.get("enc_dim")
+    if raw_ctx is None:
+        raw_ctx = cfg["embed_dim"]
+    context_dim = int(raw_ctx)
+    target_dim = int(cfg.get("target_dim", cfg.get("latent_dim", context_dim)))
+    return CrossModalPredictor(
+        context_dim=context_dim,
+        target_dim=target_dim,
+        pred_dim=int(cfg.get("pred_dim", 256)),
+        depth=int(cfg.get("depth", 4)),
+        heads=int(cfg.get("heads", 4)),
+        num_query_tokens=int(cfg.get("num_query_tokens", 1)),
+        mlp_ratio=float(cfg.get("mlp_ratio", 4.0)),
+        dropout=float(cfg.get("dropout", 0.0)),
+        norm_eps=float(cfg.get("norm_eps", 1e-6)),
+    )
+
+
 register_predictor("masked", _build_masked)
 register_predictor("ar", _build_ar)
 register_predictor("token", _build_token)
 register_predictor("ac", _build_ac)
+register_predictor("cross_modal", _build_cross_modal)
+_BUILTIN_PREDICTORS = frozenset(PREDICTORS)

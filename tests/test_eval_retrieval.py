@@ -401,6 +401,7 @@ def test_eval_retrieval_loads_checkpoint_and_dispatches_build_multimodal_dataset
                 "text_depth": 1,
                 "text_heads": 2,
                 "text_pad_token_id": 0,
+                "norm_eps": 1e-6,
             },
         },
         "objective": {"name": "ema"},
@@ -408,9 +409,9 @@ def test_eval_retrieval_loads_checkpoint_and_dispatches_build_multimodal_dataset
     tok_cfg = {"type": "simple_hash", "vocab_size": 256, "max_length": 12, "pad_token_id": 0}
 
     torch.manual_seed(1)
-    online = eval_retrieval._build_multimodal_from_config(cfg, tok_cfg)
+    online = eval_retrieval._build_multimodal_from_config(cfg)
     torch.manual_seed(2)
-    target = eval_retrieval._build_multimodal_from_config(cfg, tok_cfg)
+    target = eval_retrieval._build_multimodal_from_config(cfg)
 
     ckpt_path = tmp_path / "mm_epoch_01.pt"
     torch.save(

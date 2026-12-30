@@ -218,7 +218,8 @@ def resolve_config(cfg: TrainConfig) -> TrainConfig:
             )
         num_patches: int | None = None
         if cfg.encoder.name == "vit":
-            cfg.encoder.extra.setdefault("use_cls_token", False)
+            if cfg.encoder.use_cls_token is None:
+                cfg.encoder.use_cls_token = False
             if cfg.encoder.img_size % cfg.encoder.patch_size != 0:
                 raise ValueError(
                     f"encoder.img_size ({cfg.encoder.img_size}) must be divisible by "
@@ -240,15 +241,14 @@ def resolve_config(cfg: TrainConfig) -> TrainConfig:
             if cfg.masking.fixed_target_len is None:
                 cfg.masking.fixed_target_len = default_mb
         cfg.predictor.embed_dim = cfg.encoder.embed_dim
-        cfg.predictor.extra.setdefault("independent_targets", False)
     else:
         if cfg.objective.name == "ema":
             raise ValueError(
                 "Multi-view mode (LeJEPA) uses anti-collapse regularizers ('sigreg', 'rdmreg', "
                 "'vicreg') with NO EMA target encoder; got objective.name='ema'."
             )
-        if cfg.encoder.name == "vit":
-            cfg.encoder.extra.setdefault("use_cls_token", True)
+        if cfg.encoder.name == "vit" and cfg.encoder.use_cls_token is None:
+            cfg.encoder.use_cls_token = True
         if cfg.objective.name == "dino":
             if not cfg.objective.use_projector:
                 raise ValueError("objective.name='dino' requires objective.use_projector=true.")
@@ -614,7 +614,7 @@ def validate(
 
     is_masked = cfg.masking.name == "multiblock_2d"
     is_dino = (not is_masked) and (cfg.objective.name == "dino")
-    independent_targets = bool(cfg.predictor.extra.get("independent_targets", False))
+    independent_targets = cfg.predictor.independent_targets
     use_cls = bool(getattr(encoder, "use_cls_token", True))
 
     modules_to_eval = [
@@ -753,8 +753,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         enable_fast_math()
         device = dist_device if distributed else pick_device(cfg.system.device)
         use_amp, amp_dtype, use_scaler = resolve_amp(cfg.system.amp, device)
-        strategy = str(cfg.encoder.extra.get("dist_strategy", "ddp")).lower()
-        grad_checkpointing = bool(cfg.encoder.extra.get("grad_checkpointing", False))
+        strategy = cfg.system.dist_strategy
 
         if distributed and cfg.data.batch_size % world_size != 0:
             raise SystemExit(
@@ -903,7 +902,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             distributed=distributed,
             strategy=strategy,
             mp_dtype=mp_dtype,
-            grad_checkpointing=grad_checkpointing,
+            grad_checkpointing=cfg.system.grad_checkpointing,
+            grad_checkpointing_every_n=cfg.system.grad_checkpointing_every_n,
             static_graph=True,
             fp8=use_fp8,
             fp8_recipe=cfg.system.fp8_recipe,
@@ -915,7 +915,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                 distributed=distributed,
                 strategy=strategy,
                 mp_dtype=mp_dtype,
-                grad_checkpointing=grad_checkpointing,
+                grad_checkpointing=cfg.system.grad_checkpointing,
+                grad_checkpointing_every_n=cfg.system.grad_checkpointing_every_n,
                 fp8=use_fp8,
                 fp8_recipe=cfg.system.fp8_recipe,
             )
@@ -976,7 +977,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             "dataset_fingerprint": data_fp,
         }
 
-        independent_targets = bool(cfg.predictor.extra.get("independent_targets", False))
+        independent_targets = cfg.predictor.independent_targets
 
         for epoch in range(start_epoch, cfg.epochs + 1):
             epoch_seed = seed_epoch(cfg.system.seed, epoch, shuffle_rng)

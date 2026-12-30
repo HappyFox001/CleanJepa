@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 import torch
-from helpers import _load_recipe
+from helpers import _load_recipe, _record_checkpointing
 
 from cleanjepa import (
     MultimodalJEPA,
@@ -18,7 +18,13 @@ from cleanjepa import (
     ViTEncoder,
     from_pretrained,
 )
-from cleanjepa.configs import TrainConfig, load_config
+from cleanjepa.configs import (
+    DataConfig,
+    ObjectiveConfig,
+    PredictorConfig,
+    TrainConfig,
+    load_config,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -63,17 +69,17 @@ def _tiny_vljepa_args(
         "--predictor.mlp_dim",
         "64",
         "--set",
-        "predictor.extra.latent_dim=32",
+        "predictor.latent_dim=32",
         "--set",
-        "predictor.extra.text_embed_dim=32",
+        "predictor.text_embed_dim=32",
         "--set",
-        "predictor.extra.text_depth=1",
+        "predictor.text_depth=1",
         "--set",
-        "predictor.extra.text_heads=4",
+        "predictor.text_heads=4",
         "--set",
-        "predictor.extra.text_vocab_size=256",
+        "predictor.text_vocab_size=256",
         "--set",
-        "predictor.extra.text_max_seq_len=16",
+        "predictor.text_max_seq_len=16",
         "--objective.num_proj",
         "32",
         "--optim.warmup_epochs",
@@ -194,13 +200,23 @@ def test_vljepa_preset_loads_and_validates() -> None:
     assert cfg.objective.name == "sigreg"
     assert cfg.optim.optimizer == "muon"
     assert cfg.optim.schedule == "wsd"
-    assert cfg.predictor.extra["latent_dim"] == 256
-    assert cfg.predictor.extra["text_vocab_size"] == 8192
-    assert cfg.predictor.extra["bidirectional"] is True
-    assert cfg.encoder.extra["grad_checkpointing"] is False
+    assert cfg.predictor.latent_dim == 256
+    assert cfg.predictor.text_vocab_size == 8192
+    assert cfg.predictor.bidirectional is True
+    assert cfg.system.grad_checkpointing is False
     assert cfg.objective.align_weight == 0.0
     assert cfg.objective.align_temp == 0.07
     assert cfg.objective.align_learnable_temp is False
+
+    # Unset sizes follow the predictor width, and an explicit one is kept.
+    for latent_dim, expected in ((None, (128, 128, 1e-6)), (64, (64, 64, 1e-6))):
+        cfg = TrainConfig(
+            data=DataConfig(source="synthetic"),
+            objective=ObjectiveConfig(name="sigreg"),
+            predictor=PredictorConfig(pred_dim=128, heads=4, latent_dim=latent_dim),
+        )
+        predictor = mod.resolve_config(cfg).predictor
+        assert (predictor.latent_dim, predictor.text_embed_dim, predictor.norm_eps) == expected
 
     bad_obj = TrainConfig()
     bad_obj.objective.name = "dsreg"
@@ -283,20 +299,26 @@ def test_pretrain_multimodal_ema_adamw_end_to_end(tmp_path: Path) -> None:
     assert all(math.isfinite(float(r["align_loss"])) for r in rows)
 
 
-def test_pretrain_multimodal_activation_checkpointing_parity(tmp_path: Path) -> None:
+def test_pretrain_multimodal_activation_checkpointing_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     mod = _load_recipe("pretrain_multimodal")
+    checkpointed = _record_checkpointing(monkeypatch)
     plain_dir = tmp_path / "plain"
     ckpt_dir = tmp_path / "grad_ckpt"
 
     mod.main(_tiny_vljepa_args(plain_dir, epochs=1))
+    assert checkpointed == []
     mod.main(
         _tiny_vljepa_args(
             ckpt_dir,
-            "--set",
-            "encoder.extra.grad_checkpointing=true",
+            "--system.grad_checkpointing",
+            "--system.grad_checkpointing_every_n",
+            "2",
             epochs=1,
         )
     )
+    assert checkpointed == [2]
 
     plain_state = torch.load(plain_dir / "epoch_01.pt", map_location="cpu")["model"]
     ckpt_state = torch.load(ckpt_dir / "epoch_01.pt", map_location="cpu")["model"]
@@ -417,17 +439,17 @@ def _tiny_video_vljepa_args(
         "--predictor.mlp_dim",
         "32",
         "--set",
-        "predictor.extra.latent_dim=16",
+        "predictor.latent_dim=16",
         "--set",
-        "predictor.extra.text_embed_dim=16",
+        "predictor.text_embed_dim=16",
         "--set",
-        "predictor.extra.text_depth=1",
+        "predictor.text_depth=1",
         "--set",
-        "predictor.extra.text_heads=4",
+        "predictor.text_heads=4",
         "--set",
-        "predictor.extra.text_vocab_size=128",
+        "predictor.text_vocab_size=128",
         "--set",
-        "predictor.extra.text_max_seq_len=8",
+        "predictor.text_max_seq_len=8",
         "--objective.num_proj",
         "16",
         "--optim.warmup_epochs",

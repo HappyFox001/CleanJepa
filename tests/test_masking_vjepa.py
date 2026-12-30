@@ -95,7 +95,7 @@ def test_vjepa_presets_and_two_group_masker() -> None:
 
     cfg = load_config(TrainConfig, REPO_ROOT / "configs" / "vjepa_vit_l_groups.yaml")
     assert from_dict(TrainConfig, to_dict(cfg)) == cfg
-    assert cfg.encoder.extra["uniform_power"] is True and cfg.system.seed == 234
+    assert cfg.encoder.uniform_power is True and cfg.system.seed == 234
     assert cfg.predictor.heads == 16 and cfg.predictor.num_mask_tokens == 2
     assert cfg.save_dir == "runs/vjepa_vit_l_groups"
     keys = {"num_blocks", "spatial_scale", "temporal_scale", "aspect_ratio"}

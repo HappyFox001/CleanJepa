@@ -1,13 +1,13 @@
 """Unified Multimodal Vision-Language JEPA pretraining recipe (VL-JEPA / LeJEPA / Muon + WSD).
 
-Composes orthogonal CleanJepa primitives (`build_encoder`, `TextTransformerEncoder`,
-`MultimodalJEPA`, `build_multimodal_dataset`, `build_objective`, `build_optimizer`,
-`build_lr_schedule`, `apply_activation_checkpointing`) using typed `TrainConfig` YAML presets and
-dotted CLI overrides (`parse_config_cli`) around a flat, explicit PyTorch training loop:
+Composes orthogonal CleanJepa primitives (`build_multimodal_model`, `build_multimodal_dataset`,
+`build_objective`, `build_optimizer`, `make_lr_schedule`, `wrap_distributed`) using typed
+`TrainConfig` YAML presets and dotted CLI overrides (`parse_config_cli`) around a flat, explicit
+PyTorch training loop:
 
   1. **Anti-Collapse Multimodal JEPA** (`objective.name=sigreg|rdmreg|vicreg|visreg|svreg`, default):
      Predicts target-modality latent embeddings via `CrossModalPredictor` (vision -> text and
-     optionally text -> vision when `predictor.extra.bidirectional=true`) with NO EMA and NO
+     optionally text -> vision when `predictor.bidirectional=true`) with NO EMA and NO
      stop-gradient, while preventing collapse in both vision and text latent spaces via `SIGReg`
      (LeJEPA, Balestriero & LeCun, 2025), `RDMReg` (Rectified LpJEPA, non-negative `relu_out`),
      or `VICReg` (Bardes et al., 2022).
@@ -34,8 +34,8 @@ Differences from official VL-JEPA (Meta FAIR, 2025):
   - Supports bidirectional cross-modal latent prediction (`vision -> text` and `text -> vision`)
     and non-EMA anti-collapse objectives (`SIGReg`, `RDMReg`, `VICReg`) alongside `EMAEncoder`.
   - Runs an explicit PyTorch loop (CPU/CUDA/MPS) with optional `torchrun` DDP / FSDP2
-    (`encoder.extra.dist_strategy=ddp|fsdp2`), activation checkpointing
-    (`encoder.extra.grad_checkpointing=true`), Muon + WSD, in-batch held-out retrieval
+    (`system.dist_strategy=ddp|fsdp2`), activation checkpointing
+    (`system.grad_checkpointing=true`), Muon + WSD, in-batch held-out retrieval
     (`val_i2t_r1`, `val_t2i_r1`) logging, and final-epoch `cleanjepa/v2` `save_pretrained` export
     of the trained vision encoder into `<save_dir>/pretrained`.
 
@@ -54,9 +54,9 @@ Examples:
       --encoder.img_size 32 --encoder.patch_size 8 --encoder.embed_dim 32 \\
       --encoder.depth 1 --encoder.heads 4 --predictor.pred_dim 32 --predictor.depth 1 \\
       --predictor.heads 4 --predictor.mlp_dim 64 \\
-      --set predictor.extra.latent_dim=32 --set predictor.extra.text_embed_dim=32 \\
-      --set predictor.extra.text_depth=1 --set predictor.extra.text_heads=4 \\
-      --set predictor.extra.text_vocab_size=256 --set predictor.extra.text_max_seq_len=16 \\
+      --set predictor.latent_dim=32 --set predictor.text_embed_dim=32 \\
+      --set predictor.text_depth=1 --set predictor.text_heads=4 \\
+      --set predictor.text_vocab_size=256 --set predictor.text_max_seq_len=16 \\
       --objective.num_proj 32 --system.amp none --epochs 2 --save_dir runs/smoke_vljepa
 """
 
@@ -77,7 +77,6 @@ from torch.utils.data.distributed import DistributedSampler
 
 from cleanjepa import (
     EMAEncoder,
-    build_encoder,
     build_objective,
     enable_fast_math,
     eval_mode,
@@ -98,13 +97,12 @@ from cleanjepa.configs import (
 )
 from cleanjepa.data.multimodal import SimpleHashTokenizer, build_multimodal_dataset
 from cleanjepa.distributed import all_gather_with_grad, cleanup_distributed, init_distributed
-from cleanjepa.models.multimodal import MultimodalJEPA, TextTransformerEncoder
+from cleanjepa.models.multimodal import build_multimodal_model
 from cleanjepa.optim import (
     apply_lr_wd,
     build_optimizer,
     linear_ema_momentum,
 )
-from cleanjepa.systems import apply_activation_checkpointing
 from cleanjepa.training import (
     PRETRAIN_RESUME_FREE_KEYS,
     append_jsonl,
@@ -156,27 +154,14 @@ def resolve_config(cfg: TrainConfig) -> TrainConfig:
             f"(got {cfg.data.source!r})."
         )
 
-    cfg.encoder.extra.setdefault("grad_checkpointing", False)
-    cfg.encoder.extra.setdefault("grad_checkpointing_every_n", 1)
-    dist_strategy = str(cfg.encoder.extra.get("dist_strategy", "ddp")).lower()
-    if dist_strategy not in ("ddp", "fsdp2"):
-        raise ValueError(
-            f"Unsupported encoder.extra.dist_strategy {dist_strategy!r}; "
-            "expected 'ddp' or 'fsdp2'."
-        )
-    cfg.encoder.extra["dist_strategy"] = dist_strategy
-    cfg.predictor.embed_dim = cfg.encoder.embed_dim
-
-    p_extra = cfg.predictor.extra
-    p_extra["latent_dim"] = int(p_extra.get("latent_dim", cfg.predictor.pred_dim or 256))
-    p_extra["text_vocab_size"] = int(p_extra.get("text_vocab_size", 8192))
-    p_extra["text_max_seq_len"] = int(p_extra.get("text_max_seq_len", 32))
-    p_extra["text_embed_dim"] = int(p_extra.get("text_embed_dim", p_extra["latent_dim"]))
-    p_extra["text_depth"] = int(p_extra.get("text_depth", 4))
-    p_extra["text_heads"] = int(p_extra.get("text_heads", 4))
-    p_extra["text_pad_token_id"] = int(p_extra.get("text_pad_token_id", 0))
-    p_extra["bidirectional"] = bool(p_extra.get("bidirectional", True))
-    p_extra["norm_eps"] = float(p_extra.get("norm_eps", 1e-6))
+    predictor = cfg.predictor
+    predictor.embed_dim = cfg.encoder.embed_dim
+    if predictor.latent_dim is None:
+        predictor.latent_dim = predictor.pred_dim
+    if predictor.text_embed_dim is None:
+        predictor.text_embed_dim = predictor.latent_dim
+    if predictor.norm_eps is None:
+        predictor.norm_eps = 1e-6
 
     # Direct global alignment from X-JEPA (arXiv/AACL 2026, DOI 10.18653/2026.aacl-long.232):
     # a small symmetric InfoNCE on pooled vision/text features. Default 0 keeps the previous
@@ -188,43 +173,17 @@ def resolve_config(cfg: TrainConfig) -> TrainConfig:
     if cfg.objective.align_temp <= 0:
         raise ValueError(f"objective.align_temp must be > 0, got {cfg.objective.align_temp}.")
 
-    if p_extra["text_embed_dim"] % p_extra["text_heads"] != 0:
+    if predictor.text_embed_dim % predictor.text_heads != 0:
         raise ValueError(
-            f"text_embed_dim ({p_extra['text_embed_dim']}) must be divisible by "
-            f"text_heads ({p_extra['text_heads']})."
+            f"predictor.text_embed_dim ({predictor.text_embed_dim}) must be divisible by "
+            f"predictor.text_heads ({predictor.text_heads})."
         )
-    if cfg.predictor.pred_dim % cfg.predictor.heads != 0:
+    if predictor.pred_dim % predictor.heads != 0:
         raise ValueError(
-            f"predictor.pred_dim ({cfg.predictor.pred_dim}) must be divisible by "
-            f"predictor.heads ({cfg.predictor.heads})."
+            f"predictor.pred_dim ({predictor.pred_dim}) must be divisible by "
+            f"predictor.heads ({predictor.heads})."
         )
     return cfg
-
-
-def build_multimodal_model(cfg: TrainConfig) -> MultimodalJEPA:
-    """Build `MultimodalJEPA` (vision + text encoders and cross-modal predictors) from `cfg`."""
-    vision_encoder = build_encoder(cfg.encoder)
-    p_extra = cfg.predictor.extra
-    text_encoder = TextTransformerEncoder(
-        vocab_size=int(p_extra["text_vocab_size"]),
-        max_seq_len=int(p_extra["text_max_seq_len"]),
-        embed_dim=int(p_extra["text_embed_dim"]),
-        depth=int(p_extra["text_depth"]),
-        heads=int(p_extra["text_heads"]),
-        norm_eps=float(p_extra["norm_eps"]),
-        pad_token_id=int(p_extra["text_pad_token_id"]),
-    )
-    return MultimodalJEPA(
-        vision_encoder=vision_encoder,
-        text_encoder=text_encoder,
-        latent_dim=int(p_extra["latent_dim"]),
-        pred_dim=cfg.predictor.pred_dim,
-        pred_depth=cfg.predictor.depth,
-        pred_heads=cfg.predictor.heads,
-        projector_hidden=cfg.predictor.mlp_dim,
-        relu_out=(cfg.objective.name == "rdmreg"),
-        norm_eps=float(p_extra["norm_eps"]),
-    )
 
 
 def make_datasets(
@@ -232,14 +191,13 @@ def make_datasets(
     tokenizer: SimpleHashTokenizer,
 ) -> tuple[Dataset[Any], Dataset[Any] | None]:
     """Build training and optional held-out validation multimodal datasets."""
-    p_extra = cfg.predictor.extra
     ds_kwargs: dict[str, object] = {
         "img_size": cfg.encoder.img_size,
         "num_frames": cfg.encoder.num_frames,
         "frame_stride": cfg.data.frameskip,
         "tokenizer": tokenizer,
-        "vocab_size": int(p_extra["text_vocab_size"]),
-        "max_length": int(p_extra["text_max_seq_len"]),
+        "vocab_size": cfg.predictor.text_vocab_size,
+        "max_length": cfg.predictor.text_max_seq_len,
     }
     train_ds = build_multimodal_dataset(cfg.data, **ds_kwargs)
     if cfg.eval_every <= 0 or isinstance(train_ds, IterableDataset):
@@ -531,7 +489,7 @@ def validate(
     cuda_rng_state = torch.cuda.get_rng_state(device) if device.type == "cuda" else None
     torch.manual_seed(0)
 
-    bidirectional = bool(cfg.predictor.extra.get("bidirectional", True))
+    bidirectional = cfg.predictor.bidirectional
     modules_to_eval = [m for m in (model, ema) if m is not None]
     total_samples = 0
     sum_loss = 0.0
@@ -624,7 +582,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     rank, world_size, dist_device = init_distributed()
     distributed = world_size > 1
     is_main = rank == 0
-    dist_strategy = str(cfg.encoder.extra.get("dist_strategy", "ddp")).lower()
+    dist_strategy = cfg.system.dist_strategy
 
     try:
         if cfg.data.batch_size % world_size != 0:
@@ -639,11 +597,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         device = dist_device if distributed else pick_device(cfg.system.device)
         use_amp, amp_dtype, use_scaler = resolve_amp(cfg.system.amp, device)
 
-        p_extra = cfg.predictor.extra
         tokenizer = SimpleHashTokenizer(
-            vocab_size=int(p_extra["text_vocab_size"]),
-            max_length=int(p_extra["text_max_seq_len"]),
-            pad_token_id=int(p_extra["text_pad_token_id"]),
+            vocab_size=cfg.predictor.text_vocab_size,
+            max_length=cfg.predictor.text_max_seq_len,
+            pad_token_id=cfg.predictor.text_pad_token_id,
         )
         tokenizer_meta = {
             "type": "simple_hash",
@@ -706,7 +663,9 @@ def main(argv: Sequence[str] | None = None) -> None:
                 pin_memory=pin_memory,
             )
 
-        raw_model: nn.Module = build_multimodal_model(cfg).to(device)
+        raw_model: nn.Module = build_multimodal_model(
+            cfg.encoder, cfg.predictor, relu_out=(cfg.objective.name == "rdmreg")
+        ).to(device)
         objective = build_objective(cfg.objective, online_encoder=raw_model).to(device)
         ema: EMAEncoder | None = objective if isinstance(objective, EMAEncoder) else None
         logit_scale_mod: LogitScale | None = (
@@ -714,7 +673,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             if cfg.objective.align_learnable_temp
             else None
         )
-        bidirectional = bool(p_extra["bidirectional"])
+        bidirectional = cfg.predictor.bidirectional
         total_steps = cfg.epochs * steps_per_epoch
 
         data_fp = dataset_fingerprint(
@@ -745,10 +704,6 @@ def main(argv: Sequence[str] | None = None) -> None:
                 logit_scale_mod.load_state_dict(ckpt["logit_scale"])
             resume_ckpt = ckpt
 
-        grad_ckpt = bool(cfg.encoder.extra.get("grad_checkpointing", False))
-        every_n = int(cfg.encoder.extra.get("grad_checkpointing_every_n", 1))
-        if grad_ckpt and every_n != 1:
-            apply_activation_checkpointing(raw_model, every_n=every_n, use_reentrant=False)
         mp_dtype = amp_dtype if (use_amp and dist_strategy == "fsdp2") else None
         model = wrap_distributed(
             raw_model,
@@ -756,7 +711,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             distributed=distributed,
             strategy=dist_strategy,
             mp_dtype=mp_dtype,
-            grad_checkpointing=grad_ckpt and every_n == 1,
+            grad_checkpointing=cfg.system.grad_checkpointing,
+            grad_checkpointing_every_n=cfg.system.grad_checkpointing_every_n,
             find_unused_parameters=(not bidirectional or ema is not None),
             fp8=(cfg.system.amp == "fp8"),
             fp8_recipe=cfg.system.fp8_recipe,

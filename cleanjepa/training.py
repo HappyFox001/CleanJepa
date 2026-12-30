@@ -35,9 +35,9 @@ PRETRAIN_RESUME_FREE_KEYS: frozenset[str] = frozenset(
         "data.num_workers",
         "system.compile",
         "system.device",
-        "encoder.extra.grad_checkpointing",
-        "encoder.extra.grad_checkpointing_every_n",
-        "encoder.extra.dist_strategy",
+        "system.grad_checkpointing",
+        "system.grad_checkpointing_every_n",
+        "system.dist_strategy",
     }
 )
 
@@ -74,7 +74,13 @@ def json_safe(value: Any) -> Any:
 
 
 def validate_pretrain_config(cfg: Any) -> None:
-    """Validate common pretraining hyperparameters (epochs, batch size, optimizer, LR/WSD schedule)."""
+    """Validate common pretraining settings (batch size, system, predictor, optimizer, schedule)."""
+    from cleanjepa.configs.io import reject_extra
+    from cleanjepa.models.predictors import _BUILTIN_PREDICTORS
+
+    # Multi-view and multimodal runs never pass this section to `build_predictor`.
+    if cfg.predictor.name in _BUILTIN_PREDICTORS:
+        reject_extra("predictor", cfg.predictor)
     if cfg.epochs < 1:
         raise ValueError(f"epochs must be >= 1, got {cfg.epochs}")
     if cfg.data.batch_size < 1:
@@ -90,6 +96,11 @@ def validate_pretrain_config(cfg: Any) -> None:
         raise ValueError(
             f"Unsupported system.fp8_recipe {fp8_recipe!r}; expected 'tensorwise', 'rowwise', "
             "or 'rowwise_with_gw_hp'."
+        )
+    if cfg.system.dist_strategy not in ("ddp", "fsdp2"):
+        raise ValueError(
+            f"Unsupported system.dist_strategy {cfg.system.dist_strategy!r}; "
+            "expected 'ddp' or 'fsdp2'."
         )
     if cfg.optim.optimizer not in ("adamw", "muon", "lars"):
         raise ValueError(
@@ -144,25 +155,55 @@ def _typed_saved_config(saved: Mapping[str, Any]) -> dict[str, Any]:
     Older checkpoints store settings in `extra` that have typed fields now, and a setting missing
     there too was trained with today's default.
     """
-    from cleanjepa.configs import TrainConfig, to_dict
+    from cleanjepa.configs import (
+        DataConfig,
+        EncoderConfig,
+        MaskingConfig,
+        ObjectiveConfig,
+        PredictorConfig,
+        TrainConfig,
+        to_dict,
+        typed_section,
+    )
+    from cleanjepa.masking import _BUILTIN_MASKERS
+    from cleanjepa.models.encoders import _BUILTIN_ENCODERS
+    from cleanjepa.models.predictors import _BUILTIN_PREDICTORS
+    from cleanjepa.regularizers.registry import _BUILTIN_OBJECTIVES
 
     defaults = to_dict(TrainConfig())
-    saved = {**saved, "system": {"fp8_recipe": "tensorwise", **saved.get("system", {})}}
+    saved = dict(saved)
     if "steps_per_epoch" not in saved:  # Saved before the objective settings had typed fields.
         objective = dict(saved.get("objective", {}))
-        # A typed field used to win over an `extra` key of the same name.
-        extra = {k: v for k, v in objective.get("extra", {}).items() if k not in objective}
+        extra = dict(objective.get("extra", {}))
         if "proj_dim" in extra:  # The run had a projector, and only DINO recorded these two.
             extra = {"use_bn": True, "cosine_out": False, **extra}
         saved["steps_per_epoch"] = extra.pop("steps_per_epoch", defaults["steps_per_epoch"])
         wsd = {k: extra.pop(k, v) for k, v in defaults["optim"].items() if k.startswith("wsd_")}
         saved["optim"] = {**saved.get("optim", {}), **wsd}
         saved["objective"] = {**objective, "extra": extra}
-    for name in ("data", "masking", "objective"):
-        section = dict(saved.get(name, {}))
-        extra = dict(section.get("extra", {}))
-        moved = {k: extra.pop(k) for k in list(extra) if k in defaults[name] and k not in section}
-        saved[name] = {**defaults[name], **section, **moved, "extra": extra}
+    system = saved.get("system", {})
+    if "dist_strategy" not in system:  # Saved before the encoder settings had typed fields.
+        moved = ("dist_strategy", "grad_checkpointing", "grad_checkpointing_every_n")
+        encoder = dict(saved.get("encoder", {}))
+        extra = dict(encoder.get("extra", {}))
+        system = {**system, **{k: extra.pop(k) for k in moved if k in extra}}
+        saved["encoder"] = {**encoder, "extra": extra}
+    saved["system"] = {**defaults["system"], **system}
+    for name, cls, builtin in (
+        ("encoder", EncoderConfig, _BUILTIN_ENCODERS),
+        ("predictor", PredictorConfig, _BUILTIN_PREDICTORS),
+        ("masking", MaskingConfig, _BUILTIN_MASKERS),
+        ("objective", ObjectiveConfig, _BUILTIN_OBJECTIVES),
+        ("data", DataConfig, None),
+    ):
+        raw = saved.get(name, {})
+        if builtin is None:
+            section = typed_section(raw, cls)
+        else:
+            section = {"name": defaults[name]["name"], **raw}
+            if section["name"] in builtin:
+                section = typed_section(section, cls)
+        saved[name] = {**defaults[name], **section}
     return saved
 
 
@@ -753,6 +794,7 @@ def wrap_distributed(
     strategy: str = "ddp",
     mp_dtype: torch.dtype | None = None,
     grad_checkpointing: bool = False,
+    grad_checkpointing_every_n: int = 1,
     find_unused_parameters: bool = False,
     static_graph: bool = False,
     fp8: bool = False,
@@ -767,6 +809,7 @@ def wrap_distributed(
         strategy: Distributed wrapper when `distributed=True`: `"ddp"` or `"fsdp2"`.
         mp_dtype: Optional mixed-precision compute dtype for FSDP2 (`torch.bfloat16`, etc.).
         grad_checkpointing: Apply `apply_activation_checkpointing` to Transformer blocks first.
+        grad_checkpointing_every_n: With `grad_checkpointing=True`, checkpoint every `n`-th block.
         find_unused_parameters: Passed to `DistributedDataParallel` when `strategy == "ddp"`.
         static_graph: Passed to `DistributedDataParallel` when `strategy == "ddp"` (required when
             a module is invoked multiple times per backward pass with a fixed graph structure).
@@ -793,7 +836,7 @@ def wrap_distributed(
     if grad_checkpointing:
         from cleanjepa.systems.scaling import apply_activation_checkpointing
 
-        apply_activation_checkpointing(model)
+        apply_activation_checkpointing(model, every_n=grad_checkpointing_every_n)
     if fp8:
         from cleanjepa.systems.scaling import apply_fp8
 

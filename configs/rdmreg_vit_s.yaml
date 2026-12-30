@@ -7,8 +7,7 @@ encoder:
   embed_dim: 384
   depth: 12
   heads: 6
-  extra:
-    use_cls_token: true
+  use_cls_token: true
 
 predictor:
   name: masked

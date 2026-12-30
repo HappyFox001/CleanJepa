@@ -15,6 +15,8 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, TypeVar, Union, get_args, get_origin, get_type_hints
 
+from cleanjepa.configs.schema import PredictorConfig
+
 T = TypeVar("T")
 
 
@@ -38,8 +40,8 @@ def _unwrap_optional(tp: Any) -> tuple[Any, bool]:
     if origin in (Union, types.UnionType):
         args = get_args(tp)
         non_none = [arg for arg in args if arg is not type(None)]
-        if len(non_none) == 1 and len(args) == 2:
-            return non_none[0], True
+        # Several alternatives, such as `int | list[int]`, are parsed like a free-form value.
+        return non_none[0] if len(non_none) == 1 else Any, len(non_none) < len(args)
     return tp, False
 
 
@@ -212,6 +214,36 @@ def reject_extra(section: str, cfg: Any) -> None:
             f"{section}.name={cfg.name!r} is built in and takes no extra settings, got {given}. "
             f"Valid {section} keys: {valid}. --help lists the settings of every section."
         )
+
+
+def flat_section(section: Mapping[str, Any]) -> dict[str, Any]:
+    """Merge `extra` into the typed fields, as a registry builder reads them.
+
+    An unset (None) field is left out, so the component's own default applies. A registered
+    component may name its own setting like a typed field, so `extra` wins.
+    """
+    typed = {k: v for k, v in section.items() if k != "extra" and v is not None}
+    return {**typed, **(section.get("extra") or {})}
+
+
+def typed_section(saved: Mapping[str, Any], cls: type) -> dict[str, Any]:
+    """Bring a saved section of a built-in component to today's layout.
+
+    Older versions kept settings in `extra` that have typed fields now. Where a file holds both, the
+    typed value was the one in use.
+    """
+    section = dict(saved)
+    extra = dict(section.get("extra") or {})
+    predates_typed = cls is PredictorConfig and "latent_dim" not in section
+    if predates_typed and section.get("predictor", section.get("name", "masked")) == "masked":
+        # A masked predictor read `extra.grid_size`; the typed default of 14 was meant for `ac`.
+        typed = section.get("grid_size")
+        section["grid_size"] = extra.get("grid_size", None if typed == 14 else typed)
+    for f in dataclasses.fields(cls):
+        if f.name != "extra" and f.name in extra:
+            section.setdefault(f.name, extra.pop(f.name))
+    section["extra"] = extra
+    return section
 
 
 def _set_dotted(cfg: Any, dotted_key: str, raw_value: Any) -> None:

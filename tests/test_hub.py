@@ -381,6 +381,37 @@ def test_round_trip_masked_predictor_context_reads_target_false(tmp_path: Path):
     assert jepa_bundle["config"]["predictor"]["context_reads_target"] is False
 
 
+def test_bundle_records_the_models_own_settings_over_the_config(tmp_path: Path):
+    model = ViTEncoder(16, 8, embed_dim=24, depth=1, heads=3, use_cls_token=False, norm_eps=1e-3)
+    cfg = EncoderConfig(name="vit", img_size=16, patch_size=8, embed_dim=24, depth=1, heads=3)
+    loaded, bundle = from_pretrained(save_pretrained(model, tmp_path, cfg), return_config=True)
+    assert (loaded.use_cls_token, loaded.norm_eps) == (False, 1e-3)
+    assert (bundle["config"]["use_cls_token"], bundle["config"]["norm_eps"]) == (False, 1e-3)
+
+
+def test_bundle_in_the_older_layout_loads(tmp_path: Path):
+    torch.manual_seed(6)
+    pred = MaskedPredictor(
+        16, enc_dim=24, pred_dim=24, depth=1, heads=3, pos_embed_type="sincos",
+        grid_size=(4, 2, 2), norm_eps=1e-3, uniform_power=True,
+    ).eval()  # fmt: skip
+    save_pretrained(pred, tmp_path)
+    bundle = json.loads((tmp_path / "config.json").read_text())
+    # Written before these settings had typed fields: 14 was the default, `extra` held the grid.
+    bundle["config"] = {
+        "name": "masked", "num_tokens": 16, "embed_dim": 24, "pred_dim": 24, "depth": 1, "heads": 3,
+        "grid_size": 14,
+        "extra": {"pos_embed_type": "sincos", "grid_size": [4, 2, 2], "norm_eps": 1e-3,
+                  "uniform_power": True},
+    }  # fmt: skip
+    (tmp_path / "config.json").write_text(json.dumps(bundle))
+    loaded = from_pretrained(tmp_path)
+    tokens = torch.randn(2, 6, 24)
+    ctx_idx, tgt_idx = torch.arange(6).expand(2, 6), torch.arange(6, 9).expand(2, 3)
+    with torch.no_grad():
+        assert torch.equal(pred(tokens, ctx_idx, tgt_idx), loaded(tokens, ctx_idx, tgt_idx))
+
+
 def test_legacy_v1_world_model_fallback_pt_and_safetensors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

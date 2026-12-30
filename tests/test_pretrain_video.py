@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 import torch
-from helpers import _check_training_diagnostics, _load_recipe, _toy_h5
+from helpers import _check_training_diagnostics, _load_recipe, _record_checkpointing, _toy_h5
 
 from cleanjepa import from_pretrained
 from cleanjepa.configs import TrainConfig, load_config
@@ -180,8 +180,9 @@ def test_video_presets_and_compile_fixed_mask_lengths() -> None:
         assert cfg.optim.optimizer == exp_opt
         assert cfg.optim.schedule == exp_sched
         assert cfg.predictor.num_tokens == 1568
-        assert cfg.predictor.extra["pos_embed_type"] == "sincos"
-        assert cfg.predictor.extra["grid_size"] == [8, 14, 14]
+        assert cfg.predictor.pos_embed_type == "sincos"
+        assert cfg.predictor.grid_size == [8, 14, 14]
+        assert not cfg.predictor.uniform_power
         assert cfg.masking.fixed_context_len is None
 
         cfg.system.compile = True
@@ -189,6 +190,12 @@ def test_video_presets_and_compile_fixed_mask_lengths() -> None:
         mc = cfg.masking.fixed_context_len
         mt = cfg.masking.fixed_target_len
         assert mc >= 10 and mt >= 10 and mc + mt <= 1568
+
+    # The predictor follows the encoder's sin-cos split unless the config sets its own.
+    for own, expected in ((None, True), (False, False)):
+        cfg = load_config(TrainConfig, REPO_ROOT / "configs" / "vjepa_vit_l_groups.yaml")
+        cfg.predictor.uniform_power = own
+        assert mod.resolve_config(cfg).predictor.uniform_power is expected
 
     # Check LeJEPA Muon+WSD image preset.
     img_mod = _load_recipe("pretrain_image")
@@ -507,21 +514,27 @@ def test_bench_speed_video_pretrain_smoke(tmp_path: Path, amp: str) -> None:
     assert "peak_memory_mb" in result and "provenance" in result
 
 
-def test_pretrain_video_grad_checkpointing_parity(tmp_path: Path) -> None:
+def test_pretrain_video_grad_checkpointing_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     mod = _load_recipe("pretrain_video")
+    checkpointed = _record_checkpointing(monkeypatch)
     plain_dir = tmp_path / "plain"
     ckpt_dir = tmp_path / "grad_ckpt"
 
     mod.main(_tiny_video_args("vjepa_vit_l.yaml", plain_dir, epochs=1))
+    assert checkpointed == []
     mod.main(
         _tiny_video_args(
             "vjepa_vit_l.yaml",
             ckpt_dir,
-            "--set",
-            "encoder.extra.grad_checkpointing=true",
+            "--system.grad_checkpointing",
+            "--system.grad_checkpointing_every_n",
+            "2",
             epochs=1,
         )
     )
+    assert checkpointed == [2, 2]  # encoder, predictor
 
     plain_state = torch.load(plain_dir / "epoch_01.pt", map_location="cpu")["encoder"]
     ckpt_state = torch.load(ckpt_dir / "epoch_01.pt", map_location="cpu")["encoder"]

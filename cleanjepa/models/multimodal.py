@@ -2,9 +2,8 @@
 
 Paper: "VL-JEPA: Joint Embedding Predictive Architecture for Vision-Language" (Chen et al., 2025).
 Provides a pure-PyTorch Transformer text encoder with strict padding-mask isolation, a narrow
-cross-modal latent predictor (`CrossModalPredictor`, registered as `"cross_modal"` in
-`cleanjepa.models.predictors.PREDICTORS`), and the composable `MultimodalJEPA` module supporting
-both 4D image (`ViTEncoder`) and 5D video (`VideoViTEncoder`) backbones.
+cross-modal latent predictor (`CrossModalPredictor`), and the composable `MultimodalJEPA` module
+supporting both 4D image (`ViTEncoder`) and 5D video (`VideoViTEncoder`) backbones.
 """
 
 from __future__ import annotations
@@ -14,8 +13,9 @@ from collections.abc import Mapping
 import torch
 from torch import nn
 
+from cleanjepa.configs.schema import EncoderConfig, PredictorConfig
+from cleanjepa.models.encoders import build_encoder
 from cleanjepa.models.predictor import MLPProjector
-from cleanjepa.models.predictors import PREDICTORS, register_predictor
 from cleanjepa.models.video_vit import VideoViTEncoder
 from cleanjepa.models.vit import TransformerBlock, ViTEncoder
 
@@ -476,26 +476,34 @@ class MultimodalJEPA(nn.Module):
         }
 
 
-def _build_cross_modal(cfg: Mapping[str, object]) -> nn.Module:
-    raw_ctx = cfg.get("context_dim")
-    if raw_ctx is None:
-        raw_ctx = cfg.get("enc_dim")
-    if raw_ctx is None:
-        raw_ctx = cfg["embed_dim"]
-    context_dim = int(raw_ctx)
-    target_dim = int(cfg.get("target_dim", cfg.get("latent_dim", context_dim)))
-    return CrossModalPredictor(
-        context_dim=context_dim,
-        target_dim=target_dim,
-        pred_dim=int(cfg.get("pred_dim", 256)),
-        depth=int(cfg.get("depth", 4)),
-        heads=int(cfg.get("heads", 4)),
-        num_query_tokens=int(cfg.get("num_query_tokens", 1)),
-        mlp_ratio=float(cfg.get("mlp_ratio", 4.0)),
-        dropout=float(cfg.get("dropout", 0.0)),
-        norm_eps=float(cfg.get("norm_eps", 1e-6)),
+def build_multimodal_model(
+    encoder: Mapping[str, object] | EncoderConfig, predictor: PredictorConfig, *, relu_out: bool
+) -> MultimodalJEPA:
+    """Build the vision encoder, text encoder, and cross-modal predictors of a multimodal run.
+
+    Args:
+        encoder: Vision encoder config, or the encoder section of a saved one.
+        predictor: Predictor config with `latent_dim`, `text_embed_dim`, and `norm_eps` set.
+        relu_out: Apply `rep_relu` on projector outputs (for `RDMReg`).
+    """
+    vision_encoder = build_encoder(encoder)
+    text_encoder = TextTransformerEncoder(
+        vocab_size=predictor.text_vocab_size,
+        max_seq_len=predictor.text_max_seq_len,
+        embed_dim=predictor.text_embed_dim,
+        depth=predictor.text_depth,
+        heads=predictor.text_heads,
+        norm_eps=predictor.norm_eps,
+        pad_token_id=predictor.text_pad_token_id,
     )
-
-
-if "cross_modal" not in PREDICTORS:
-    register_predictor("cross_modal", _build_cross_modal)
+    return MultimodalJEPA(
+        vision_encoder=vision_encoder,
+        text_encoder=text_encoder,
+        latent_dim=predictor.latent_dim,
+        pred_dim=predictor.pred_dim,
+        pred_depth=predictor.depth,
+        pred_heads=predictor.heads,
+        projector_hidden=predictor.mlp_dim,
+        relu_out=relu_out,
+        norm_eps=predictor.norm_eps,
+    )
