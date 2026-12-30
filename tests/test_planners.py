@@ -257,6 +257,19 @@ def test_planners_reject_unknown_amp_and_the_direct_planner():
     assert build_planner("cem", model, horizon=2, num_samples=4, n_steps=1, amp="bf16").amp == "bf16"
 
 
+def test_mppi_keeps_fp32_actions_under_ambient_autocast():
+    planner = MPPISolver(_ActionModel(), horizon=2, num_samples=8, n_steps=2)
+    history = torch.zeros(1, 2, 1, 1, 2)
+    goal = torch.ones(1, 1, 1, 1, 2)
+    torch.manual_seed(0)
+    expected = planner.plan(history, goal, action_dim=2)
+    torch.manual_seed(0)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        actual = planner.plan(history, goal, action_dim=2)
+    assert actual.dtype == torch.float32
+    assert torch.equal(actual, expected)
+
+
 def test_mppi_control_cost_is_optional():
     model = JEPAWorldModel(_tiny_encoder(), action_dim=2, embed_dim=32, history_size=2, **TINY_MODEL).eval()
     history, goal = torch.randn(1, 2, 3, 28, 28), torch.randn(1, 1, 3, 28, 28)
