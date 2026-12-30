@@ -88,7 +88,11 @@ class MaskingConfig:
 
 @dataclass
 class ObjectiveConfig:
-    """Configuration for a target or anti-collapse objective in `cleanjepa.regularizers.OBJECTIVES`."""
+    """Configuration for a target or anti-collapse objective in `cleanjepa.regularizers.OBJECTIVES`.
+
+    Built-in objectives read the typed fields. `extra` holds the settings of an objective added with
+    `register_objective`, and `build_objective` rejects it for a built-in one.
+    """
 
     name: str = "ema"
     weight: float = 1.0
@@ -105,6 +109,40 @@ class ObjectiveConfig:
     cov_weight: float = 1.0
     target_std: float = 1.0
     dim: int = 192
+    # Projector of the image and video recipes (None = chosen from the model sizes and objective).
+    use_projector: bool = True
+    proj_dim: int | None = None
+    proj_hidden_dim: int | None = None
+    use_bn: bool | None = None
+    cosine_out: bool | None = None
+    use_triton: bool = False  # sigreg, rdmreg
+    proj_chunk_size: int | None = None  # rdmreg
+    eps: float | None = None  # vicreg, visreg, svreg, dsreg, sadl (None = the objective's default)
+    std_correction: int = 1  # vicreg
+    # visreg
+    scale_weight: float = 1.0
+    shape_weight: float = 1.0
+    center_weight: float = 1.0
+    # svreg
+    correction: int = 1
+    pool_time: bool = False
+    # dsreg (`ridge` also in sadl)
+    k: int = 32
+    ridge: float = 1e-3
+    anchors: int = 256
+    momentum: float = 0.99
+    # sadl: `output_regularizer` is an objective mapping (empty = sigreg with this section's settings).
+    snr: float = 9.0
+    demand_alpha: float = 0.5
+    output_regularizer: dict[str, Any] = field(default_factory=dict)
+    # dino
+    teacher_temp: float = 0.04
+    student_temp: float = 0.1
+    center_momentum: float = 0.9
+    # Global vision-text alignment of the multimodal recipe (weight 0 = off).
+    align_weight: float = 0.0
+    align_temp: float = 0.07
+    align_learnable_temp: bool = False
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -121,6 +159,10 @@ class OptimConfig:
     betas: tuple[float, float] = (0.9, 0.95)
     grad_clip: float = 1.0
     schedule: str = "cosine"
+    # schedule="wsd": the final decay, and whether this run resumes a plateau to start it.
+    wsd_decay_frac: float = 0.2
+    wsd_decay_type: str = "cosine"
+    wsd_cooldown: bool = False
 
 
 @dataclass
@@ -159,6 +201,7 @@ class TrainConfig:
     data: DataConfig = field(default_factory=DataConfig)
     system: SystemConfig = field(default_factory=SystemConfig)
     epochs: int = 100
+    steps_per_epoch: int = 1000  # Streaming datasets only; others use their own length.
     save_dir: str = "runs/default"
     resume: str | None = None
     log_every: int = 50

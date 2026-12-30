@@ -34,10 +34,9 @@ objective:
   p: 1.0
   mu: 0.0
   num_proj: 2048
-  extra:
-    use_projector: true
-    proj_dim: 192
-    proj_hidden_dim: 2048
+  use_projector: true
+  proj_dim: 192
+  proj_hidden_dim: 2048
 
 optim:
   optimizer: adamw

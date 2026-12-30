@@ -35,12 +35,9 @@ objective:
   num_proj: 1024
   token_mode: framemean
   quadrature: trapezoid
-  extra:
-    use_projector: true
-    proj_dim: 192
-    proj_hidden_dim: 2048
-    wsd_decay_frac: 0.2
-    wsd_decay_type: cosine
+  use_projector: true
+  proj_dim: 192
+  proj_hidden_dim: 2048
 
 optim:
   optimizer: muon
@@ -52,6 +49,8 @@ optim:
   betas: [0.9, 0.95]
   grad_clip: 1.0
   schedule: wsd
+  wsd_decay_frac: 0.2
+  wsd_decay_type: cosine
 
 data:
   source: imagefolder

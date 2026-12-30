@@ -95,9 +95,9 @@ def _tiny_multiview_args(preset: str, save_dir: Path, **extra_overrides: object)
         "--predictor.mlp_dim",
         "64",
         "--set",
-        "objective.extra.proj_dim=32",
+        "objective.proj_dim=32",
         "--set",
-        "objective.extra.proj_hidden_dim=64",
+        "objective.proj_hidden_dim=64",
         "--masking.num_global_views",
         "2",
         "--masking.num_local_views",
@@ -197,7 +197,7 @@ def test_presets_load_and_resolve_and_validate() -> None:
     assert lejepa_cfg.masking.name == "multiview"
     assert lejepa_cfg.objective.name == "sigreg"
     assert lejepa_cfg.encoder.extra["use_cls_token"] is True
-    assert lejepa_cfg.objective.extra["use_projector"] is True
+    assert lejepa_cfg.objective.use_projector is True
 
     rdm_cfg = mod.resolve_config(
         load_config(TrainConfig, REPO_ROOT / "configs" / "rdmreg_vit_s.yaml")
@@ -205,7 +205,7 @@ def test_presets_load_and_resolve_and_validate() -> None:
     assert rdm_cfg.masking.name == "multiview"
     assert rdm_cfg.objective.name == "rdmreg"
     assert rdm_cfg.objective.p == pytest.approx(1.0)
-    assert rdm_cfg.objective.extra["use_projector"] is True
+    assert rdm_cfg.objective.use_projector is True
 
     svreg_cfg = mod.resolve_config(
         load_config(TrainConfig, REPO_ROOT / "configs" / "svreg_vit_s.yaml")
@@ -213,7 +213,7 @@ def test_presets_load_and_resolve_and_validate() -> None:
     assert svreg_cfg.masking.name == "multiview"
     assert svreg_cfg.objective.name == "svreg"
     assert svreg_cfg.objective.weight == pytest.approx(1.0)
-    assert svreg_cfg.objective.extra["use_projector"] is True
+    assert svreg_cfg.objective.use_projector is True
 
     dino_cfg = mod.resolve_config(
         load_config(TrainConfig, REPO_ROOT / "configs" / "dino_vit_s.yaml")
@@ -221,13 +221,13 @@ def test_presets_load_and_resolve_and_validate() -> None:
     assert dino_cfg.masking.name == "multiview"
     assert dino_cfg.objective.name == "dino"
     assert dino_cfg.encoder.extra["use_cls_token"] is True
-    assert dino_cfg.objective.extra["use_projector"] is True
-    assert dino_cfg.objective.extra["proj_dim"] == 2048
-    assert dino_cfg.objective.extra["use_bn"] is False
-    assert dino_cfg.objective.extra["cosine_out"] is True
-    assert dino_cfg.objective.extra["teacher_temp"] == pytest.approx(0.04)
-    assert dino_cfg.objective.extra["student_temp"] == pytest.approx(0.1)
-    assert dino_cfg.objective.extra["center_momentum"] == pytest.approx(0.9)
+    assert dino_cfg.objective.use_projector is True
+    assert dino_cfg.objective.proj_dim == 2048
+    assert dino_cfg.objective.use_bn is False
+    assert dino_cfg.objective.cosine_out is True
+    assert dino_cfg.objective.teacher_temp == pytest.approx(0.04)
+    assert dino_cfg.objective.student_temp == pytest.approx(0.1)
+    assert dino_cfg.objective.center_momentum == pytest.approx(0.9)
     assert dino_cfg.masking.local_size == 96
 
     # Invalid combinations are rejected loudly.
@@ -240,7 +240,7 @@ def test_presets_load_and_resolve_and_validate() -> None:
     bad_rdm = TrainConfig()
     bad_rdm.masking.name = "multiview"
     bad_rdm.objective.name = "rdmreg"
-    bad_rdm.objective.extra["use_projector"] = False
+    bad_rdm.objective.use_projector = False
     with pytest.raises(ValueError, match="use_projector"):
         mod.resolve_config(bad_rdm)
 
@@ -253,7 +253,7 @@ def test_presets_load_and_resolve_and_validate() -> None:
     bad_dino_proj = TrainConfig()
     bad_dino_proj.masking.name = "multiview"
     bad_dino_proj.objective.name = "dino"
-    bad_dino_proj.objective.extra["use_projector"] = False
+    bad_dino_proj.objective.use_projector = False
     with pytest.raises(ValueError, match="use_projector"):
         mod.resolve_config(bad_dino_proj)
 
@@ -517,7 +517,7 @@ def test_pretrain_image_resume_rejects_mismatched_config(tmp_path: Path) -> None
         mod.main(_tiny_ijepa_args(tmp_path / "bad_fmt_run", epochs=1, resume=str(bad_path)))
 
 
-def test_pretrain_image_resume_into_wsd_cooldown_from_empty_objective_extra(tmp_path: Path) -> None:
+def test_pretrain_image_resume_into_wsd_cooldown(tmp_path: Path) -> None:
     mod = _load_recipe("pretrain_image")
     stage1_dir = tmp_path / "stage1"
     stage2_dir = tmp_path / "stage2"
@@ -530,7 +530,7 @@ def test_pretrain_image_resume_into_wsd_cooldown_from_empty_objective_extra(tmp_
             resume=str(stage1_dir / "epoch_01.pt"),
             **{"optim.schedule": "wsd"},
         )
-        + ["--set", "objective.extra.wsd_cooldown=true"]
+        + ["--set", "optim.wsd_cooldown=true"]
     )
     assert (stage2_dir / "epoch_02.pt").is_file()
 
@@ -861,9 +861,9 @@ def _tiny_dino_args(save_dir: Path, **extra_overrides: object) -> list[str]:
         "--encoder.heads",
         "4",
         "--set",
-        "objective.extra.proj_dim=32",
+        "objective.proj_dim=32",
         "--set",
-        "objective.extra.proj_hidden_dim=64",
+        "objective.proj_hidden_dim=64",
         "--masking.num_global_views",
         "2",
         "--masking.num_local_views",
@@ -899,7 +899,7 @@ def test_dino_loss_known_answer_gradients_and_center_update() -> None:
     built = build_objective(
         {
             "objective": "dino",
-            "out_dim": 2,
+            "proj_dim": 2,
             "teacher_temp": 0.5,
             "student_temp": 1.0,
             "center_momentum": 0.9,
@@ -1239,8 +1239,8 @@ def test_pretrain_image_dino_end_to_end_and_exact_resume(tmp_path: Path) -> None
     resumed_ckpt = torch.load(resumed_dir / "epoch_02.pt", map_location="cpu")
     assert full_ckpt["format"] == mod.CHECKPOINT_FORMAT
     assert full_ckpt["config"]["objective"]["name"] == "dino"
-    assert full_ckpt["config"]["objective"]["extra"]["use_bn"] is False
-    assert full_ckpt["config"]["objective"]["extra"]["cosine_out"] is True
+    assert full_ckpt["config"]["objective"]["use_bn"] is False
+    assert full_ckpt["config"]["objective"]["cosine_out"] is True
     assert not any("running_mean" in k for k in full_ckpt["projector"])
     assert "net.2.bias" not in full_ckpt["projector"]
     assert full_ckpt["config"]["masking"]["local_size"] == 16

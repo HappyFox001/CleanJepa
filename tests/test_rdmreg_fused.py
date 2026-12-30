@@ -99,7 +99,7 @@ def test_rdmreg_module_chunked_and_registry_parity(shape: tuple[int, ...], kwarg
     assert reg_ref._fused_rdmreg_loss is None
 
     reg_opt = build_objective(
-        ObjectiveConfig(name="rdmreg", num_proj=130, extra=kwargs)
+        ObjectiveConfig(name="rdmreg", num_proj=130, **kwargs)
     )
     assert isinstance(reg_opt, RDMReg)
     assert reg_opt.proj_chunk_size == kwargs["proj_chunk_size"]

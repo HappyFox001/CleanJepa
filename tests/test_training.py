@@ -182,14 +182,24 @@ def test_make_lr_schedule_and_call_regularizer():
     assert cos_sched(40) == pytest.approx(1e-5)
 
     wsd_sched = make_lr_schedule(
-        OptimConfig(schedule="wsd", lr=1e-3, min_lr=1e-5, warmup_epochs=1),
+        OptimConfig(
+            schedule="wsd", lr=1e-3, min_lr=1e-5, warmup_epochs=1, wsd_decay_type="linear"
+        ),
         total_steps=40,
         steps_per_epoch=4,
         cooldown_start_step=30,
-        decay_type="linear",
     )
     assert wsd_sched(3) == pytest.approx(1e-3) and wsd_sched(29) == pytest.approx(1e-3)
-    assert wsd_sched(30) < 1e-3 and wsd_sched(39) == pytest.approx(1e-5)
+    assert wsd_sched(30) == pytest.approx(1e-3 - 0.1 * (1e-3 - 1e-5))
+    assert wsd_sched(39) == pytest.approx(1e-5)
+
+    # Without a cooldown start, the config's own fraction sets it: 0.5 of 40 steps.
+    wsd_half = make_lr_schedule(
+        OptimConfig(schedule="wsd", lr=1e-3, min_lr=1e-5, warmup_epochs=1, wsd_decay_frac=0.5),
+        total_steps=40,
+        steps_per_epoch=4,
+    )
+    assert wsd_half(19) == pytest.approx(1e-3) and wsd_half(20) < 1e-3
 
     class _ScalarReg(torch.nn.Module):
         def forward(self, x):
@@ -603,6 +613,74 @@ def test_validate_pretrain_resume_reads_masking_extra_of_older_checkpoints() -> 
     assert resume(extra={"own": 1}) == (2, 10, None)
     with pytest.raises(SystemExit, match=r"masking\.extra\.own: 1 -> 2"):
         resume(extra={"own": 2})
+
+
+def test_validate_pretrain_resume_reads_objective_extra_of_older_checkpoints() -> None:
+    from cleanjepa.configs import ObjectiveConfig, OptimConfig, TrainConfig, to_dict
+    from cleanjepa.training import PRETRAIN_RESUME_FREE_KEYS, validate_pretrain_resume
+
+    # The sections as saved before the projector, objective, and WSD settings had typed fields.
+    config = to_dict(TrainConfig())
+    del config["steps_per_epoch"]
+    config["optim"] = {
+        k: v for k, v in config["optim"].items() if not k.startswith("wsd_")
+    } | {"schedule": "wsd"}  # fmt: skip
+    old_fields = (
+        "name", "weight", "ema_start", "ema_end", "num_proj", "knots", "token_mode", "quadrature",
+        "p", "mu", "sigma", "std_weight", "cov_weight", "target_std", "dim",
+    )  # fmt: skip
+    old_extra = {
+        "use_projector": True, "proj_dim": 192, "proj_hidden_dim": 2048, "correction": 0,
+        "target_std": 0.5, "steps_per_epoch": 50, "wsd_decay_frac": 0.1,
+    }  # fmt: skip
+    config["objective"] = {k: config["objective"][k] for k in old_fields} | {
+        "name": "svreg", "extra": dict(old_extra),
+    }  # fmt: skip
+    ckpt = {"format": "f", "config": config, "epoch": 1, "global_step": 10}
+
+    def resume(
+        steps_per_epoch: int = 50, wsd_decay_frac: float = 0.1, **objective: object
+    ) -> tuple[int, int, int | None]:
+        settings = {"proj_dim": 192, "proj_hidden_dim": 2048, "correction": 0, "use_bn": True,
+                    "cosine_out": False, **objective}  # fmt: skip
+        cfg = TrainConfig(
+            steps_per_epoch=steps_per_epoch,
+            optim=OptimConfig(schedule="wsd", wsd_decay_frac=wsd_decay_frac),
+            objective=ObjectiveConfig(name="svreg", **settings),
+        )
+        return validate_pretrain_resume(ckpt, cfg, "f", PRETRAIN_RESUME_FREE_KEYS)
+
+    # `target_std` had a typed field already, and that value (1.0) was the one in use.
+    assert resume() == (2, 10, None)
+    for changed, message in (
+        ({"correction": 1}, r"objective\.correction: 0 -> 1"),
+        ({"target_std": 0.5}, r"objective\.target_std: 1\.0 -> 0\.5"),
+        ({"use_bn": False}, r"objective\.use_bn: True -> False"),
+        ({"align_weight": 0.1}, r"objective\.align_weight: 0\.0 -> 0\.1"),
+        ({"steps_per_epoch": 1000}, r"steps_per_epoch: 50 -> 1000"),
+        ({"wsd_decay_frac": 0.2}, r"optim\.wsd_decay_frac: 0\.1 -> 0\.2"),
+    ):
+        with pytest.raises(SystemExit, match=message):
+            resume(**changed)
+    assert config["objective"]["extra"] == old_extra
+
+
+def test_resolve_projector_fills_only_missing_settings() -> None:
+    from cleanjepa.configs import ObjectiveConfig, TrainConfig
+    from cleanjepa.training import resolve_projector
+
+    def resolved(**objective: object) -> tuple[object, ...]:
+        cfg = TrainConfig(objective=ObjectiveConfig(**objective))
+        cfg.encoder.embed_dim, cfg.predictor.pred_dim, cfg.predictor.mlp_dim = 48, 0, 96
+        resolve_projector(cfg)
+        obj = cfg.objective
+        return obj.proj_dim, obj.proj_hidden_dim, obj.use_bn, obj.cosine_out
+
+    assert resolved(name="sigreg") == (48, 96, True, False)
+    assert resolved(name="dino") == (48, 96, False, True)
+    assert resolved(name="dino", proj_dim=8, use_bn=True, cosine_out=False) == (8, 96, True, False)
+    with pytest.raises(ValueError, match=r"rdmreg.*objective\.use_projector"):
+        resolved(name="rdmreg", use_projector=False)
 
 
 def test_wrap_distributed_ddp_static_graph(monkeypatch: pytest.MonkeyPatch) -> None:

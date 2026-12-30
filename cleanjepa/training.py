@@ -46,9 +46,9 @@ WSD_COOLDOWN_FREE_KEYS: frozenset[str] = frozenset(
     {
         "epochs",
         "optim.min_lr",
-        "objective.extra.wsd_cooldown",
-        "objective.extra.wsd_decay_frac",
-        "objective.extra.wsd_decay_type",
+        "optim.wsd_cooldown",
+        "optim.wsd_decay_frac",
+        "optim.wsd_decay_type",
     }
 )
 
@@ -100,18 +100,70 @@ def validate_pretrain_config(cfg: Any) -> None:
             f"Unsupported schedule {cfg.optim.schedule!r}; expected 'cosine', 'wsd', or 'constant'."
         )
     if cfg.optim.schedule == "wsd":
-        decay_frac = float(cfg.objective.extra.get("wsd_decay_frac", 0.2))
-        if not 0.0 <= decay_frac <= 1.0:
-            raise ValueError(f"objective.extra.wsd_decay_frac must be in [0, 1], got {decay_frac}")
-        decay_type = str(cfg.objective.extra.get("wsd_decay_type", "cosine"))
-        if decay_type not in ("cosine", "linear", "sqrt"):
+        if not 0.0 <= cfg.optim.wsd_decay_frac <= 1.0:
             raise ValueError(
-                f"Unsupported wsd_decay_type {decay_type!r}; use 'cosine', 'linear', or 'sqrt'."
+                f"optim.wsd_decay_frac must be in [0, 1], got {cfg.optim.wsd_decay_frac}"
             )
-        if bool(cfg.objective.extra.get("wsd_cooldown", False)) and cfg.resume is None:
-            raise ValueError("objective.extra.wsd_cooldown=true requires --resume <checkpoint>.")
-    elif bool(cfg.objective.extra.get("wsd_cooldown", False)):
-        raise ValueError("objective.extra.wsd_cooldown=true requires optim.schedule='wsd'.")
+        if cfg.optim.wsd_decay_type not in ("cosine", "linear", "sqrt"):
+            raise ValueError(
+                f"Unsupported optim.wsd_decay_type {cfg.optim.wsd_decay_type!r}; use 'cosine', "
+                "'linear', or 'sqrt'."
+            )
+        if cfg.optim.wsd_cooldown and cfg.resume is None:
+            raise ValueError("optim.wsd_cooldown=true requires --resume <checkpoint>.")
+    elif cfg.optim.wsd_cooldown:
+        raise ValueError("optim.wsd_cooldown=true requires optim.schedule='wsd'.")
+
+
+def resolve_projector(cfg: Any) -> None:
+    """Fill the projector settings that `cfg.objective` leaves at None.
+
+    The sizes come from the predictor and encoder. DINO uses the cosine output layer without
+    BatchNorm, every other objective BatchNorm and a linear output layer.
+    """
+    objective = cfg.objective
+    if objective.name == "rdmreg" and not objective.use_projector:
+        raise ValueError(
+            "objective.name='rdmreg' requires objective.use_projector=true to produce "
+            "non-negative embeddings via rep_relu."
+        )
+    is_dino = objective.name == "dino"
+    if objective.proj_dim is None:
+        objective.proj_dim = cfg.predictor.pred_dim or cfg.encoder.embed_dim
+    if objective.proj_hidden_dim is None:
+        objective.proj_hidden_dim = cfg.predictor.mlp_dim
+    if objective.use_bn is None:
+        objective.use_bn = not is_dino
+    if objective.cosine_out is None:
+        objective.cosine_out = is_dino
+
+
+def _typed_saved_config(saved: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a checkpoint's config with the settings that older versions kept elsewhere.
+
+    Older checkpoints store settings in `extra` that have typed fields now, and a setting missing
+    there too was trained with today's default.
+    """
+    from cleanjepa.configs import TrainConfig, to_dict
+
+    defaults = to_dict(TrainConfig())
+    saved = {**saved, "system": {"fp8_recipe": "tensorwise", **saved.get("system", {})}}
+    if "steps_per_epoch" not in saved:  # Saved before the objective settings had typed fields.
+        objective = dict(saved.get("objective", {}))
+        # A typed field used to win over an `extra` key of the same name.
+        extra = {k: v for k, v in objective.get("extra", {}).items() if k not in objective}
+        if "proj_dim" in extra:  # The run had a projector, and only DINO recorded these two.
+            extra = {"use_bn": True, "cosine_out": False, **extra}
+        saved["steps_per_epoch"] = extra.pop("steps_per_epoch", defaults["steps_per_epoch"])
+        wsd = {k: extra.pop(k, v) for k, v in defaults["optim"].items() if k.startswith("wsd_")}
+        saved["optim"] = {**saved.get("optim", {}), **wsd}
+        saved["objective"] = {**objective, "extra": extra}
+    for name in ("masking", "objective"):
+        section = dict(saved.get(name, {}))
+        extra = dict(section.get("extra", {}))
+        moved = {k: extra.pop(k) for k in list(extra) if k in defaults[name] and k not in section}
+        saved[name] = {**defaults[name], **section, **moved, "extra": extra}
+    return saved
 
 
 def validate_pretrain_resume(
@@ -121,7 +173,6 @@ def validate_pretrain_resume(
     ignore_keys: set[str] | frozenset[str],
     *,
     is_wsd_cooldown: bool = False,
-    saved_config: Mapping[str, Any] | None = None,
     dataset_fingerprint: Mapping[str, object] | None = None,
 ) -> tuple[int, int, int | None]:
     """Validate a pretraining checkpoint before resuming and return `(start_epoch, global_step, wsd_start)`.
@@ -130,26 +181,14 @@ def validate_pretrain_resume(
     recorded, refuses to resume if the fingerprint differs (allowing relocated `data.path` values
     with identical contents while preserving legacy checkpoints without a recorded fingerprint).
     """
-    from cleanjepa.configs import MaskingConfig, config_mismatches, to_dict
+    from cleanjepa.configs import config_mismatches
 
     if ckpt.get("format") != expected_format:
         raise SystemExit(
             f"--resume checkpoint format mismatch ({ckpt.get('format')!r} vs {expected_format!r})."
         )
     keys = ignore_keys | WSD_COOLDOWN_FREE_KEYS if is_wsd_cooldown else ignore_keys
-    # Checkpoints saved before `system.fp8_recipe` existed used the default `"tensorwise"`.
-    saved = dict(ckpt["config"] if saved_config is None else saved_config)
-    sys_cfg = dict(saved.get("system", {}))
-    sys_cfg.setdefault("fp8_recipe", "tensorwise")
-    saved["system"] = sys_cfg
-    # Checkpoints saved before the masking settings had typed fields keep them in `masking.extra`,
-    # and a setting missing there too was trained with today's default.
-    masking = dict(saved.get("masking", {}))
-    extra = dict(masking.get("extra", {}))
-    typed = to_dict(MaskingConfig())
-    moved = {k: extra.pop(k) for k in list(extra) if k in typed and k not in masking}
-    saved["masking"] = {**typed, **masking, **moved, "extra": extra}
-    mismatches = config_mismatches(saved, cfg, ignore=keys)
+    mismatches = config_mismatches(_typed_saved_config(ckpt["config"]), cfg, ignore=keys)
     if mismatches:
         details = ", ".join(f"{k}: {old!r} -> {new!r}" for k, (old, new) in mismatches.items())
         raise SystemExit(
@@ -452,58 +491,38 @@ def make_lr_schedule(
     steps_per_epoch: int,
     *,
     cooldown_start_step: int | None = None,
-    decay_frac: float = 0.2,
-    decay_type: str = "cosine",
 ) -> Callable[[int], float]:
     """Build a step-level LR schedule from `OptimConfig`/mapping, including WSD stage-2 cooldown.
 
     Args:
         optim: `OptimConfig` dataclass or plain mapping with `schedule`, `lr`, `min_lr`,
-            `warmup_epochs`.
+            `warmup_epochs`, and for WSD `wsd_decay_frac` and `wsd_decay_type`.
         total_steps: Total optimization steps in the run.
         steps_per_epoch: Optimizer steps per epoch.
         cooldown_start_step: When resuming into WSD stage-2 cooldown, the 0-based step at which
-            decay begins; `None` uses `decay_frac` for single-stage WSD.
-        decay_frac: Fraction of `total_steps` allocated to WSD decay when `cooldown_start_step`
-            is None.
-        decay_type: WSD decay shape (`"cosine"`, `"linear"`, or `"sqrt"`).
+            decay begins; `None` uses `wsd_decay_frac` for single-stage WSD.
 
     Returns:
         Pure `step -> lr` callable.
     """
     from cleanjepa.optim import build_lr_schedule
 
-    schedule_name = (
-        str(optim["schedule"]) if isinstance(optim, Mapping) else str(optim.schedule)
-    ).lower()
-    if schedule_name != "wsd":
+    if cooldown_start_step is None:
         return build_lr_schedule(optim, total_steps, steps_per_epoch=steps_per_epoch)
 
-    if cooldown_start_step is not None:
-        warmup_epochs = (
-            int(optim.get("warmup_epochs", 0))
-            if isinstance(optim, Mapping)
-            else int(optim.warmup_epochs)
-        )
-        warmup_steps = max(0, warmup_epochs * steps_per_epoch)
-        stable_steps = max(0, cooldown_start_step - warmup_steps)
-        decay_steps = max(1, total_steps - cooldown_start_step)
-        return build_lr_schedule(
-            optim,
-            total_steps,
-            steps_per_epoch=steps_per_epoch,
-            warmup_steps=warmup_steps,
-            stable_steps=stable_steps,
-            decay_steps=decay_steps,
-            decay_type=decay_type,
-        )
-
+    warmup_epochs = (
+        int(optim.get("warmup_epochs", 0))
+        if isinstance(optim, Mapping)
+        else int(optim.warmup_epochs)
+    )
+    warmup_steps = max(0, warmup_epochs * steps_per_epoch)
     return build_lr_schedule(
         optim,
         total_steps,
         steps_per_epoch=steps_per_epoch,
-        decay_frac=decay_frac,
-        decay_type=decay_type,
+        warmup_steps=warmup_steps,
+        stable_steps=max(0, cooldown_start_step - warmup_steps),
+        decay_steps=max(1, total_steps - cooldown_start_step),
     )
 
 

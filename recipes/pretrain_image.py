@@ -160,6 +160,7 @@ from cleanjepa.training import (
     prepare_save_dir,
     prune_checkpoints,
     resolve_amp,
+    resolve_projector,
     seed_epoch,
     unwrap_model,
     update_ema,
@@ -248,17 +249,9 @@ def resolve_config(cfg: TrainConfig) -> TrainConfig:
             )
         if cfg.encoder.name == "vit":
             cfg.encoder.extra.setdefault("use_cls_token", True)
-        use_projector = bool(cfg.objective.extra.get("use_projector", True))
-        if cfg.objective.name == "rdmreg" and not use_projector:
-            raise ValueError(
-                "objective.name='rdmreg' requires objective.extra.use_projector=true to produce "
-                "non-negative embeddings via rep_relu."
-            )
         if cfg.objective.name == "dino":
-            if not use_projector:
-                raise ValueError(
-                    "objective.name='dino' requires objective.extra.use_projector=true."
-                )
+            if not cfg.objective.use_projector:
+                raise ValueError("objective.name='dino' requires objective.use_projector=true.")
             total_views = cfg.masking.num_global_views + cfg.masking.num_local_views
             if cfg.masking.num_global_views < 1 or total_views < 2:
                 raise ValueError(
@@ -266,17 +259,7 @@ def resolve_config(cfg: TrainConfig) -> TrainConfig:
                     f"views, got num_global_views={cfg.masking.num_global_views}, "
                     f"num_local_views={cfg.masking.num_local_views}."
                 )
-            cfg.objective.extra.setdefault("teacher_temp", 0.04)
-            cfg.objective.extra.setdefault("student_temp", 0.1)
-            cfg.objective.extra.setdefault("center_momentum", 0.9)
-            cfg.objective.extra.setdefault("use_bn", False)
-            cfg.objective.extra.setdefault("cosine_out", True)
-        default_proj_dim = cfg.predictor.pred_dim or cfg.encoder.embed_dim
-        proj_dim = int(cfg.objective.extra.get("proj_dim", default_proj_dim))
-        proj_hidden = int(cfg.objective.extra.get("proj_hidden_dim", cfg.predictor.mlp_dim))
-        cfg.objective.extra["use_projector"] = use_projector
-        cfg.objective.extra["proj_dim"] = proj_dim
-        cfg.objective.extra["proj_hidden_dim"] = proj_hidden
+        resolve_projector(cfg)
 
     return cfg
 
@@ -793,7 +776,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 num_workers=cfg.data.num_workers,
                 pin_memory=pin_memory,
             )
-            steps_per_epoch = int(cfg.objective.extra.get("steps_per_epoch", 1000))
+            steps_per_epoch = cfg.steps_per_epoch
         elif distributed:
             dist_sampler = DistributedSampler(
                 train_ds,
@@ -858,33 +841,23 @@ def main(argv: Sequence[str] | None = None) -> None:
         else:
             masker = build_masker(cfg.masking, global_size=cfg.encoder.img_size)
             raw_predictor = None
-            use_projector = bool(cfg.objective.extra.get("use_projector", True))
-            if use_projector:
-                proj_dim = int(cfg.objective.extra["proj_dim"])
-                proj_hidden = int(cfg.objective.extra["proj_hidden_dim"])
+            if cfg.objective.use_projector:
                 raw_projector = MLPProjector(
                     raw_encoder.embed_dim,
-                    proj_dim,
-                    hidden_dim=proj_hidden,
+                    cfg.objective.proj_dim,
+                    hidden_dim=cfg.objective.proj_hidden_dim,
                     relu_out=(cfg.objective.name == "rdmreg"),
-                    use_bn=bool(cfg.objective.extra.get("use_bn", not is_dino)),
-                    cosine_out=bool(cfg.objective.extra.get("cosine_out", is_dino)),
+                    use_bn=cfg.objective.use_bn,
+                    cosine_out=cfg.objective.cosine_out,
                 ).to(device)
             else:
                 raw_projector = nn.Identity().to(device)
+            objective = build_objective(cfg.objective).to(device)
             if is_dino:
                 ema = EMAEncoder(raw_encoder).to(device)
                 ema_projector = EMAEncoder(raw_projector).to(device)
-                objective = build_objective(
-                    {
-                        **cfg.objective.extra,
-                        "objective": cfg.objective.name,
-                        "out_dim": int(cfg.objective.extra["proj_dim"]),
-                    }
-                ).to(device)
             else:
                 ema = None
-                objective = build_objective(cfg.objective).to(device)
 
         total_steps = cfg.epochs * steps_per_epoch
         mask_gen = torch.Generator().manual_seed(cfg.system.seed + 1)
@@ -898,7 +871,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         start_epoch = 1
         global_step = 0
         wsd_cooldown_start_step: int | None = None
-        is_wsd_cooldown = bool(cfg.objective.extra.get("wsd_cooldown", False))
+        is_wsd_cooldown = cfg.optim.wsd_cooldown
         resume_ckpt: dict[str, Any] | None = None
         if cfg.resume is not None:
             resume_ckpt = torch.load(cfg.resume, map_location=device)
@@ -981,8 +954,6 @@ def main(argv: Sequence[str] | None = None) -> None:
             total_steps,
             steps_per_epoch,
             cooldown_start_step=wsd_cooldown_start_step,
-            decay_frac=float(cfg.objective.extra.get("wsd_decay_frac", 0.2)),
-            decay_type=str(cfg.objective.extra.get("wsd_decay_type", "cosine")),
         )
 
         save_dir = Path(cfg.save_dir) if cfg.save_dir else None

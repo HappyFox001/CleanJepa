@@ -23,14 +23,14 @@ Differences from official VL-JEPA (Meta FAIR, 2025):
   - Supports video-text pairs (`data.source=video_jsonl` or `synthetic_video` with
     `encoder.name=video_vit`); clips are `(T, 3, H, W)` frames and the same cross-modal latent
     prediction loop runs unchanged.
-  - Optional direct global alignment (`objective.extra.align_weight > 0`) follows X-JEPA
+  - Optional direct global alignment (`objective.align_weight > 0`) follows X-JEPA
     (Kohankhaki et al., "Latent Prediction Needs Alignment", AACL-IJCNLP 2026,
     DOI 10.18653/2026.aacl-long.232, Eq. 7-8): keep the predictive loss and add a small symmetric
     InfoNCE on pooled vision/text latents. The paper's controlled image-text study finds
     prediction-only latent JEPA gives near-zero zero-shot retrieval, while λ=0.10 direct
     alignment reaches CLIP/SigLIP-level matching; this recipe applies the same term to video-text
     as an explicit hypothesis, with a fixed or optional CLIP-style learnable temperature
-    (`objective.extra.align_learnable_temp=true`) and optional DDP all-gather.
+    (`objective.align_learnable_temp=true`) and optional DDP all-gather.
   - Supports bidirectional cross-modal latent prediction (`vision -> text` and `text -> vision`)
     and non-EMA anti-collapse objectives (`SIGReg`, `RDMReg`, `VICReg`) alongside `EMAEncoder`.
   - Runs an explicit PyTorch loop (CPU/CUDA/MPS) with optional `torchrun` DDP / FSDP2
@@ -64,7 +64,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
@@ -181,19 +181,12 @@ def resolve_config(cfg: TrainConfig) -> TrainConfig:
     # Direct global alignment from X-JEPA (arXiv/AACL 2026, DOI 10.18653/2026.aacl-long.232):
     # a small symmetric InfoNCE on pooled vision/text features. Default 0 keeps the previous
     # prediction-only objective byte-for-byte.
-    cfg.objective.extra["align_weight"] = float(cfg.objective.extra.get("align_weight", 0.0))
-    cfg.objective.extra["align_temp"] = float(cfg.objective.extra.get("align_temp", 0.07))
-    cfg.objective.extra["align_learnable_temp"] = bool(
-        cfg.objective.extra.get("align_learnable_temp", False)
-    )
-    if cfg.objective.extra["align_weight"] < 0:
+    if cfg.objective.align_weight < 0:
         raise ValueError(
-            f"objective.extra.align_weight must be >= 0, got {cfg.objective.extra['align_weight']}."
+            f"objective.align_weight must be >= 0, got {cfg.objective.align_weight}."
         )
-    if cfg.objective.extra["align_temp"] <= 0:
-        raise ValueError(
-            f"objective.extra.align_temp must be > 0, got {cfg.objective.extra['align_temp']}."
-        )
+    if cfg.objective.align_temp <= 0:
+        raise ValueError(f"objective.align_temp must be > 0, got {cfg.objective.align_temp}.")
 
     if p_extra["text_embed_dim"] % p_extra["text_heads"] != 0:
         raise ValueError(
@@ -232,25 +225,6 @@ def build_multimodal_model(cfg: TrainConfig) -> MultimodalJEPA:
         relu_out=(cfg.objective.name == "rdmreg"),
         norm_eps=float(p_extra["norm_eps"]),
     )
-
-
-def _resume_config(saved: Mapping[str, Any]) -> dict[str, Any]:
-    """Saved config with alignment defaults for checkpoints written before the option existed.
-
-    Those runs trained with the prediction-only objective, so missing alignment keys mean
-    `align_weight=0`, default temperature, and fixed temperature (`align_learnable_temp=False`).
-    This keeps a default-off feature from blocking resume while still detecting a real change
-    to any of those values.
-    """
-    cfg = dict(saved)
-    objective = dict(cfg.get("objective", {}))
-    extra = dict(objective.get("extra", {}))
-    extra.setdefault("align_weight", 0.0)
-    extra.setdefault("align_temp", 0.07)
-    extra.setdefault("align_learnable_temp", False)
-    objective["extra"] = extra
-    cfg["objective"] = objective
-    return cfg
 
 
 def make_datasets(
@@ -598,8 +572,8 @@ def validate(
                         amp_dtype=amp_dtype,
                         use_amp=use_amp,
                         reg_weight=cfg.objective.weight,
-                        align_weight=cfg.objective.extra["align_weight"],
-                        align_temp=cfg.objective.extra["align_temp"],
+                        align_weight=cfg.objective.align_weight,
+                        align_temp=cfg.objective.align_temp,
                         logit_scale=logit_scale,
                     )
                 )
@@ -691,7 +665,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 num_workers=cfg.data.num_workers,
                 pin_memory=pin_memory,
             )
-            steps_per_epoch = int(cfg.objective.extra.get("steps_per_epoch", 1000))
+            steps_per_epoch = cfg.steps_per_epoch
         else:
             if distributed:
                 train_sampler = DistributedSampler(
@@ -736,8 +710,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         objective = build_objective(cfg.objective, online_encoder=raw_model).to(device)
         ema: EMAEncoder | None = objective if isinstance(objective, EMAEncoder) else None
         logit_scale_mod: LogitScale | None = (
-            LogitScale(cfg.objective.extra["align_temp"]).to(device)
-            if cfg.objective.extra["align_learnable_temp"]
+            LogitScale(cfg.objective.align_temp).to(device)
+            if cfg.objective.align_learnable_temp
             else None
         )
         bidirectional = bool(p_extra["bidirectional"])
@@ -752,7 +726,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         start_epoch = 1
         global_step = 0
         wsd_cooldown_start_step: int | None = None
-        is_wsd_cooldown = bool(cfg.objective.extra.get("wsd_cooldown", False))
+        is_wsd_cooldown = cfg.optim.wsd_cooldown
         resume_ckpt: dict[str, Any] | None = None
         if cfg.resume is not None:
             ckpt = torch.load(cfg.resume, map_location=device)
@@ -762,7 +736,6 @@ def main(argv: Sequence[str] | None = None) -> None:
                 CHECKPOINT_FORMAT,
                 RESUME_FREE_KEYS,
                 is_wsd_cooldown=is_wsd_cooldown,
-                saved_config=_resume_config(ckpt["config"]),
                 dataset_fingerprint=data_fp,
             )
             raw_model.load_state_dict(ckpt["model"])
@@ -805,8 +778,6 @@ def main(argv: Sequence[str] | None = None) -> None:
             total_steps,
             steps_per_epoch,
             cooldown_start_step=wsd_cooldown_start_step,
-            decay_frac=float(cfg.objective.extra.get("wsd_decay_frac", 0.2)),
-            decay_type=str(cfg.objective.extra.get("wsd_decay_type", "cosine")),
         )
 
         save_dir = Path(cfg.save_dir) if cfg.save_dir else None
@@ -866,8 +837,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                         amp_dtype=amp_dtype,
                         use_amp=use_amp,
                         reg_weight=cfg.objective.weight,
-                        align_weight=cfg.objective.extra["align_weight"],
-                        align_temp=cfg.objective.extra["align_temp"],
+                        align_weight=cfg.objective.align_weight,
+                        align_temp=cfg.objective.align_temp,
                         gather_batch=distributed,
                         logit_scale=logit_scale_mod,
                     )

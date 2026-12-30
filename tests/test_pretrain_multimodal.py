@@ -198,9 +198,9 @@ def test_vljepa_preset_loads_and_validates() -> None:
     assert cfg.predictor.extra["text_vocab_size"] == 8192
     assert cfg.predictor.extra["bidirectional"] is True
     assert cfg.encoder.extra["grad_checkpointing"] is False
-    assert cfg.objective.extra["align_weight"] == 0.0
-    assert cfg.objective.extra["align_temp"] == 0.07
-    assert cfg.objective.extra["align_learnable_temp"] is False
+    assert cfg.objective.align_weight == 0.0
+    assert cfg.objective.align_temp == 0.07
+    assert cfg.objective.align_learnable_temp is False
 
     bad_obj = TrainConfig()
     bad_obj.objective.name = "dsreg"
@@ -258,7 +258,7 @@ def test_pretrain_multimodal_ema_adamw_end_to_end(tmp_path: Path) -> None:
             **{
                 "objective.name": "ema",
                 "objective.ema_start": "0.99",
-                "objective.extra.align_weight": "0.1",
+                "objective.align_weight": "0.1",
                 "optim.optimizer": "adamw",
                 "optim.schedule": "cosine",
             },
@@ -461,9 +461,9 @@ def test_vljepa_video_preset_loads_and_validates() -> None:
     assert cfg.encoder.name == "video_vit"
     assert (cfg.encoder.num_frames, cfg.encoder.tubelet_size) == (16, 2)
     assert cfg.data.source == "video_jsonl"
-    assert cfg.objective.extra["align_weight"] == 0.10
-    assert cfg.objective.extra["align_temp"] == 0.07
-    assert cfg.objective.extra["align_learnable_temp"] is False
+    assert cfg.objective.align_weight == 0.10
+    assert cfg.objective.align_temp == 0.07
+    assert cfg.objective.align_learnable_temp is False
 
     image_model = load_config(TrainConfig, REPO_ROOT / "configs" / "vljepa_base.yaml")
     image_model.data.source = "synthetic_video"
@@ -483,7 +483,7 @@ def test_pretrain_multimodal_video_end_to_end_and_export(tmp_path: Path) -> None
 
     ckpt = torch.load(save_dir / "epoch_02.pt", map_location="cpu")
     assert ckpt["config"]["encoder"]["name"] == "video_vit"
-    assert ckpt["config"]["objective"]["extra"]["align_weight"] == 0.10
+    assert ckpt["config"]["objective"]["align_weight"] == 0.10
     assert ckpt["tokenizer"]["type"] == "simple_hash"
     rows = _read_jsonl(save_dir / "metrics.jsonl")
     train_rows = [row for row in rows if "loss" in row]
@@ -583,12 +583,12 @@ def test_pretrain_multimodal_rejects_bad_alignment_config() -> None:
     base = REPO_ROOT / "configs" / "vljepa_base.yaml"
 
     negative = load_config(TrainConfig, base)
-    negative.objective.extra["align_weight"] = -0.1
+    negative.objective.align_weight = -0.1
     with pytest.raises(ValueError, match="align_weight"):
         mod.resolve_config(negative)
 
     zero_temp = load_config(TrainConfig, base)
-    zero_temp.objective.extra["align_temp"] = 0.0
+    zero_temp.objective.align_temp = 0.0
     with pytest.raises(ValueError, match="align_temp"):
         mod.resolve_config(zero_temp)
 
@@ -601,8 +601,8 @@ def test_pretrain_multimodal_resume_treats_old_alignment_defaults_as_off(
     mod.main(_tiny_vljepa_args(old_dir, epochs=2))
     old_ckpt = old_dir / "epoch_01.pt"
     payload = torch.load(old_ckpt, map_location="cpu")
-    del payload["config"]["objective"]["extra"]["align_weight"]
-    del payload["config"]["objective"]["extra"]["align_temp"]
+    del payload["config"]["objective"]["align_weight"]
+    del payload["config"]["objective"]["align_temp"]
     torch.save(payload, old_ckpt)
 
     # A checkpoint from before the option existed trained with alignment off: resume is allowed.
@@ -617,12 +617,12 @@ def test_pretrain_multimodal_resume_treats_old_alignment_defaults_as_off(
                 tmp_path / "changed",
                 epochs=2,
                 resume=str(old_ckpt),
-                **{"objective.extra.align_weight": "0.1"},
+                **{"objective.align_weight": "0.1"},
             )
         )
 
     # Toggling align_learnable_temp on an older checkpoint (missing key -> False) is also refused.
-    del payload["config"]["objective"]["extra"]["align_learnable_temp"]
+    del payload["config"]["objective"]["align_learnable_temp"]
     torch.save(payload, old_ckpt)
     new_compat_dir = tmp_path / "compat_no_key"
     mod.main(_tiny_vljepa_args(new_compat_dir, epochs=2, resume=str(old_ckpt)))
@@ -634,7 +634,7 @@ def test_pretrain_multimodal_resume_treats_old_alignment_defaults_as_off(
                 tmp_path / "toggled_learnable",
                 epochs=2,
                 resume=str(old_ckpt),
-                **{"objective.extra.align_learnable_temp": "true"},
+                **{"objective.align_learnable_temp": "true"},
             )
         )
 
@@ -692,16 +692,16 @@ def test_pretrain_multimodal_learnable_temp_train_and_exact_resume(tmp_path: Pat
     mod = _load_recipe("pretrain_multimodal")
     full, resumed = tmp_path / "full_lt", tmp_path / "resumed_lt"
     overrides = {
-        "objective.extra.align_weight": "0.1",
-        "objective.extra.align_temp": "0.07",
-        "objective.extra.align_learnable_temp": "true",
+        "objective.align_weight": "0.1",
+        "objective.align_temp": "0.07",
+        "objective.align_learnable_temp": "true",
     }
     mod.main(_tiny_vljepa_args(full, **overrides))
     mod.main(_tiny_vljepa_args(resumed, resume=str(full / "epoch_01.pt"), **overrides))
 
     full_ckpt = torch.load(full / "epoch_02.pt", map_location="cpu")
     resumed_ckpt = torch.load(resumed / "epoch_02.pt", map_location="cpu")
-    assert full_ckpt["config"]["objective"]["extra"]["align_learnable_temp"] is True
+    assert full_ckpt["config"]["objective"]["align_learnable_temp"] is True
     assert "logit_scale" in full_ckpt
     assert "logit_scale" in resumed_ckpt
     assert torch.equal(
@@ -727,9 +727,9 @@ def test_pretrain_multimodal_learnable_temp_train_and_exact_resume(tmp_path: Pat
                 tmp_path / "toggled_off",
                 resume=str(full / "epoch_01.pt"),
                 **{
-                    "objective.extra.align_weight": "0.1",
-                    "objective.extra.align_temp": "0.07",
-                    "objective.extra.align_learnable_temp": "false",
+                    "objective.align_weight": "0.1",
+                    "objective.align_temp": "0.07",
+                    "objective.align_learnable_temp": "false",
                 },
             )
         )

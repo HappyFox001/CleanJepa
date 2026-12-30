@@ -18,8 +18,8 @@ flat, explicit PyTorch training loop:
      `VICReg` (Bardes et al., 2022) applied to projected clip representations.
 
   3. **Two-stage WSD cooldown** (`optim.schedule=wsd`):
-     Train Stage 1 on a constant plateau (`--set objective.extra.wsd_decay_frac=0.0`), then resume
-     into Stage 2 (`--resume <ckpt> --epochs <total> --set objective.extra.wsd_cooldown=true`)
+     Train Stage 1 on a constant plateau (`--set optim.wsd_decay_frac=0.0`), then resume
+     into Stage 2 (`--resume <ckpt> --epochs <total> --set optim.wsd_cooldown=true`)
      to decay smoothly from `optim.lr` to `optim.min_lr` over the remaining epochs.
 
 Differences from the official code (`facebookresearch/jepa` / `facebookresearch/vjepa2`):
@@ -40,7 +40,7 @@ Examples:
   # Stage 2 WSD cooldown resume from a Stage 1 plateau checkpoint
   python recipes/pretrain_video.py --config configs/vjepa_vit_s_wsd.yaml \\
       --data.path /path/to/videos --resume runs/vjepa_stage1/epoch_80.pt --epochs 100 \\
-      --set objective.extra.wsd_cooldown=true --save_dir runs/vjepa_cooldown
+      --set optim.wsd_cooldown=true --save_dir runs/vjepa_cooldown
 
   # Fast CPU smoke run on built-in synthetic moving-shape videos
   python recipes/pretrain_video.py --config configs/vjepa_vit_s_wsd.yaml \\
@@ -129,6 +129,7 @@ from cleanjepa.training import (
     prepare_save_dir,
     prune_checkpoints,
     resolve_amp,
+    resolve_projector,
     seed_epoch,
     unwrap_model,
     update_ema,
@@ -230,18 +231,7 @@ def resolve_config(cfg: TrainConfig) -> TrainConfig:
             cfg.masking.fixed_target_len = default_mt
 
     if cfg.objective.name != "ema":
-        use_projector = bool(cfg.objective.extra.get("use_projector", True))
-        if cfg.objective.name == "rdmreg" and not use_projector:
-            raise ValueError(
-                "objective.name='rdmreg' requires objective.extra.use_projector=true to produce "
-                "non-negative embeddings via rep_relu."
-            )
-        default_proj_dim = cfg.predictor.pred_dim or cfg.encoder.embed_dim
-        proj_dim = int(cfg.objective.extra.get("proj_dim", default_proj_dim))
-        proj_hidden = int(cfg.objective.extra.get("proj_hidden_dim", cfg.predictor.mlp_dim))
-        cfg.objective.extra["use_projector"] = use_projector
-        cfg.objective.extra["proj_dim"] = proj_dim
-        cfg.objective.extra["proj_hidden_dim"] = proj_hidden
+        resolve_projector(cfg)
 
     return cfg
 
@@ -528,7 +518,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 num_workers=cfg.data.num_workers,
                 pin_memory=pin_memory,
             )
-            steps_per_epoch = int(cfg.objective.extra.get("steps_per_epoch", 1000))
+            steps_per_epoch = cfg.steps_per_epoch
         elif distributed:
             dist_sampler = DistributedSampler(
                 train_ds,
@@ -589,15 +579,14 @@ def main(argv: Sequence[str] | None = None) -> None:
 
         raw_projector: nn.Module | None = None
         if ema is None:
-            use_projector = bool(cfg.objective.extra.get("use_projector", True))
-            if use_projector:
-                proj_dim = int(cfg.objective.extra["proj_dim"])
-                proj_hidden = int(cfg.objective.extra["proj_hidden_dim"])
+            if cfg.objective.use_projector:
                 raw_projector = MLPProjector(
                     raw_encoder.embed_dim,
-                    proj_dim,
-                    hidden_dim=proj_hidden,
+                    cfg.objective.proj_dim,
+                    hidden_dim=cfg.objective.proj_hidden_dim,
                     relu_out=(cfg.objective.name == "rdmreg"),
+                    use_bn=cfg.objective.use_bn,
+                    cosine_out=cfg.objective.cosine_out,
                 ).to(device)
             else:
                 raw_projector = nn.Identity().to(device)
@@ -614,7 +603,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         start_epoch = 1
         global_step = 0
         wsd_cooldown_start_step: int | None = None
-        is_wsd_cooldown = bool(cfg.objective.extra.get("wsd_cooldown", False))
+        is_wsd_cooldown = cfg.optim.wsd_cooldown
         resume_ckpt: dict[str, Any] | None = None
         if cfg.resume is not None:
             resume_ckpt = torch.load(cfg.resume, map_location=device)
@@ -686,8 +675,6 @@ def main(argv: Sequence[str] | None = None) -> None:
             total_steps,
             steps_per_epoch,
             cooldown_start_step=wsd_cooldown_start_step,
-            decay_frac=float(cfg.objective.extra.get("wsd_decay_frac", 0.2)),
-            decay_type=str(cfg.objective.extra.get("wsd_decay_type", "cosine")),
         )
 
         save_dir = Path(cfg.save_dir) if cfg.save_dir else None
