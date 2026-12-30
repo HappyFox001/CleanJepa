@@ -31,6 +31,7 @@ from cleanjepa.data.video import (
 from cleanjepa.data.vision import (
     _as_data_mapping,
     _load_image_file,
+    _shuffle_and_split_stream,
     _to_chw_uint8,
 )
 
@@ -527,6 +528,8 @@ class HFMultimodalDataset(Dataset):
         img_size: Optional target spatial size `(img_size, img_size)`.
         transform: Optional callable applied to each `(3, H, W)` uint8 image tensor.
         dataset: Optional pre-loaded HF dataset or sequence/iterable of dicts for offline tests.
+        shuffle_buffer: Rows a streaming split holds in memory to mix samples once `set_epoch` is
+            called. The shard order changes with the epoch even at `0`.
         **load_kwargs: Extra keyword arguments forwarded to `datasets.load_dataset`.
     """
 
@@ -549,6 +552,7 @@ class HFMultimodalDataset(Dataset):
         img_size: int | None = None,
         transform: Callable[[torch.Tensor], Any] | None = None,
         dataset: Any = None,
+        shuffle_buffer: int = 0,
         **load_kwargs: Any,
     ) -> None:
         super().__init__()
@@ -562,6 +566,7 @@ class HFMultimodalDataset(Dataset):
         self.tokenizer = tokenizer if tokenizer is not None else SimpleHashTokenizer()
         self.img_size = img_size
         self.transform = transform
+        self.shuffle_buffer = int(shuffle_buffer)
 
         if dataset is not None:
             self._dataset = dataset
@@ -578,6 +583,7 @@ class HFMultimodalDataset(Dataset):
                 streaming=self.streaming,
                 **load_kwargs,
             )
+        self._stream = self._dataset
 
     def _format_row(self, row: Mapping[str, Any]) -> tuple[Any, torch.Tensor, torch.Tensor, int]:
         if self.image_key not in row:
@@ -602,10 +608,19 @@ class HFMultimodalDataset(Dataset):
 
 
 class HFStreamingMultimodalDataset(IterableDataset, HFMultimodalDataset):
-    """Streaming `IterableDataset` view of a Hugging Face image-text split."""
+    """Streaming `IterableDataset` view of a Hugging Face image-text split.
+
+    Iterates the whole split in its stored order until `set_epoch` is called.
+    """
+
+    def set_epoch(self, epoch: int, rank: int = 0, world_size: int = 1) -> None:
+        """Read the shards in the order of `epoch`, and only the part that belongs to `rank`."""
+        self._stream = _shuffle_and_split_stream(
+            self._dataset, epoch, rank, world_size, self.shuffle_buffer
+        )
 
     def __iter__(self) -> Iterator[tuple[Any, torch.Tensor, torch.Tensor, int]]:
-        for row in self._dataset:
+        for row in self._stream:
             yield self._format_row(row)
 
 
@@ -923,6 +938,7 @@ def build_multimodal_dataset(
             img_size=img_size,
             transform=transform,
             dataset=dataset_obj,
+            shuffle_buffer=int(mapping.get("shuffle_buffer", 0)),
         )
 
     if source == "synthetic":

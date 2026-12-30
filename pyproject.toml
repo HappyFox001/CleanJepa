@@ -25,7 +25,7 @@ Issues = "https://github.com/HappyFox001/CleanJepa/issues"
 [project.optional-dependencies]
 vision = [
     "pillow>=10.0",
-    "datasets>=2.18",
+    "datasets>=5.0",
     "webdataset>=0.2",
 ]
 video = [
@@ -33,7 +33,7 @@ video = [
 ]
 multimodal = [
     "pillow>=10.0",
-    "datasets>=2.18",
+    "datasets>=5.0",
     "transformers>=4.40",
 ]
 wm = [

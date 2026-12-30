@@ -13,6 +13,7 @@ constructors and loaders so core CleanJepa stays torch-only.
 from __future__ import annotations
 
 import io
+import random
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -64,6 +65,31 @@ def _import_webdataset() -> Any:
             "Install with: pip install 'cleanjepa[vision]'"
         ) from exc
     return webdataset
+
+
+def _shuffle_and_split_stream(
+    stream: Any, epoch: int, rank: int, world_size: int, shuffle_buffer: int
+) -> Any:
+    """Return the part of a streaming `datasets.IterableDataset` that `rank` reads in `epoch`.
+
+    The shards are reordered from `epoch`, which must be the same on every rank, before they are
+    split. A stream read in its stored order would start each epoch with the same samples.
+
+    Args:
+        stream: Streaming split returned by `datasets.load_dataset(..., streaming=True)`.
+        epoch: Epoch number or seed.
+        rank: Process rank in `[0, world_size)`.
+        world_size: Number of processes that share the stream.
+        shuffle_buffer: Rows held in memory to mix samples (`0` for none).
+    """
+    from datasets.distributed import split_dataset_by_node
+
+    # Reading several shards at once would start every short epoch with the first rows of the same
+    # shards and never reach their later rows.
+    shuffled = stream.shuffle(
+        seed=epoch, buffer_size=max(1, shuffle_buffer), max_buffer_input_shards=1
+    )
+    return split_dataset_by_node(shuffled, rank, world_size)
 
 
 def _resize_chw_uint8(img: torch.Tensor, img_size: int | None) -> torch.Tensor:
@@ -277,6 +303,8 @@ class HFImageDataset(Dataset):
         img_size: Optional target spatial size `(img_size, img_size)`.
         transform: Optional callable applied to each `(3, H, W)` uint8 tensor.
         dataset: Optional already-loaded HF dataset (or sequence/iterable of dicts for offline use).
+        shuffle_buffer: Rows a streaming split holds in memory to mix samples once `set_epoch` is
+            called. The shard order changes with the epoch even at `0`.
         **load_kwargs: Extra keyword arguments forwarded to `datasets.load_dataset`.
     """
 
@@ -297,6 +325,7 @@ class HFImageDataset(Dataset):
         img_size: int | None = None,
         transform: Callable[[torch.Tensor], Any] | None = None,
         dataset: Any = None,
+        shuffle_buffer: int = 0,
         **load_kwargs: Any,
     ) -> None:
         super().__init__()
@@ -308,6 +337,7 @@ class HFImageDataset(Dataset):
         self.label_key = label_key
         self.img_size = img_size
         self.transform = transform
+        self.shuffle_buffer = int(shuffle_buffer)
 
         if dataset is not None:
             self._dataset = dataset
@@ -322,6 +352,7 @@ class HFImageDataset(Dataset):
                 streaming=self.streaming,
                 **load_kwargs,
             )
+        self._stream = self._dataset
 
     def _format_row(self, row: Mapping[str, Any]) -> tuple[Any, int]:
         if self.image_key not in row:
@@ -343,15 +374,26 @@ class HFImageDataset(Dataset):
 
 
 class HFStreamingImageDataset(IterableDataset, HFImageDataset):
-    """Streaming `IterableDataset` view of a Hugging Face `datasets` image split."""
+    """Streaming `IterableDataset` view of a Hugging Face `datasets` image split.
+
+    Iterates the whole split in its stored order until `set_epoch` is called.
+    """
+
+    def set_epoch(self, epoch: int, rank: int = 0, world_size: int = 1) -> None:
+        """Read the shards in the order of `epoch`, and only the part that belongs to `rank`."""
+        self._stream = _shuffle_and_split_stream(
+            self._dataset, epoch, rank, world_size, self.shuffle_buffer
+        )
 
     def __iter__(self) -> Iterator[tuple[Any, int]]:
-        for row in self._dataset:
+        for row in self._stream:
             yield self._format_row(row)
 
 
 class WebDatasetImageDataset(IterableDataset):
     """Lazy-imported `webdataset` shard loader yielding `(image, label)` tuples.
+
+    Iterates all shards in the given order until `set_epoch` is called.
 
     Args:
         urls: Brace-expanded shard pattern (e.g. `"/data/imagenet-{000000..000127}.tar"`) or
@@ -387,21 +429,38 @@ class WebDatasetImageDataset(IterableDataset):
         self.resampled = bool(resampled)
         self.transform = transform
 
-        if pipeline is not None:
-            self._pipeline = pipeline
+        if pipeline is None and not urls:
+            raise ValueError("WebDatasetImageDataset requires non-empty `urls`.")
+        self._pipeline = self._build_pipeline(urls) if pipeline is None else pipeline
+
+    def _build_pipeline(
+        self, urls: str | Sequence[str], rng: random.Random | None = None, **wds_kwargs: Any
+    ) -> Any:
+        ds = _import_webdataset().WebDataset(urls, resampled=self.resampled, **wds_kwargs)
+        if self.shuffle_buffer > 0:
+            ds = ds.shuffle(self.shuffle_buffer, rng=rng)
+        ds = ds.decode("pil")
+        if self.label_key is not None:
+            return ds.to_tuple(self.image_key, self.label_key)
+        return ds.to_tuple(self.image_key)
+
+    def set_epoch(self, epoch: int, rank: int = 0, world_size: int = 1) -> None:
+        """Read the shards in the order of `epoch`, and only the part that belongs to `rank`.
+
+        `epoch` must be the same on every rank. With `resampled=True` each rank draws from all
+        shards instead.
+        """
+        if isinstance(self.urls, str):
+            urls = _import_webdataset().shardlists.expand_urls(self.urls)
         else:
-            if not urls:
-                raise ValueError("WebDatasetImageDataset requires non-empty `urls`.")
-            wds = _import_webdataset()
-            ds = wds.WebDataset(urls, resampled=self.resampled)
-            if self.shuffle_buffer > 0:
-                ds = ds.shuffle(self.shuffle_buffer)
-            ds = ds.decode("pil")
-            if self.label_key is not None:
-                ds = ds.to_tuple(self.image_key, self.label_key)
-            else:
-                ds = ds.to_tuple(self.image_key)
-            self._pipeline = ds
+            urls = list(self.urls)
+        rng = random.Random(epoch)
+        rng.shuffle(urls)
+        if not self.resampled:
+            urls = urls[rank::world_size]
+        # `iter` passes the shards through: they are already split, and the default splitter
+        # refuses to run on more than one rank.
+        self._pipeline = self._build_pipeline(urls, rng=rng, nodesplitter=iter)
 
     def __iter__(self) -> Iterator[tuple[Any, int]]:
         for sample in self._pipeline:
@@ -619,6 +678,7 @@ def build_image_dataset(
             img_size=img_size,
             transform=transform,
             dataset=dataset_obj,
+            shuffle_buffer=int(mapping.get("shuffle_buffer", 0)),
         )
 
     if source == "webdataset":

@@ -16,6 +16,7 @@ from cleanjepa.training import (
     resolve_amp,
     resume_mismatches,
     seed_epoch,
+    stream_batches,
     warmup_cosine,
 )
 
@@ -67,6 +68,15 @@ def test_append_jsonl_creates_parent_and_appends(tmp_path):
     append_jsonl(path, {"x": 1})
     append_jsonl(path, {"y": [2, 3]})
     assert path.read_text() == '{"x": 1}\n{"y": [2, 3]}\n'
+
+
+def test_stream_batches_fills_every_epoch_and_rejects_an_empty_stream():
+    # Two ranks hold 3 and 5 batches, and both must take the same number of steps.
+    assert list(stream_batches([0, 1, 2], 7)) == [0, 1, 2, 0, 1, 2, 0]
+    assert list(stream_batches([0, 1, 2, 3, 4], 7)) == [0, 1, 2, 3, 4, 0, 1]
+    assert list(stream_batches(iter(range(100)), 2)) == [0, 1]
+    with pytest.raises(ValueError, match="first full batch"):
+        next(stream_batches([], 1))
 
 
 def test_seed_epoch_seeds_global_and_extra_generators():
