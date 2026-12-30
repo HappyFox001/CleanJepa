@@ -92,6 +92,14 @@ def episode_groups(path: str, key: str | None = None) -> dict[int, int]:
     return dict(zip(ep[first].tolist(), group.ravel().tolist(), strict=True))
 
 
+def _contiguous_runs(ep: np.ndarray, step: np.ndarray | None) -> np.ndarray:
+    """Label consecutive rows so matching endpoints guarantee an unbroken window."""
+    breaks = ep[1:] != ep[:-1]
+    if step is not None:
+        breaks |= step[1:] != step[:-1] + 1
+    return np.r_[False, breaks].cumsum()
+
+
 class HDF5TrajectoryDataset(Dataset):
     """Standard HDF5 trajectory dataset compatible with LeWM / stable-worldmodel `*_c1.h5` files.
 
@@ -142,16 +150,16 @@ class HDF5TrajectoryDataset(Dataset):
             # Ensure all num_steps action blocks [start + t*frameskip : start + (t+1)*frameskip] stay within the episode.
             span = num_steps * frameskip - 1
             idx = np.arange(max(0, len(ep) - span))
-            ok_all = (ep[idx + span] == ep[idx]) & (step[idx + span] == step[idx] + span)
+            runs = _contiguous_runs(ep, step)
+            ok_all = runs[idx + span] == runs[idx]
             self.all_episodes = np.unique(ep[idx[ok_all]])
             ok = ok_all & np.isin(ep[idx], np.asarray(list(episodes))) if episodes is not None else ok_all
             self.indices = idx[ok]
             if len(self.indices) == 0:
                 raise ValueError(f"{path} has no episode with {num_steps * frameskip} consecutive steps")
-            # A window has a previous action block when the frameskip steps before it are in its episode.
+            # The previous action block must be contiguous with the window, too.
             before = self.indices - frameskip
-            self.has_prev = (before >= 0) & (ep[before.clip(0)] == ep[self.indices])
-            self.has_prev &= step[before.clip(0)] == step[self.indices] - frameskip
+            self.has_prev = (before >= 0) & (runs[before.clip(0)] == runs[self.indices])
 
         self.mean = torch.tensor(IMAGENET_MEAN).view(1, 3, 1, 1)
         self.std = torch.tensor(IMAGENET_STD).view(1, 3, 1, 1)

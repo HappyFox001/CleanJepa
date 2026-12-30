@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from cleanjepa import gpu_normalize_pixels
-from cleanjepa.data import HDF5FrameDataset, HDF5TrajectoryDataset
+from cleanjepa.data import HDF5FrameDataset, HDF5TrajectoryDataset, HDF5VideoClipDataset
 
 
 def test_hdf5_dataset_windows_and_actions(tmp_path):
@@ -47,6 +47,26 @@ def test_hdf5_dataset_windows_and_actions(tmp_path):
     for i, rows in expected.items():
         assert torch.allclose(prev[i]["prev_action"], normalized(rows)), i
     assert torch.equal(prev[3]["action"], data[3]["action"])
+
+
+@pytest.mark.parametrize("column", ["episode_idx", "step_idx"])
+def test_hdf5_windows_reject_interior_breaks(tmp_path, column):
+    h5py = pytest.importorskip("h5py")
+    pytest.importorskip("hdf5plugin")
+    np = pytest.importorskip("numpy")
+    path = tmp_path / "interrupted.h5"
+    with h5py.File(path, "w") as f:
+        f["pixels"] = np.zeros((8, 4, 4, 3), dtype=np.uint8)
+        f["action"] = np.ones((8, 1), dtype=np.float32)
+        f["episode_idx"] = np.zeros(8, dtype=np.int64)
+        f["step_idx"] = np.arange(8)
+        # Rows 0 and 3 still look four steps long, but row 1 breaks the sequence.
+        f[column][1] = 1 if column == "episode_idx" else 0
+
+    traj = HDF5TrajectoryDataset(str(path), num_steps=2, frameskip=2, prev_action=True)
+    clips = HDF5VideoClipDataset(path, num_frames=4, frameskip=1)
+    assert traj.indices.tolist() == clips.indices.tolist() == [2, 3, 4]
+    assert traj.has_prev.tolist() == [False, False, True]
 
 
 def _frames_h5(tmp_path):

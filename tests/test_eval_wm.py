@@ -2,6 +2,7 @@
 recipes/eval_plan.py (planning evaluation in Grid9 and swm; the toy world is in test_toy.py)."""
 
 import json
+import pickle
 import sys
 import types
 
@@ -155,6 +156,28 @@ def test_hdf5_eval_dataset_serves_exact_rows(tmp_path):
         f["state"] = np.zeros((3, 7), np.float32)
     with pytest.raises(ValueError, match="contiguous"):
         HDF5EvalDataset(str(bad))
+
+
+def test_hdf5_eval_dataset_reopens_handle_after_pickle_and_pid_change(tmp_path, monkeypatch):
+    pytest.importorskip("h5py")
+    pytest.importorskip("hdf5plugin")
+    np = pytest.importorskip("numpy")
+    path = _write_eval_h5(tmp_path / "eval.h5")
+    ds = HDF5EvalDataset(path)
+    handle = ds._open()
+
+    # A copy sent to a spawned worker must not reuse the parent's open handle.
+    clone = pickle.loads(pickle.dumps(ds))
+    assert clone._file is None
+    assert clone._open() is not handle
+    chunk = clone.load_chunk(np.array([7]), np.array([0]), np.array([1]))[0]
+    assert chunk["pixels"].shape == (1, 3, 8, 8)
+
+    # A forked process must reopen instead of touching the inherited h5py handle.
+    with monkeypatch.context() as patch:
+        patch.setattr("cleanjepa.worlds.swm.os.getpid", lambda: 123456)
+        assert ds._open() is not handle
+    assert ds.load_chunk(np.array([3]), np.array([0]), np.array([1]))[0]["pixels"].shape == (1, 3, 8, 8)
 
 
 class _StubPlanner:
