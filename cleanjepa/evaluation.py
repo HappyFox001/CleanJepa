@@ -5,6 +5,7 @@
 - `diagnose_training_step` / `RepresentationReport`: side-effect-free training-step snapshot
   combining representation geometry, prediction residuals, gradient norms, and stage timing.
 - `rollout_mse`: open-loop autoregressive latent rollout error per step.
+- `ranking_concordance`: whether a planner's cost ranks the truly best candidate plans first.
 
 Planning success, in the runtime environments of `cleanjepa.worlds`, is measured by the `eval_*`
 recipes.
@@ -268,6 +269,30 @@ def rollout_mse(
     }
     out["rollout_mse_mean"] = per_step.mean()
     return out
+
+
+@torch.no_grad()
+def ranking_concordance(cost: torch.Tensor, distance: torch.Tensor, topk: int) -> torch.Tensor:
+    """How often `cost` ranks one of the `topk` truly best candidates ahead of a worse one.
+
+    A planner only compares candidates and keeps the best, so a model with a low prediction error can
+    still choose the wrong plan ("How World Models Misjudge Actions", 2026, arXiv:2612.32755, which
+    compares successes with failures; this needs only a distance). 1 is the true order, 0.5 is
+    chance, and a tie in `cost` counts half. `topk=S` compares every pair.
+
+    Args:
+        cost: (B, S) planner cost of S candidates for each of B tasks.
+        distance: (B, S) distance to the goal that each candidate really reaches.
+        topk: Candidates that count as best; others at the same distance as the last one count too.
+
+    Returns:
+        (B,) concordance per task, NaN where all candidates end at the same distance.
+    """
+    best = distance <= distance.kthvalue(topk, dim=1, keepdim=True).values  # (B, S)
+    closer = best[:, :, None] & (distance[:, :, None] < distance[:, None, :])  # (B, S, S): i beats j.
+    margin = cost[:, None, :] - cost[:, :, None]  # (B, S, S): cost of j minus cost of i.
+    correct = (margin > 0).float() + 0.5 * (margin == 0).float()
+    return (correct * closer).sum(dim=(1, 2)) / closer.sum(dim=(1, 2))
 
 
 @torch.no_grad()

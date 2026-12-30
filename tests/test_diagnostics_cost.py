@@ -17,6 +17,7 @@ from cleanjepa import (
     gradient_norms,
     latent_diagnostics,
     prediction_residuals,
+    ranking_concordance,
 )
 from cleanjepa.cost import (
     BackendSelection,
@@ -27,6 +28,33 @@ from cleanjepa.cost import (
 from cleanjepa.evaluation import RepresentationReport, diagnose_training_step, training_log_metrics
 from cleanjepa.models.vit import TransformerBlock
 from cleanjepa.relations import plan_execution
+
+
+def test_ranking_concordance_known_answers() -> None:
+    distance = torch.tensor([[0.0, 1.0, 2.0]]).expand(5, 3).clone()
+    distance[4] = 1.0  # No pair to order.
+    cost = torch.tensor([[1.0, 5.0, 9.0], [9.0, 5.0, 1.0], [3.0, 3.0, 3.0], [5.0, 1.0, 9.0], [1.0, 2.0, 3.0]])
+    expected = torch.tensor([1.0, 0.0, 0.5, 2 / 3, float("nan")])
+    torch.testing.assert_close(ranking_concordance(cost, distance, topk=3), expected, equal_nan=True)
+    # Candidates at the same distance form no pair, whatever they cost.
+    tied = ranking_concordance(torch.tensor([[1.0, 2.0, 0.0]]), torch.tensor([[0.0, 1.0, 1.0]]), topk=3)
+    assert tied.item() == 0.5
+    # With one best plan, a wrong order among the others no longer counts.
+    cost, distance = torch.tensor([[1.0, 9.0, 5.0]]), torch.tensor([[0.0, 1.0, 2.0]])
+    assert ranking_concordance(cost, distance, topk=1).item() == 1.0
+    assert ranking_concordance(cost, distance, topk=3).item() == pytest.approx(2 / 3)
+
+
+def test_ranking_concordance_separates_a_wrong_order_from_equal_prediction_error() -> None:
+    """Predictions equally far from the real outcomes can keep or reverse the planner's choice."""
+    goal = torch.zeros(2)
+    outcome = torch.tensor([[1.0, 0.0], [2.0, 0.0]])  # The first candidate ends closer to the goal.
+    keeps = outcome + torch.tensor([[-0.75, 0.0], [0.75, 0.0]])
+    reverses = outcome + torch.tensor([[0.75, 0.0], [-0.75, 0.0]])
+    assert (keeps - outcome).square().mean() == (reverses - outcome).square().mean()
+    distance = (outcome - goal).norm(dim=-1)[None]
+    scores = [ranking_concordance((p - goal).square().sum(-1)[None], distance, topk=2).item() for p in (keeps, reverses)]
+    assert scores == [1.0, 0.0]
 
 
 def test_prediction_residuals_known_answers_and_collapse_separation() -> None:

@@ -41,6 +41,17 @@ the baseline are equally good, from their outcomes on the same tasks (`paired_p`
 `p vs <baseline>`. Both count the tasks as independent draws. Neither covers the spread across
 training seeds, which `summarize_results.py` reports.
 
+Why planning fails: `--rank-candidates S` (toy and Grid9) draws S random plans of `--horizon` steps
+per task, executes each from the start state, and reports how often the model's goal cost ranks a
+truly best plan ahead of a worse one (`ranking_concordance`: 1 is the true order, 0.5 is chance). The
+best plans are the share of S that the planner keeps, `--topk` of `--num-samples`.
+`rank/realized` scores the frames that the plans really reach, `rank/predicted` the model's
+predictions of them.
+  - Low `rank/realized`: latent distance to the goal does not follow the true distance (encoder).
+  - High `rank/realized` but low `rank/predicted`: the rollout loses the order (predictor; on
+    grid9-l4 and -l5 also slips and wind, which no model can predict).
+  - Both high but low `success_rate`: look at the search and its `--budget`.
+
 Planners: `cem` (`--topk` elites, the best tenth by default; LeWM's 30 on swm; `--warm-start`
 carries the unexecuted plan tail into the next initial mean), `mppi` (`--mppi-noise-std`, the
 fixed sampling std), `grad`
@@ -97,7 +108,9 @@ from pathlib import Path
 import torch
 
 from cleanjepa import file_fingerprint, import_encoder_modules, pick_device
+from cleanjepa.accel import gpu_normalize_pixels
 from cleanjepa.data import episode_groups, resolve_data, split_episodes
+from cleanjepa.evaluation import ranking_concordance
 from cleanjepa.hub import load_world_model_for_eval
 from cleanjepa.models import HJEPAWorldModel, LeWAM
 from cleanjepa.planners import (
@@ -183,6 +196,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--upper-horizon", type=int, default=None, help="hjepa: planning horizon for levels 2..N.")
     p.add_argument("--cost-level", type=int, default=None, help="hjepa: Level-1 cost-ladder projection target level.")
     p.add_argument("--action-cost-weight", type=float, default=0.0, help="hjepa: cross-level macro-action MSE weight.")
+    p.add_argument("--rank-candidates", type=int, default=0,
+                   help="toy and Grid9: random plans per task for the rank/ metrics (0: off).")  # fmt: skip
     p.add_argument("--seed", type=int, default=None, help="Seeds the tasks and the planner (swm: 42, otherwise 0).")
     p.add_argument("--device", type=str, default="auto", help="auto (CUDA, then MPS, then CPU), cpu, mps, or cuda.")
     p.add_argument("--out", type=str, default=None, help="Optional cleanjepa.result/v1 JSON output path.")
@@ -248,6 +263,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         p.error(f"--shared-history applies to --planner cem and mppi only, got {args.planner!r}")
     if args.shared_history and args.compile_rollout:
         p.error("--shared-history cannot be combined with --compile-rollout")
+    if args.rank_candidates and (kind == "swm" or args.ckpt is None or args.rank_candidates < 2):
+        p.error("--rank-candidates needs at least 2 plans, a --ckpt, and --env toy or grid9-<level>")
     if args.held_out and kind != "swm":
         p.error("--held-out applies to the swm worlds, whose tasks come from --data")
     if args.held_out and args.ckpt is None:
@@ -441,13 +458,48 @@ def make_planner(
     )  # fmt: skip
 
 
+@torch.no_grad()
+def rank_candidates(
+    args: argparse.Namespace, model: torch.nn.Module, img_size: int, action_stats: dict, world: PlanningWorld,
+    device: torch.device,
+) -> dict[str, float]:  # fmt: skip
+    """Mean `ranking_concordance` of the goal cost on predicted and on realized final states."""
+    B, S, H = world.num_tasks, args.rank_candidates, model.history_size
+    generator = torch.Generator().manual_seed(args.seed + 4)
+    draws = [world.random_actions(generator) for _ in range(S * args.horizon)]
+    plans = torch.stack(draws, dim=1).unflatten(1, (S, args.horizon))  # (B, S, K, A)
+    frames, distance = world.execute(plans)
+    world.reset()
+
+    def model_input(images: torch.Tensor) -> torch.Tensor:
+        return gpu_normalize_pixels(images.to(device)[:, None], img_size=img_size)  # (B, 1, C, h, w)
+
+    def normalized(actions: torch.Tensor) -> torch.Tensor:
+        return ((actions - action_stats["mean"].cpu()) / action_stats["std"].cpu()).float().to(device)
+
+    # The start frame repeated H times with rest actions between copies, as `MPCPolicy` begins.
+    start_emb = model.encode_pixels(model_input(world.render()).expand(-1, H, -1, -1, -1))  # (B, H, ...)
+    goal_emb = model.encode_pixels(model_input(world.goal_frames()))  # (B, 1, ...)
+    past = normalized(world.rest_action).expand(B, H - 1, -1)
+    costs: dict[str, list[torch.Tensor]] = {"predicted": [], "realized": []}
+    for plan, frame in zip(normalized(plans).unbind(dim=1), frames.unbind(dim=1), strict=True):
+        predicted = model.rollout(start_emb, torch.cat([past, plan], dim=1))  # (B, H + K, ...)
+        costs["predicted"].append(model.goal_cost(predicted[:, None], goal_emb))  # (B, 1)
+        costs["realized"].append(model.goal_cost(model.encode_pixels(model_input(frame))[:, None], goal_emb))
+    topk = max(1, S * args.topk // args.num_samples)
+    return {
+        f"rank/{name}": ranking_concordance(torch.cat(cost, dim=1).cpu(), distance, topk).nanmean().item()
+        for name, cost in costs.items()
+    }
+
+
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     world = make_world(args)
     config: dict[str, object] = {k: getattr(args, k) for k in (
         "env", "ckpt", "planner", "num_eval", "horizon", "budget", "num_samples", "n_steps", "topk",
         "warm_start", "far", "held_out", "amp", "max_batch", "compile_rollout", "shared_history",
-        "seed",
+        "rank_candidates", "seed",
     )}  # fmt: skip
     config.update(world.protocol)
     if args.planner == "mppi":
@@ -534,6 +586,8 @@ def main(argv: list[str] | None = None) -> None:
         extra["planner_calls"] = len(policy.plan_seconds)
         if "env_seeds" in out:
             extra["env_seeds"] = out["env_seeds"].tolist()
+        if args.rank_candidates:
+            metrics.update(rank_candidates(args, model, cfg["img_size"], action_stats, world, device))
 
     ci95 = {name: list(wilson(sum(outcomes), len(outcomes))) for name, outcomes in solved.items()}
     result = make_result(world.kind, metrics, config, world.data, device=device)
