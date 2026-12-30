@@ -302,7 +302,10 @@ def _typed_config(config_path: str | None, preset: str | None, overrides: Sequen
 def parse_wm_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """Parse `recipes/train_wm.py` CLI arguments combining YAML configs, presets, and flat flags."""
     tokens = list(sys.argv[1:] if argv is None else argv)
-    p = argparse.ArgumentParser(description="Train a composable JEPA World Model.")
+    # allow_abbrev=False: _split_config_args matches --config/--preset by exact spelling
+    # before argparse runs, so an abbreviated --confi/--pres would be recorded in args
+    # but never applied to the typed config. Reject abbreviations instead.
+    p = argparse.ArgumentParser(description="Train a composable JEPA World Model.", allow_abbrev=False)
     p.add_argument("--config", type=str, default=None,
                    help="YAML/JSON WorldModelConfig preset; dotted flags override it and --preset.")  # fmt: skip
     p.add_argument("--preset", type=str, default=None, help=f"Comma-separated flag presets: {', '.join(PRESETS)}.")
