@@ -300,12 +300,13 @@ def test_synthetic_dataset_and_build_image_dataset_factory(
     with pytest.raises(FileNotFoundError, match="val"):
         build_image_dataset(DataConfig(source="imagefolder", path=str(missing_split_root), split="val"))
 
-    # DataConfig.extra passes source-specific keys through cleanly.
-    extra_ds = build_image_dataset(
-        DataConfig(source="synthetic", extra={"num_samples": 12, "num_classes": 3, "seed": 2}),
+    # Typed source options can still be overridden at runtime.
+    typed_ds = build_image_dataset(
+        DataConfig(source="synthetic", num_samples=12, num_classes=3, seed=2),
+        num_samples=10,
         img_size=8,
     )
-    assert len(extra_ds) == 12
+    assert len(typed_ds) == 10
 
     # HDF5 source adapter: converts (H, W, C) uint8 -> (C, H, W) uint8 and returns label 0
     class FakeHDF5FrameDataset(Dataset):
@@ -341,6 +342,49 @@ def test_synthetic_dataset_and_build_image_dataset_factory(
 
     with pytest.raises(ValueError, match="Unknown data source"):
         build_image_dataset({"source": "unknown_source"})
+
+
+def test_builtin_data_factories_reject_extra_and_preserve_defaults() -> None:
+    from cleanjepa.configs import TrainConfig, parse_config_cli, to_dict
+    from cleanjepa.data import build_video_dataset
+    from cleanjepa.data.multimodal import build_multimodal_dataset
+
+    for build, source, samples, classes in (
+        (build_image_dataset, "synthetic", 256, 4),
+        (build_video_dataset, "synthetic", 128, 4),
+        (build_multimodal_dataset, "synthetic", 256, 8),
+        (build_multimodal_dataset, "synthetic_video", 128, 4),
+    ):
+        cfg = parse_config_cli(TrainConfig, ["--data.source", source])
+        for data in (cfg.data, to_dict(cfg.data)):
+            ds = build(data, img_size=16)
+            assert (len(ds), ds.num_classes) == (samples, classes)
+        configured = build(DataConfig(source=source, num_samples=7, num_classes=3), img_size=16)
+        assert (len(configured), configured.num_classes) == (7, 3)
+
+        bad = parse_config_cli(TrainConfig, ["--data.source", source, "--data.extra.num_sampels", "7"])
+        for data in (bad.data, to_dict(bad.data)):
+            with pytest.raises(ValueError, match=r"data\.extra\.num_sampels.*data\.num_samples"):
+                build(data)
+
+
+def test_data_column_defaults_and_explicit_null() -> None:
+    image = torch.zeros((3, 8, 8), dtype=torch.uint8)
+    rows = [{"photo": image, "target": 7}]
+    cfg = DataConfig(source="hf", image_key="photo", label_key="target")
+    assert build_image_dataset(cfg, dataset=rows)[0][1] == 7
+    cfg.label_key = None
+    assert build_image_dataset(cfg, dataset=rows)[0][1] == 0
+
+    shards = DataConfig(source="webdataset", path="train-{0..2}.tar", shuffle_buffer=32)
+    ds = build_image_dataset(shards, pipeline=[(image, 2)])
+    assert (ds.urls, ds.image_key, ds.label_key) == (shards.path, "jpg;png;jpeg;webp", "cls")
+    assert ds.shuffle_buffer == 32
+    shards.urls = ["a.tar", "b.tar"]
+    shards.label_key = None
+    without_labels = build_image_dataset(shards, pipeline=[(image,)])
+    assert without_labels.urls == shards.urls
+    assert without_labels.label_key is None
 
 
 def test_gpu_batch_transforms_known_answers_and_normalize_pipeline() -> None:

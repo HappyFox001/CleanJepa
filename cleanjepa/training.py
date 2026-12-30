@@ -114,6 +114,21 @@ def validate_pretrain_config(cfg: Any) -> None:
         raise ValueError("objective.extra.wsd_cooldown=true requires optim.schedule='wsd'.")
 
 
+def _promote_legacy_extra(
+    saved: dict[str, Any], section: str, defaults: Mapping[str, Any]
+) -> None:
+    """Promote now-typed keys from `<section>.extra` without mutating the checkpoint."""
+    raw = saved.get(section)
+    if not isinstance(raw, Mapping):
+        return
+    sec = dict(raw)
+    extra = dict(sec.get("extra", {}))
+    for key, default in defaults.items():
+        if key != "extra" and key not in sec:
+            sec[key] = extra.pop(key, default)
+    saved[section] = {**sec, "extra": extra}
+
+
 def validate_pretrain_resume(
     ckpt: Mapping[str, Any],
     cfg: Any,
@@ -130,7 +145,7 @@ def validate_pretrain_resume(
     recorded, refuses to resume if the fingerprint differs (allowing relocated `data.path` values
     with identical contents while preserving legacy checkpoints without a recorded fingerprint).
     """
-    from cleanjepa.configs import MaskingConfig, config_mismatches, to_dict
+    from cleanjepa.configs import DataConfig, MaskingConfig, config_mismatches, to_dict
 
     if ckpt.get("format") != expected_format:
         raise SystemExit(
@@ -142,13 +157,9 @@ def validate_pretrain_resume(
     sys_cfg = dict(saved.get("system", {}))
     sys_cfg.setdefault("fp8_recipe", "tensorwise")
     saved["system"] = sys_cfg
-    # Checkpoints saved before the masking settings had typed fields keep them in `masking.extra`,
-    # and a setting missing there too was trained with today's default.
-    masking = dict(saved.get("masking", {}))
-    extra = dict(masking.get("extra", {}))
-    typed = to_dict(MaskingConfig())
-    moved = {k: extra.pop(k) for k in list(extra) if k in typed and k not in masking}
-    saved["masking"] = {**typed, **masking, **moved, "extra": extra}
+    # Earlier checkpoints stored now-typed settings under `<section>.extra`.
+    for section, default_cfg in (("data", DataConfig()), ("masking", MaskingConfig())):
+        _promote_legacy_extra(saved, section, to_dict(default_cfg))
     mismatches = config_mismatches(saved, cfg, ignore=keys)
     if mismatches:
         details = ", ".join(f"{k}: {old!r} -> {new!r}" for k, (old, new) in mismatches.items())
