@@ -7,8 +7,9 @@ mapping, and success test; `rollout` runs any policy on them, so `recipes/eval_p
 every world with the same loop. Worlds whose own library runs the episodes (`SwmPlanningWorld`)
 override `rollout`.
 
-A new world implements `reset`, `render`, `step`, `success`, and `random_actions` (or overrides
-`rollout`), sets the class attributes below, and registers itself in `recipes/eval_plan.py`.
+A new world implements `reset`, `render`, `step`, `success`, `distance`, and `random_actions` (or
+overrides `rollout`), sets the class attributes below, and registers itself in
+`recipes/eval_plan.py`.
 """
 
 from __future__ import annotations
@@ -86,6 +87,10 @@ class PlanningWorld:
         """(B,) bool, tasks whose goal is reached."""
         raise NotImplementedError
 
+    def distance(self) -> torch.Tensor:
+        """(B,) distance from the current state to the goal."""
+        raise NotImplementedError
+
     def final_metrics(self) -> dict[str, torch.Tensor]:
         """Per-task (B,) metrics when the episode stops, averaged into the result."""
         return {}
@@ -115,6 +120,26 @@ class PlanningWorld:
             steps += active.long()
             done |= self.success()
         return {"success": done, "steps": steps, **self.final_metrics()}
+
+    @torch.no_grad()
+    def execute(self, plans: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Execute S open-loop plans per task, each from the start state with the same dynamics draws.
+
+        Args:
+            plans: (B, S, K, A) raw actions.
+
+        Returns:
+            Final frames (B, S, 3, H, W) uint8 and final distances to the goal (B, S).
+        """
+        active = torch.ones(self.num_tasks, dtype=torch.bool)
+        frames, distances = [], []
+        for plan in plans.unbind(dim=1):  # (B, K, A)
+            self.reset()
+            for action in plan.unbind(dim=1):
+                self.step(action, active)
+            frames.append(self.render())
+            distances.append(self.distance())
+        return torch.stack(frames, dim=1), torch.stack(distances, dim=1)
 
 
 class RandomPolicy:
@@ -265,10 +290,13 @@ class ToyPlanningWorld(PlanningWorld):
         return action
 
     def success(self) -> torch.Tensor:
-        return (self.pos - self.goal).norm(dim=-1) < self.threshold
+        return self.distance() < self.threshold
+
+    def distance(self) -> torch.Tensor:
+        return (self.pos - self.goal).norm(dim=-1)
 
     def final_metrics(self) -> dict[str, torch.Tensor]:
-        return {"final_dist": (self.pos - self.goal).norm(dim=-1)}
+        return {"final_dist": self.distance()}
 
     def random_actions(self, generator: torch.Generator) -> torch.Tensor:
         return torch.rand(self.num_tasks, 2, generator=generator) * 2 - 1
@@ -328,8 +356,11 @@ class Grid9PlanningWorld(PlanningWorld):
     def success(self) -> torch.Tensor:
         return (self.world.target() == self.goal_cell).all(dim=1)
 
+    def distance(self) -> torch.Tensor:
+        return (self.world.target() - self.goal_cell).abs().sum(dim=1).float()
+
     def final_metrics(self) -> dict[str, torch.Tensor]:
-        return {"final_l1": (self.world.target() - self.goal_cell).abs().sum(dim=1).float()}
+        return {"final_l1": self.distance()}
 
     def random_actions(self, generator: torch.Generator) -> torch.Tensor:
         return ACTIONS[torch.randint(0, 5, (self.num_tasks,), generator=generator)].float()
