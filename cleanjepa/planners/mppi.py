@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import torch
 
+from cleanjepa.accel import disable_autocast
 from cleanjepa.models.jepa import JEPAWorldModel
 from cleanjepa.planners._common import (
     check_amp,
@@ -106,7 +107,9 @@ class MPPISolver:
                 # Shift costs by min for numerical stability
                 shifted = costs - costs.min(dim=1, keepdim=True).values
                 weights = torch.softmax(-shifted / max(self.temperature, 1e-6), dim=1)  # (B, S)
-                mean = torch.einsum("bs,bsha->bha", weights, candidates)
+                # Ambient autocast would round the action mean before the next iteration.
+                with disable_autocast(device):
+                    mean = torch.einsum("bs,bsha->bha", weights, candidates)
 
             return mean
 
