@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import json
 import math
+import sys
 from pathlib import Path
 
 import pytest
 import torch
-from helpers import _load_recipe, _record_checkpointing
+from helpers import (
+    DISTRIBUTED_STRATEGIES,
+    _load_recipe,
+    _record_checkpointing,
+    _run_two_ranks,
+)
 
 from cleanjepa import (
     MultimodalJEPA,
@@ -327,6 +333,24 @@ def test_pretrain_multimodal_activation_checkpointing_parity(
         assert torch.allclose(plain_state[key], ckpt_state[key], atol=1e-5, rtol=0.0), (
             f"Activation checkpointing mismatch in {key}"
         )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="uses torchrun with the gloo backend")
+@pytest.mark.parametrize("strategy", DISTRIBUTED_STRATEGIES)
+def test_pretrain_multimodal_two_ranks_log_like_one_process(tmp_path: Path, strategy: str) -> None:
+    runs = tmp_path / "one", tmp_path / "two"
+    _load_recipe("pretrain_multimodal").main(_tiny_vljepa_args(runs[0], epochs=1))
+    args = _tiny_vljepa_args(runs[1], "--system.dist_strategy", strategy, epochs=1)
+    result = _run_two_ranks("recipes/pretrain_multimodal.py", args)
+    assert result.returncode == 0, result.stderr[-3000:]
+
+    one, two = (
+        [row for row in _read_jsonl(run / "metrics.jsonl") if "grad_norm" in row] for run in runs
+    )
+    assert len(one) == len(two) > 3
+    keys = ("loss", "pred_loss", "reg_loss", "cos_sim", "grad_norm", "eff_rank", "i2t_r1")
+    for a, b in zip(one[:3], two[:3], strict=True):
+        assert [b[k] for k in keys] == pytest.approx([a[k] for k in keys], rel=1e-3, abs=1e-4)
 
 
 @pytest.mark.parametrize("mode", ["sigreg_muon", "ema_adamw"])

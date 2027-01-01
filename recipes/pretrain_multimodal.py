@@ -96,7 +96,12 @@ from cleanjepa.configs import (
     to_dict,
 )
 from cleanjepa.data.multimodal import SimpleHashTokenizer, build_multimodal_dataset
-from cleanjepa.distributed import all_gather_with_grad, cleanup_distributed, init_distributed
+from cleanjepa.distributed import (
+    all_gather_with_grad,
+    cleanup_distributed,
+    init_distributed,
+    mean_over_ranks,
+)
 from cleanjepa.models.multimodal import build_multimodal_model
 from cleanjepa.optim import (
     apply_lr_wd,
@@ -843,6 +848,19 @@ def main(argv: Sequence[str] | None = None) -> None:
                     (cfg.log_every > 0 and global_step % cfg.log_every == 0)
                     or step_in_epoch == steps_per_epoch
                 )
+                if should_log:
+                    logged = mean_over_ranks(
+                        {
+                            "loss": loss,
+                            "pred_loss": pred_loss,
+                            "reg_loss": reg_loss,
+                            "cos_sim": cos_sim,
+                            **extra_stats,
+                        },
+                        device,
+                    )
+                    vis_align = all_gather_with_grad(vis_align)
+                    txt_align = all_gather_with_grad(txt_align)
                 if should_log and is_main:
                     synchronize(device)
                     elapsed = max(time.perf_counter() - t_window, 1e-6)
@@ -852,10 +870,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                     record: dict[str, object] = {
                         "epoch": epoch,
                         "step": global_step,
-                        "loss": float(loss.item()),
-                        "pred_loss": float(pred_loss.item()),
-                        "reg_loss": float(reg_loss.item()),
-                        "cos_sim": float(cos_sim.item()),
+                        **logged,
                         "grad_norm": grad_norm,
                         "eff_rank": float(diag["eff_rank"].item()),
                         "emb_std": float(diag["emb_std"].item()),
@@ -865,7 +880,6 @@ def main(argv: Sequence[str] | None = None) -> None:
                         "lr": lr,
                         "wd": wd,
                         "pairs_per_s": round(pairs_per_s, 1),
-                        **extra_stats,
                     }
                     if momentum is not None:
                         record["momentum"] = momentum

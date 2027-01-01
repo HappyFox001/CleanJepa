@@ -17,6 +17,7 @@ from helpers import (
     _load_recipe,
     _NormalizedDataset,
     _placeholder_data,
+    _run_two_ranks,
     _toy_args,
     _toy_episodes,
     _train,
@@ -429,30 +430,6 @@ def test_dino_wm_commands_keep_raw_patches(monkeypatch):
 DSREG_FAST = ["--dsreg", "--dsreg-k", "8", "--dsreg-refit", "64", "--dsreg-refit-steps", "20", "--dsreg-refit-restarts", "2"]
 
 
-def _run_ddp_train_wm(extra_args: list[str], timeout: int = 600) -> subprocess.CompletedProcess[str]:
-    """Launch `recipes/train_wm.py` across 2 CPU gloo ranks, handling macOS loopback rendezvous."""
-    root = Path(__file__).resolve().parents[1]
-    env = {**os.environ, "PYTHONPATH": str(root), "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1"}
-    if sys.platform == "darwin":
-        # On macOS, gloo can bind a non-loopback interface and hang, and --standalone's c10d
-        # rendezvous fails/hangs on Darwin; static loopback rendezvous with lo0 avoids both.
-        import socket
-
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
-        env["GLOO_SOCKET_IFNAME"] = "lo0"
-        env["MASTER_ADDR"] = "127.0.0.1"
-        rdzv_args = ["--master_addr=127.0.0.1", f"--master_port={port}"]
-    else:
-        rdzv_args = ["--standalone"]
-    cmd = [
-        sys.executable, "-m", "torch.distributed.run", *rdzv_args, "--nproc_per_node=2",
-        str(root / "recipes" / "train_wm.py"), *extra_args,
-    ]  # fmt: skip
-    return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout)
-
-
 @pytest.mark.skipif(sys.platform == "win32", reason="uses torchrun with the gloo backend")
 @pytest.mark.parametrize(
     "extra", [[], DSREG_FAST, ["--preset", "splitjepa", "--split-pair-bins", "25"]], ids=["lewm", "dsreg", "splitjepa"]
@@ -460,8 +437,9 @@ def _run_ddp_train_wm(extra_args: list[str], timeout: int = 600) -> subprocess.C
 def test_train_wm_ddp_two_cpu_ranks(tmp_path, extra):
     # With --dsreg the parameter check below also covers the rotation head, which every rank updates
     # outside DDP from the same gathered batch; --splitjepa adds each rank's matched frames.
-    result = _run_ddp_train_wm(
-        [*_toy_args(tmp_path), *TINY_TRAIN_ARGS, "--batch-size", "16", "--epochs", "2", "--save-dir", str(tmp_path), *extra]
+    result = _run_two_ranks(
+        "recipes/train_wm.py",
+        [*_toy_args(tmp_path), *TINY_TRAIN_ARGS, "--batch-size", "16", "--epochs", "2", "--save-dir", str(tmp_path), *extra],
     )
     assert result.returncode == 0, result.stderr[-3000:]
     assert "parameters identical on all 2 ranks" in result.stdout
@@ -485,13 +463,13 @@ def test_train_wm_ddp_frozen_cache_two_cpu_ranks(tmp_path):
     ]  # fmt: skip
 
     online_dir = tmp_path / "online"
-    online_res = _run_ddp_train_wm([*common, "--save-dir", str(online_dir)])
+    online_res = _run_two_ranks("recipes/train_wm.py", [*common, "--save-dir", str(online_dir)])
     assert online_res.returncode == 0, online_res.stderr[-3000:]
     assert "parameters identical on all 2 ranks" in online_res.stdout
 
     cache_dir = tmp_path / "cache"
     cached_dir = tmp_path / "cached"
-    cached_res = _run_ddp_train_wm([*common, "--frozen-cache-dir", str(cache_dir), "--save-dir", str(cached_dir)])
+    cached_res = _run_two_ranks("recipes/train_wm.py", [*common, "--frozen-cache-dir", str(cache_dir), "--save-dir", str(cached_dir)])
     assert cached_res.returncode == 0, cached_res.stderr[-3000:]
     assert "parameters identical on all 2 ranks" in cached_res.stdout
     # Rank 0 builds the cache once before the barrier; rank 1 waits and loads it without rebuilding.
@@ -526,7 +504,7 @@ def test_train_wm_ddp_frozen_cache_two_cpu_ranks(tmp_path):
     # A resumed two-rank run reuses the existing cache with zero rebuilds and matches bit-for-bit.
     stat_before = (cache_dir / "features.npy").stat()
     resumed_dir = tmp_path / "resumed"
-    resumed_res = _run_ddp_train_wm([
+    resumed_res = _run_two_ranks("recipes/train_wm.py", [
         *common, "--frozen-cache-dir", str(cache_dir),
         "--resume", str(cached_dir / "epoch_01.pt"), "--save-dir", str(resumed_dir),
     ])  # fmt: skip
