@@ -260,6 +260,15 @@ def test_latent_mcc_known_answers():
         latent_mcc(z, h[:, :2])
 
 
+@pytest.mark.parametrize("bad", [math.nan, math.inf])
+def test_latent_mcc_rejects_nonfinite_samples(bad):
+    g = torch.Generator().manual_seed(0)
+    z, h = torch.randn(8, 2, generator=g), torch.randn(8, 3, generator=g)
+    h[0] = bad  # One bad sample makes every correlation NaN.
+    with pytest.raises(ValueError, match="finite"):
+        latent_mcc(z, h)
+
+
 def test_fit_rotation_keeps_the_identity_when_it_is_optimal():
     jac = torch.zeros(10, 4, 2)
     jac[:, 0, 0], jac[:, 2, 1] = 1.0, -2.0  # Already one latent per coordinate.

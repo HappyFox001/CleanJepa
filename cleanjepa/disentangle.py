@@ -309,6 +309,9 @@ def latent_mcc(z: torch.Tensor, h: torch.Tensor, eps: float = 1e-8) -> float:
     zs = (z - z.mean(0)) / z.std(0).clamp_min(eps)
     hs = (h - h.mean(0)) / h.std(0).clamp_min(eps)
     corr = (zs.T @ hs / (z.size(0) - 1)).abs().clamp(max=1.0)  # (m, d)
+    # NaN compares false with everything, so the matching below would never terminate.
+    if not torch.isfinite(corr).all():
+        raise ValueError("latent_mcc needs finite z and h with at least 2 samples")
     cols = _max_assignment(corr.tolist())
     return corr[torch.arange(z.size(1)), torch.tensor(cols)].mean().item()
 
