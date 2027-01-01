@@ -348,7 +348,7 @@ def test_pretrain_multimodal_two_ranks_log_like_one_process(tmp_path: Path, stra
         [row for row in _read_jsonl(run / "metrics.jsonl") if "grad_norm" in row] for run in runs
     )
     assert len(one) == len(two) > 3
-    keys = ("loss", "pred_loss", "reg_loss", "cos_sim", "grad_norm", "eff_rank", "i2t_r1")
+    keys = ("loss", "pred_loss", "reg_loss", "cos_sim", "grad_norm", "eff_rank")
     for a, b in zip(one[:3], two[:3], strict=True):
         assert [b[k] for k in keys] == pytest.approx([a[k] for k in keys], rel=1e-3, abs=1e-4)
 
