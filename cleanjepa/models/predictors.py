@@ -22,6 +22,7 @@ from cleanjepa.models.ac_predictor import ACPredictor
 from cleanjepa.models.masked_predictor import MaskedPredictor
 from cleanjepa.models.multimodal import CrossModalPredictor
 from cleanjepa.models.predictor import ARPredictor, TokenPredictor
+from cleanjepa.registry import build_registered, register_builder
 
 PredictorBuilder = Callable[[Mapping[str, object]], nn.Module]
 
@@ -48,11 +49,7 @@ def register_predictor(name: str, builder: PredictorBuilder) -> None:
 
     Re-registering a name raises `ValueError` so a typo cannot silently overwrite a built-in.
     """
-    if not name:
-        raise ValueError("predictor name must not be empty")
-    if name in PREDICTORS:
-        raise ValueError(f"predictor {name!r} is already registered")
-    PREDICTORS[name] = builder
+    register_builder(PREDICTORS, "predictor", name, builder)
 
 
 def list_predictors() -> list[str]:
@@ -69,15 +66,9 @@ def build_predictor(cfg: Mapping[str, object] | PredictorConfig) -> nn.Module:
     """
     mapping = predictor_settings(cfg)
     name = str(mapping.get("predictor", mapping.get("name", "masked")))
-    builder = PREDICTORS.get(name)
-    if builder is None:
-        raise ValueError(f"Unknown predictor {name!r}; registered predictors are {sorted(PREDICTORS)}.")
     if name in _BUILTIN_PREDICTORS and isinstance(cfg, PredictorConfig):
         reject_extra("predictor", cfg)
-    try:
-        return builder(mapping)
-    except KeyError as error:
-        raise ValueError(f"predictor {name!r} needs config key {error.args[0]!r}") from error
+    return build_registered(PREDICTORS, "predictor", name, mapping)
 
 
 def _build_masked(cfg: Mapping[str, object]) -> nn.Module:

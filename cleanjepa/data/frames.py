@@ -5,11 +5,10 @@ Files come from `resolve_data` (`cleanjepa.data.hub`): a local path or a dataset
 
 from __future__ import annotations
 
-import os
-from typing import Any
-
 import torch
 from torch.utils.data import Dataset
+
+from cleanjepa.data.hdf5 import hdf5_state, open_hdf5
 
 
 class HDF5FrameDataset(Dataset):
@@ -29,24 +28,19 @@ class HDF5FrameDataset(Dataset):
         import h5py
         import hdf5plugin  # noqa: F401
 
-        self.path, self._file, self._pid = path, None, None
+        self.path = path
         with h5py.File(path, "r") as f:
             self.length = len(f["pixels"])
 
     def __len__(self) -> int:
         return self.length
 
+    def _open(self):
+        return open_hdf5(self)
+
+    def __getstate__(self) -> dict[str, object]:
+        return hdf5_state(self)
+
     def __getitem__(self, i: int) -> torch.Tensor:
         """Row i -> frame (H, W, C), uint8."""
-        pid = os.getpid()
-        if self._file is None or self._pid != pid:
-            import h5py
-            import hdf5plugin  # noqa: F401
-
-            self._file = h5py.File(self.path, "r")
-            self._pid = pid
-        return torch.from_numpy(self._file["pixels"][i])
-
-    def __getstate__(self) -> dict[str, Any]:
-        # An open h5py handle cannot be pickled; a copy sent to a spawned worker reopens the file.
-        return {**self.__dict__, "_file": None, "_pid": None}
+        return torch.from_numpy(self._open()["pixels"][i])

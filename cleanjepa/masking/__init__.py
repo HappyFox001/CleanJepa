@@ -16,6 +16,7 @@ from cleanjepa.configs.io import reject_extra
 from cleanjepa.configs.schema import MaskingConfig
 from cleanjepa.masking.multiblock import MultiBlock2DMasker, MultiBlock3DMasker
 from cleanjepa.masking.multiview import MultiViewGenerator
+from cleanjepa.registry import build_registered, register_builder
 
 MaskerBuilder = Callable[[Mapping[str, object]], Any]
 
@@ -57,11 +58,7 @@ def register_masker(name: str, builder: MaskerBuilder) -> None:
         name: Value stored in `MaskingConfig.name` / `cfg["masking"]`.
         builder: Callable mapping the resolved config mapping to a masker instance.
     """
-    if not name:
-        raise ValueError("masker name must not be empty")
-    if name in MASKERS:
-        raise ValueError(f"masker {name!r} is already registered")
-    MASKERS[name] = builder
+    register_builder(MASKERS, "masker", name, builder)
 
 
 def list_maskers() -> list[str]:
@@ -89,15 +86,9 @@ def build_masker(
     """
     mapping = _as_masker_mapping(cfg, overrides)
     name = str(mapping.get("masking", mapping.get("name", "multiblock_2d")))
-    builder = MASKERS.get(name)
-    if builder is None:
-        raise ValueError(f"Unknown masker {name!r}; registered maskers are {sorted(MASKERS)}.")
     if name in _BUILTIN_MASKERS and isinstance(cfg, MaskingConfig):
         reject_extra("masking", cfg)
-    try:
-        return builder(mapping)
-    except KeyError as error:
-        raise ValueError(f"masker {name!r} needs config key {error.args[0]!r}") from error
+    return build_registered(MASKERS, "masker", name, mapping)
 
 
 def _build_multiblock_2d(cfg: Mapping[str, object]) -> MultiBlock2DMasker:

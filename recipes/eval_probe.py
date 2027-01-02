@@ -74,16 +74,6 @@ from cleanjepa.probes import (
 from cleanjepa.results import make_result, write_result
 from cleanjepa.training import json_safe
 
-__all__ = [
-    "SyntheticClusterDataset",
-    "SyntheticDenseDataset",
-    "SyntheticVideoClusterDataset",
-    "infer_encoder_spatial_and_temporal",
-    "is_video_encoder",
-    "load_encoder_checkpoint",
-    "make_random_baseline_encoder",
-]
-
 
 def _resolve_attentive_heads(embed_dim: int, requested: int | None) -> int:
     """Resolve `num_heads` for `AttentiveProbe`, defaulting to 6 or a clean divisor of `D`."""

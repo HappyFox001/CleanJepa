@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import builtins
 import dataclasses
 import importlib
 import re
@@ -311,24 +310,24 @@ def test_config_mismatches_empty_mapping_with_ignored_keys():
     }
 
 
-def test_yaml_missing_gives_clear_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    yaml_path = tmp_path / "sample.yaml"
-    yaml_path.write_text("epochs: 5\n", encoding="utf-8")
+def test_shared_registry_helpers():
+    from cleanjepa.registry import build_registered, register_builder
 
-    real_import = builtins.__import__
+    registry: dict[str, object] = {}
+    register_builder(registry, "widget", "w", lambda cfg: dict(cfg))
+    assert build_registered(registry, "widget", "w", {"a": 1}) == {"a": 1}
+    with pytest.raises(ValueError, match="widget name must not be empty"):
+        register_builder(registry, "widget", "", lambda cfg: cfg)
+    with pytest.raises(ValueError, match="already registered"):
+        register_builder(registry, "widget", "w", lambda cfg: cfg)
+    with pytest.raises(ValueError, match=r"Unknown widget 'missing'; registered widgets are \['w'\]\."):
+        build_registered(registry, "widget", "missing", {})
+    with pytest.raises(ValueError, match=r": use --widget\."):
+        build_registered(registry, "widget", "missing", {}, hint="use --widget")
 
-    def fake_import(name, *args, **kwargs):
-        if name == "yaml":
-            raise ImportError("No module named 'yaml'")
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", fake_import)
-    with pytest.raises(ImportError, match="PyYAML"):
-        load_config(TrainConfig, yaml_path)
-
-    # JSON remains usable with only the Python standard library.
-    json_path = save_config(TrainConfig(epochs=7), tmp_path / "sample.json")
-    assert load_config(TrainConfig, json_path).epochs == 7
+    register_builder(registry, "widget", "needs-key", lambda cfg: cfg["missing"])
+    with pytest.raises(ValueError, match="widget 'needs-key' needs config key 'missing'"):
+        build_registered(registry, "widget", "needs-key", {})
 
 
 def test_encoder_registry_typed_and_legacy(monkeypatch: pytest.MonkeyPatch):

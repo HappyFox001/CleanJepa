@@ -247,16 +247,9 @@ from cleanjepa import (
 )
 from cleanjepa.checkpoint import check_format, save_world_model
 from cleanjepa.configs.wm import (
-    DEFAULT_REG_WEIGHT,
     LEGACY_ARGS,
-    PRESETS,
     REG_ARGS,
     RESUME_FREE_ARGS,
-    WM_CHOICES,
-    WM_LEGACY_FIELDS,
-    apply_legacy_args,
-    legacy_args,
-    resolve_presets,
 )
 from cleanjepa.configs.wm import parse_wm_args as parse_args
 from cleanjepa.data import (
@@ -284,28 +277,6 @@ from cleanjepa.training import (
     validate_world_model_resume,
     warmup_cosine,
 )
-
-__all__ = [
-    "DEFAULT_REG_WEIGHT",
-    "LEGACY_ARGS",
-    "PRESETS",
-    "REG_ARGS",
-    "RESUME_FREE_ARGS",
-    "WM_CHOICES",
-    "WM_LEGACY_FIELDS",
-    "WorldModelStep",
-    "apply_legacy_args",
-    "check_resume",
-    "dsreg_observations",
-    "dsreg_refit_data",
-    "legacy_args",
-    "main",
-    "make_train_loader",
-    "parse_args",
-    "resolve_presets",
-    "splitjepa_invariance",
-    "validate",
-]
 
 
 class WorldModelStep(nn.Module):

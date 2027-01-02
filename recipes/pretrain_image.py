@@ -70,6 +70,12 @@ Examples:
   # DINO ViT-S/16 (multi-view self-distillation with EMA teacher + centering)
   python recipes/pretrain_image.py --config configs/dino_vit_s.yaml --data.path /path/to/imagenet
 
+  # Stream from the Hugging Face Hub. An epoch is `steps_per_epoch` batches and reads the shards in
+  # a new order. Every epoch of a split stored as one shard starts at the same samples, so there
+  # `steps_per_epoch` should cover the whole split.
+  python recipes/pretrain_image.py --config configs/lejepa_vit_s.yaml --data.source hf \\
+      --data.path <dataset> --data.streaming --data.shuffle_buffer 1000 --steps_per_epoch 5000
+
   # Fast CPU smoke run on built-in synthetic images
   python recipes/pretrain_image.py --config configs/lejepa_vit_s.yaml \\
       --data.source synthetic --data.batch_size 8 --data.num_workers 0 \\
@@ -85,7 +91,7 @@ metrics.jsonl at each training log step. Timings cover forward/loss and backward
 from __future__ import annotations
 
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from typing import Any
@@ -162,6 +168,7 @@ from cleanjepa.training import (
     resolve_amp,
     resolve_projector,
     seed_epoch,
+    stream_batches,
     unwrap_model,
     update_ema,
     validate_pretrain_config,
@@ -983,6 +990,10 @@ def main(argv: Sequence[str] | None = None) -> None:
             epoch_seed = seed_epoch(cfg.system.seed, epoch, shuffle_rng)
             if dist_sampler is not None:
                 dist_sampler.set_epoch(epoch_seed)
+            batches: Iterable[Any] = train_loader
+            if is_iterable:
+                train_ds.set_epoch(epoch_seed, rank, world_size)
+                batches = stream_batches(train_loader, steps_per_epoch)
             mask_gen.manual_seed(epoch_seed + 1 + rank)
 
             encoder.train()
@@ -997,9 +1008,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             t_window = time.perf_counter()
             imgs_window = 0
 
-            for batch in train_loader:
-                if is_iterable and step_in_epoch >= steps_per_epoch:
-                    break
+            for batch in batches:
                 images = extract_images(batch).to(device, non_blocking=pin_memory)
 
                 lr = lr_schedule(global_step)
