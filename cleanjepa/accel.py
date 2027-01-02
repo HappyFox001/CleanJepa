@@ -34,15 +34,22 @@ def pick_device(name: str = "auto") -> torch.device:
     Raises:
         RuntimeError: The requested backend is not available.
     """
+    # CUDA can report available with zero visible devices (e.g.
+    # CUDA_VISIBLE_DEVICES="" on Windows); that device cannot be used.
+    cuda_usable = torch.cuda.is_available() and torch.cuda.device_count() > 0
     if name == "auto":
-        if torch.cuda.is_available():
+        if cuda_usable:
             return torch.device("cuda")
         if torch.backends.mps.is_available():
             return torch.device("mps")
         return torch.device("cpu")
     device = torch.device(name)
-    if device.type == "cuda" and not torch.cuda.is_available():
+    if device.type == "cuda" and not cuda_usable:
         raise RuntimeError(f"--device {name} requested, but CUDA is not available.")
+    if device.type == "cuda" and device.index is not None and device.index >= torch.cuda.device_count():
+        raise RuntimeError(
+            f"--device {name} requested, but only {torch.cuda.device_count()} CUDA device(s) are visible."
+        )
     if device.type == "mps" and not torch.backends.mps.is_available():
         raise RuntimeError(f"--device {name} requested, but MPS is not available.")
     return device

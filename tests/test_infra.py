@@ -394,6 +394,21 @@ def test_pick_device_refuses_an_unavailable_backend(monkeypatch):
         pick_device("cuda:1")
 
 
+def test_pick_device_refuses_a_cuda_index_that_is_not_visible(monkeypatch):
+    # One visible GPU: cuda:0 is fine, cuda:1 names a device the machine lacks.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False)
+    assert pick_device("cuda:0") == torch.device("cuda", 0)
+    with pytest.raises(RuntimeError, match="only 1 CUDA device"):
+        pick_device("cuda:1")
+    # Available but zero visible devices: neither explicit cuda nor auto may pick it.
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
+    with pytest.raises(RuntimeError, match="CUDA is not available"):
+        pick_device("cuda")
+    assert pick_device("auto") == torch.device("cpu")
+
+
 def test_synchronize_waits_on_the_device_backend(monkeypatch):
     calls = []
     monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: calls.append(("cuda", device)))
