@@ -2,10 +2,13 @@
 
 import json
 import math
+import sys
 
 import pytest
 import torch
+from helpers import DISTRIBUTED_STRATEGIES, _run_two_ranks
 
+from cleanjepa.distributed import mean_over_ranks
 from cleanjepa.training import (
     NOT_RECORDED,
     append_jsonl,
@@ -453,6 +456,52 @@ def test_validate_parser_choices_and_world_model_resume():
     assert unwrap_model(_Wrap(_Wrap(inner))) is inner
     cycle = _CycleProxy()
     assert unwrap_model(cycle) is cycle
+
+
+TWO_RANK_CHECK = """
+import copy
+import sys
+import torch
+from cleanjepa.distributed import cleanup_distributed, init_distributed, mean_over_ranks
+from cleanjepa.models.predictor import MLPProjector
+from cleanjepa.training import wrap_distributed
+
+rank, _, device = init_distributed()
+torch.manual_seed(0)
+full = MLPProjector(4, 8, 4)
+wrapped = wrap_distributed(
+    copy.deepcopy(full), device=device, distributed=True, strategy=sys.argv[1]
+)
+# The halves differ in mean, so statistics of one half cannot stand in for the full batch.
+x = torch.randn(8, 4) + torch.arange(8.0).unsqueeze(1)
+full(x).square().mean().backward()
+wrapped(x.chunk(2)[rank]).square().mean().backward()
+for p, q in zip(wrapped.parameters(), full.parameters(), strict=True):
+    grad = p.grad.full_tensor() if hasattr(p.grad, "full_tensor") else p.grad
+    torch.testing.assert_close(grad, q.grad, atol=1e-6, rtol=1e-4)
+for a, b in zip(wrapped.buffers(), full.buffers(), strict=True):
+    torch.testing.assert_close(a, b)
+
+stats = {"a": float(rank), "b": torch.tensor(4.0 * rank)}
+# The second rank passes its keys in the opposite order.
+logged = mean_over_ranks(dict(sorted(stats.items(), reverse=rank == 1)), device)
+assert logged == {"a": 0.5, "b": 2.0}
+cleanup_distributed()
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="uses torchrun with the gloo backend")
+@pytest.mark.parametrize("strategy", DISTRIBUTED_STRATEGIES)
+def test_two_ranks_match_the_full_batch(tmp_path, strategy):
+    script = tmp_path / "check.py"
+    script.write_text(TWO_RANK_CHECK)
+    result = _run_two_ranks(script, [strategy])
+    assert result.returncode == 0, result.stderr[-3000:]
+
+
+def test_mean_over_ranks_in_one_process():
+    stats = {"loss": torch.tensor(0.5, requires_grad=True), "temp": 0.07}
+    assert mean_over_ranks(stats, torch.device("cpu")) == {"loss": 0.5, "temp": 0.07}
 
 
 def test_cpu_sync_batchnorm1d_matches_full_batch(monkeypatch):

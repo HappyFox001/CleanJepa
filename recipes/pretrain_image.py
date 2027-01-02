@@ -136,6 +136,7 @@ from cleanjepa.configs import (
     to_dict,
 )
 from cleanjepa.data import build_image_dataset
+from cleanjepa.distributed import mean_over_ranks
 from cleanjepa.evaluation import training_log_metrics
 from cleanjepa.masking import build_masker
 from cleanjepa.optim import (
@@ -1109,51 +1110,17 @@ def main(argv: Sequence[str] | None = None) -> None:
                 imgs_window += images.size(0) * world_size
 
                 if should_log:
-                    if distributed:
-                        with torch.no_grad():
-                            stats_t = all_gather_with_grad(
-                                torch.stack(
-                                    (
-                                        loss.detach().float(),
-                                        pred_loss.detach().float(),
-                                        reg_loss.detach().float(),
-                                        cos_sim.detach().float(),
-                                    )
-                                ).unsqueeze(0)
-                            )
-                            diag_emb_log = all_gather_with_grad(diag_emb.detach())
-                        loss_v, pred_v, reg_v, cos_v = stats_t.mean(dim=0).tolist()
-                        if extra_stats:
-                            stat_keys = list(extra_stats)
-                            stat_vals = torch.stack(
-                                [
-                                    extra_stats[k].detach().float().to(device)
-                                    if isinstance(extra_stats[k], torch.Tensor)
-                                    else torch.tensor(
-                                        float(extra_stats[k]), device=device, dtype=torch.float32
-                                    )
-                                    for k in stat_keys
-                                ]
-                            ).unsqueeze(0)
-                            with torch.no_grad():
-                                stat_t = all_gather_with_grad(stat_vals)
-                            logged_extra = dict(
-                                zip(stat_keys, stat_t.mean(dim=0).tolist(), strict=True)
-                            )
-                        else:
-                            logged_extra = {}
-                    else:
-                        diag_emb_log = diag_emb
-                        loss_v = float(loss.item())
-                        pred_v = float(pred_loss.item())
-                        reg_v = float(reg_loss.item())
-                        cos_v = float(cos_sim.item())
-                        logged_extra = {
-                            k: float(v.detach().item())
-                            if isinstance(v, torch.Tensor)
-                            else float(v)
-                            for k, v in extra_stats.items()
-                        }
+                    logged = mean_over_ranks(
+                        {
+                            "loss": loss,
+                            "pred_loss": pred_loss,
+                            "reg_loss": reg_loss,
+                            "cos_sim": cos_sim,
+                            **extra_stats,
+                        },
+                        device,
+                    )
+                    diag_emb = all_gather_with_grad(diag_emb.detach())
                 if should_log and is_main:
                     synchronize(device)
                     elapsed = max(time.perf_counter() - t_window, 1e-6)
@@ -1161,16 +1128,12 @@ def main(argv: Sequence[str] | None = None) -> None:
                     record: dict[str, object] = {
                         "epoch": epoch,
                         "step": global_step,
-                        "loss": loss_v,
-                        "pred_loss": pred_v,
-                        "reg_loss": reg_v,
-                        "cos_sim": cos_v,
+                        **logged,
                         "grad_norm": grad_norm,
-                        **training_log_metrics(diag_emb_log, profiler),
+                        **training_log_metrics(diag_emb, profiler),
                         "lr": lr,
                         "wd": wd,
                         "img_per_s": round(img_per_s, 1),
-                        **logged_extra,
                     }
                     if momentum is not None:
                         record["momentum"] = momentum

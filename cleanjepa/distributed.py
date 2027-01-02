@@ -1,4 +1,4 @@
-"""Distributed data-parallel helpers: process-group setup and a differentiable all-gather.
+"""Distributed helpers: process-group setup, a differentiable all-gather, and averaged logs.
 
 Used with `torchrun`; every helper falls back to single-process behavior when WORLD_SIZE is 1.
 """
@@ -6,6 +6,7 @@ Used with `torchrun`; every helper falls back to single-process behavior when WO
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 
 import torch
 import torch.distributed as dist
@@ -77,11 +78,30 @@ def all_gather_with_grad(x: torch.Tensor) -> torch.Tensor:
     return _AllGather.apply(x)
 
 
-class _CpuSyncBatchNorm1d(nn.BatchNorm1d):
-    """BatchNorm1d whose training statistics span all DDP ranks on CPU.
+def mean_over_ranks(
+    stats: Mapping[str, float | torch.Tensor], device: torch.device
+) -> dict[str, float]:
+    """Average scalars over all ranks for logging.
 
-    PyTorch's `nn.SyncBatchNorm` only accepts GPU modules, so gloo-based CPU DDP would otherwise
-    normalize with local batch statistics and diverge from a matched single-device full batch.
+    Every rank must call it with the same keys. A single process gets its own values back.
+    """
+    # Sorted, so that ranks agree on the position of each key.
+    values = {
+        k: v.item() if isinstance(v, torch.Tensor) else float(v) for k, v in sorted(stats.items())
+    }
+    if not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() == 1:
+        return values
+    total = torch.tensor(list(values.values()), dtype=torch.float32, device=device)
+    dist.all_reduce(total)
+    return dict(zip(values, (total / dist.get_world_size()).tolist(), strict=True))
+
+
+class _CpuSyncBatchNorm1d(nn.BatchNorm1d):
+    """BatchNorm1d whose training statistics span all ranks on CPU.
+
+    PyTorch's `nn.SyncBatchNorm` only accepts GPU modules, so gloo-based CPU training would
+    otherwise normalize with local batch statistics and diverge from a matched single-device full
+    batch.
     Normalization and the running-stat updates use the globally gathered batch, matching
     `nn.BatchNorm1d` on the concatenated batch while preserving its state-dict layout.
     """
@@ -135,7 +155,7 @@ class _CpuSyncBatchNorm1d(nn.BatchNorm1d):
 
 
 def _convert_cpu_batchnorm1d_inplace(model: nn.Module) -> nn.Module:
-    """Make `nn.BatchNorm1d` children global-statistics layers for CPU DDP."""
+    """Make `nn.BatchNorm1d` children global-statistics layers for CPU ranks."""
     for module in model.modules():
         if type(module) is nn.BatchNorm1d:
             module.__class__ = _CpuSyncBatchNorm1d

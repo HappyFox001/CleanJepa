@@ -3,15 +3,22 @@
 import importlib.util
 import json
 import math
+import os
+import socket
+import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import torch
+from torch.distributed import fsdp
 from torch.utils.data import Dataset
 
 from cleanjepa import CEMSolver, GradientPlanner, MPPISolver, ViTEncoder
 from cleanjepa.systems import scaling
 from cleanjepa.worlds.toy import STEP_SIZE, render, step
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _tiny_encoder():
@@ -19,7 +26,7 @@ def _tiny_encoder():
 
 
 def _load_recipe(name):
-    path = Path(__file__).resolve().parents[1] / "recipes" / f"{name}.py"
+    path = REPO_ROOT / "recipes" / f"{name}.py"
     spec = importlib.util.spec_from_file_location(f"recipe_{name}", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -36,6 +43,35 @@ def _record_checkpointing(monkeypatch):
 
     monkeypatch.setattr(scaling, "apply_activation_checkpointing", record)
     return calls
+
+
+DISTRIBUTED_STRATEGIES = [
+    "ddp",
+    pytest.param(
+        "fsdp2", marks=pytest.mark.skipif(not hasattr(fsdp, "fully_shard"), reason="needs FSDP2")
+    ),
+]
+
+
+def _run_two_ranks(script, args, timeout=600):
+    """Run a Python script on 2 CPU gloo ranks with torchrun, handling macOS loopback rendezvous."""
+    env = {**os.environ, "PYTHONPATH": str(REPO_ROOT), "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1"}
+    if sys.platform == "darwin":
+        # On macOS, gloo can bind a non-loopback interface and hang, and --standalone's c10d
+        # rendezvous fails/hangs on Darwin; static loopback rendezvous with lo0 avoids both.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        env["GLOO_SOCKET_IFNAME"] = "lo0"
+        env["MASTER_ADDR"] = "127.0.0.1"
+        rdzv_args = ["--master_addr=127.0.0.1", f"--master_port={port}"]
+    else:
+        rdzv_args = ["--standalone"]
+    cmd = [
+        sys.executable, "-m", "torch.distributed.run", *rdzv_args, "--nproc_per_node=2",
+        str(REPO_ROOT / script), *args,
+    ]  # fmt: skip
+    return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout)
 
 
 TINY_TRAIN_ARGS = [
