@@ -115,6 +115,8 @@ def _coerce_value(value: Any, tp: Any, path: str) -> Any:
     if inner_tp is int:
         if isinstance(value, bool):
             raise ValueError(f"Expected int for {path!r}, got bool {value!r}")
+        if isinstance(value, float) and not value.is_integer():
+            raise ValueError(f"Expected int for {path!r}, got {value!r}")
         try:
             return int(value)
         except (TypeError, ValueError) as exc:
