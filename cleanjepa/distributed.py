@@ -85,7 +85,10 @@ def mean_over_ranks(
 
     Every rank must call it with the same keys. A single process gets its own values back.
     """
-    values = {k: v.item() if isinstance(v, torch.Tensor) else float(v) for k, v in stats.items()}
+    # Sorted, so that ranks agree on the position of each key.
+    values = {
+        k: v.item() if isinstance(v, torch.Tensor) else float(v) for k, v in sorted(stats.items())
+    }
     if not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() == 1:
         return values
     total = torch.tensor(list(values.values()), dtype=torch.float32, device=device)

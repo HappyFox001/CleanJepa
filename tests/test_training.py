@@ -482,7 +482,9 @@ for p, q in zip(wrapped.parameters(), full.parameters(), strict=True):
 for a, b in zip(wrapped.buffers(), full.buffers(), strict=True):
     torch.testing.assert_close(a, b)
 
-logged = mean_over_ranks({"a": float(rank), "b": torch.tensor(4.0 * rank)}, device)
+stats = {"a": float(rank), "b": torch.tensor(4.0 * rank)}
+# The second rank passes its keys in the opposite order.
+logged = mean_over_ranks(dict(sorted(stats.items(), reverse=rank == 1)), device)
 assert logged == {"a": 0.5, "b": 2.0}
 cleanup_distributed()
 """
