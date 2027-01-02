@@ -116,6 +116,18 @@ def test_starter_yaml_presets_load_and_build():
         assert isinstance(obj, nn.Module)
 
 
+def test_integer_fields_do_not_truncate_floats():
+    for value in (2.9, -2.9, float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="epochs"):
+            from_dict(TrainConfig, {"epochs": value})
+    with pytest.raises(ValueError, match=r"encoder\.patch_size"):
+        from_dict(TrainConfig, {"encoder": {"patch_size": 16.9}})
+
+    for value in (12, 12.0, "12"):
+        epochs = from_dict(TrainConfig, {"epochs": value}).epochs
+        assert type(epochs) is int and epochs == 12
+
+
 def test_config_rejects_unknown_keys(tmp_path: Path):
     with pytest.raises(ValueError, match="optim.lrr"):
         from_dict(TrainConfig, {"optim": {"lrr": 1e-3}})
